@@ -1,7 +1,7 @@
 {
   "zh": {
     "prompt": "单独调用 show，正文写“已连接”。",
-    "model": "qwen3:4b",
+    "model": "qwen3.5:4b",
     "card": {
       "title": "",
       "text": "已连接",
@@ -14,10 +14,10 @@
   },
   "en": {
     "prompt": "Call show alone with the text Connected.",
-    "model": "qwen3:4b",
+    "model": "qwen3.5:4b",
     "card": {
       "title": "",
-      "text": "Connected",
+      "text": "Connected.",
       "image": null,
       "files": [],
       "table": [],

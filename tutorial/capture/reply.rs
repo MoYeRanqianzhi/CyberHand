@@ -31,8 +31,11 @@ async fn course_receive() -> Result<()> {
         }
         Ok(())
     });
-    let mut config = cyberhand::config::Config::read(&home)?;
-    config.agent.model = "studio/qwen3:4b".to_owned();
+    // reply.py writes the course catalogue and the CLI default together.
+    // Keep the model chosen there. A separate hardcoded ID would silently
+    // override it for the Harness and make the two captures disagree.
+    let config = cyberhand::config::Config::read(&home)?;
+    ensure!(config.agent.model.starts_with("studio/"), "unexpected course provider");
     let task = agent::run_interactive(
         home.clone(),
         config,

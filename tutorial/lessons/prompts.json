@@ -8,5 +8,7 @@
   "zh/learn": "用内置 Skill 教我添加附件。",
   "en/learn": "Teach me to add a file using your skill.",
   "zh/pick": "/model",
-  "en/pick": "/model"
+  "en/pick": "/model",
+  "zh/reload": "/reload",
+  "en/reload": "/reload"
 }

@@ -1,8 +1,8 @@
 [
   {
-    "id": "npm",
-    "zh": "手动安装 · npm",
-    "en": "Install with npm",
+    "id": "auto",
+    "zh": "一键安装 · 官方脚本",
+    "en": "One-command installation",
     "beats": [
       {
         "id": "npm-components",
@@ -41,6 +41,62 @@
         "rate_en": 0.98
       },
       {
+        "id": "auto-choose",
+        "shot": "manual:systems",
+        "zh": "自己安装，最省事的是用官方脚本。看清系统，接下来两条命令只选一条。",
+        "say": "自己安装。最省事的是用官方脚本。看清系统。接下来两条命令只选一条。",
+        "en": "The quickest way to install it yourself is with the official script. Pick just one command for your system.",
+        "voice_en": "The quickest way to install it yourself is with the official script. Pick just one command for your system.",
+        "rate_zh": 0.849,
+        "rate_en": 0.994,
+        "take_zh": 2000,
+        "take_en": 2003
+      },
+      {
+        "id": "auto-windows",
+        "shot": "manual:auto-win",
+        "zh": "用 Windows，打开 PowerShell。确认链接指向项目的官方发布页，把讲义里的整条命令粘贴进去，按回车。",
+        "say": "用 Windows，打开 Power Shell，确认链接指向项目的官方发布页，把讲义里的整条命令粘贴进去，按回车。  ",
+        "en": "On Windows, open PowerShell. Check the project’s release address. Paste the whole command from the notes and press Enter.",
+        "voice_en": "On Windows, open PowerShell. Check the project’s release address. Paste the whole command from the notes and press Enter.",
+        "rate_zh": 0.871,
+        "rate_en": 0.976,
+        "hold": 0.94,
+        "take_zh": 2001
+      },
+      {
+        "id": "auto-unix",
+        "shot": "manual:auto-unix",
+        "zh": "苹果电脑和 Linux 用这一条。它会自动下载并运行脚本，按你的电脑选好两个程序。",
+        "say": "苹果电脑和 Linux 用这一条，它会自动下载并运行脚本，按你的电脑选好两个程序。  ",
+        "en": "On Mac or Linux, use this one. It downloads and runs the installer, which picks both programs for your computer.",
+        "voice_en": "On Mac or Linux, use this one. It downloads and runs the installer, which picks both programs for your computer.",
+        "rate_zh": 0.871,
+        "rate_en": 0.994,
+        "hold": 0.96,
+        "take_zh": 2001,
+        "take_en": 2003
+      },
+      {
+        "id": "auto-after",
+        "shot": "manual:next-path",
+        "zh": "安装完，直接跳到「设置路径」。已经用脚本装好了，后面两种装法就可以跳过了。",
+        "say": "安装完。直接跳到「设置路径」。已经用脚本装好了。后面两种装法就可以跳过了。",
+        "en": "Once it finishes, jump to Set up your path. You can skip the other two ways to install.",
+        "voice_en": "Once it finishes, jump to Set up your path. You can skip the other two ways to install.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "take_zh": 2000,
+        "take_en": 2000
+      }
+    ]
+  },
+  {
+    "id": "npm",
+    "zh": "用 npm 安装",
+    "en": "Install with npm",
+    "beats": [
+      {
         "id": "npm-node",
         "shot": "manual:versions",
         "zh": "复制讲义里的这两行，逐行回车。两行都显示版本号，就可以用 npm 安装。",
@@ -69,14 +125,13 @@
       {
         "id": "npm-alt",
         "shot": "manual:choice",
-        "zh": "也可以直接用下一节的安装脚本。两种方法选一种就够了。",
-        "say": "也可以直接用下一节的安装脚本。两种方法选一种就够了。",
-        "en": "You can also use the installer in the next section. Pick one method.",
-        "voice_en": "You can also use the installer in the next section. Pick one method.",
-        "take_zh": 23,
-        "rate_zh": 0.815,
-        "take_en": 2,
-        "rate_en": 0.965
+        "zh": "喜欢先检查脚本再运行，也可以看下一节。安装方式选一种就好。",
+        "say": "喜欢先检查脚本再运行。  也可以看下一节。  安装方式选一种就好。  ",
+        "en": "To read the installer before you run it, see the next chapter. You only need one install method.",
+        "voice_en": "To read the installer before you run it, see the next chapter. You only need one install method.",
+        "rate_zh": 0.883,
+        "rate_en": 0.976,
+        "take_zh": 2004
       },
       {
         "id": "npm-install",
@@ -131,21 +186,20 @@
   },
   {
     "id": "scripts",
-    "zh": "手动安装 · 官方脚本",
-    "en": "Use the release scripts",
+    "zh": "先检查脚本再安装",
+    "en": "Review the script before installing",
     "beats": [
       {
         "id": "scripts-desk",
         "shot": "manual:systems",
-        "zh": "没有 npm，直接下载官方安装脚本。先确认你的系统在这里。",
-        "say": "没有 N P M，直接下载官方安装脚本。先确认你的系统在这里。",
-        "en": "If you do not have npm, use the official scripts. Find your operating system.",
-        "voice_en": "If you do not have N P M, use the official scripts.   Find your operating system.",
-        "take_zh": 254,
-        "rate_zh": 0.835,
-        "take_en": 701,
-        "rate_en": 0.939,
-        "hold": 0.82
+        "zh": "想先看看脚本做了什么，就按系统选文件。Windows 选上面这个，另外两种系统选下面这个。",
+        "say": "想先看看脚本做了什么。就按系统选文件。Windows 选上面这个。另外两种系统选下面这个。",
+        "en": "To review the script first, pick your file here. Windows uses the first one. Mac and Linux use the other file.",
+        "voice_en": "To review the script first, pick your file here. Windows uses the first one. Mac and Linux use the other file.",
+        "rate_zh": 0.849,
+        "rate_en": 0.994,
+        "take_zh": 2000,
+        "take_en": 2003
       },
       {
         "id": "scripts-release",
@@ -196,18 +250,25 @@
         "take_en": 704,
         "rate_en": 1.015,
         "hold": 0.9
-      },
+      }
+    ]
+  },
+  {
+    "id": "path",
+    "zh": "脚本安装 · 设置路径",
+    "en": "Set up your path",
+    "beats": [
       {
         "id": "scripts-path",
         "shot": "manual:path",
-        "zh": "把安装目录加入用户的 PATH。这样换到别的文件夹，也能用短命令。",
-        "say": "把安装目录，加入用户的 P A T H。这样换到别的文件夹，也能用短命令。",
-        "en": "Add that folder to your user path. Then you can run both commands from any folder.",
-        "voice_en": "Add that folder to your user path. Then you can run both commands from any folder.",
-        "take_zh": 23,
-        "rate_zh": 0.815,
-        "take_en": 6,
-        "rate_en": 0.965
+        "zh": "用脚本装好以后，把安装目录加到用户的 PATH。这样在任何文件夹都能运行这两个程序。",
+        "say": "用脚本装好以后。把安装目录加到用户的 Path。这样在任何文件夹都能运行这两个程序。",
+        "en": "After a script install, add the installation folder to your path. Then you can run both programs from any folder.",
+        "voice_en": "After a script install, add the installation folder to your path. Then you can run both programs from any folder.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "take_zh": 2000,
+        "take_en": 2000
       },
       {
         "id": "scripts-pathwin",
@@ -257,14 +318,14 @@
       {
         "id": "check-success",
         "shot": "manual:success",
-        "zh": "看到这两个名字，就装好了。版本号跟画面不同，也没关系。",
-        "say": "看到这两个名字，就装好了。版本号跟画面不同，也没关系。",
-        "en": "When you see both names, the installation is complete. Your version numbers can be different.",
-        "voice_en": "When you see both names, the installation is complete. Your version numbers can be different.",
-        "take_zh": 20,
-        "rate_zh": 0.815,
-        "take_en": 254,
-        "rate_en": 0.98
+        "zh": "两个程序名都对，版本号也一致，就装好了。画面里的数字只是举例。",
+        "say": "两个程序名都对。版本号也一致。就装好了。画面里的数字只是举例。",
+        "en": "Check that both program names appear and the two versions match. The number on screen is just an example.",
+        "voice_en": "Check that both program names appear and the two versions match. The number on screen is just an example.",
+        "rate_zh": 0.889,
+        "rate_en": 1.05,
+        "take_zh": 2100,
+        "take_en": 2102
       },
       {
         "id": "check-fix",
@@ -291,7 +352,7 @@
         "rate_en": 1.0,
         "min": 4.85,
         "letters_zh": [2.57, 3.11, 3.64],
-        "letters_en": [1.565, 2.10, 2.63],
+        "letters_en": [1.565, 2.1, 2.63],
         "breaks_zh": [4.1],
         "breaks_en": [3.15],
         "sub_zh": [
@@ -322,46 +383,105 @@
       },
       {
         "id": "check-linux",
-        "shot": "manual:wayland",
-        "zh": "如果用的是 Wayland，按提示选择要共享的屏幕。只做文字对话时，可以先不共享。",
-        "say": "如果用的是 Wayland。按提示选择要共享的屏幕。只做文字对话时。可以先不共享。",
-        "en": "On Wayland, select the screen you want to share. A simple text message needs no screen sharing.",
-        "voice_en": "On Wayland, select the screen you want to share. A simple text message needs no screen sharing.",
-        "take_zh": 252,
-        "rate_zh": 0.79,
-        "take_en": 30,
-        "rate_en": 0.965
+        "shot": "manual:linux",
+        "zh": "在 Linux 上，看到共享屏幕的提示，就选要操作的屏幕。只发文字消息，可以先跳过。",
+        "say": "在 Linux 上，看到共享屏幕的提示，就选要操作的屏幕，只发文字消息，可以先跳过。  ",
+        "en": "On Linux, if asked to share your screen, choose the one you want to use. You can skip sharing for a text chat.",
+        "voice_en": "On Linux, if asked to share your screen, choose the one you want to use. You can skip sharing for a text chat.",
+        "rate_zh": 0.871,
+        "rate_en": 0.994,
+        "take_zh": 2001,
+        "take_en": 2003
       },
       {
         "id": "check-key",
         "shot": "manual:keys",
-        "zh": "Windows 和 X11，用 Alt 加 X 唤出浮窗。苹果电脑用 Option 加 X。",
-        "say": "Windows 和 X 十一。用 Alt 加 X 唤出浮窗。苹果电脑用 Option 加 X。",
-        "en": "Here is the shortcut for Windows and X11. On a Mac, use the second shortcut.",
-        "voice_en": "Here is the shortcut for Windows and X eleven.   On a Mac, use the second shortcut.",
-        "take_zh": 705,
-        "rate_zh": 0.911,
-        "take_en": 64,
-        "rate_en": 1.0
+        "zh": "在 Windows 和 Linux 上，先试试 Alt 加 X。苹果电脑按 Option 加 X，就能唤出浮窗。",
+        "say": "在 Windows 和 Linux 上。先试试 Alt 加 X。苹果电脑按 Option 加 X。就能唤出浮窗。",
+        "en": "To bring the window back, try Alt plus X on Windows and Linux. On a Mac, press Option plus X.",
+        "voice_en": "To bring the window back, try Alt plus X on Windows and Linux. On a Mac, press Option plus X.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "take_zh": 2000,
+        "take_en": 2000
       },
       {
         "id": "check-tray",
         "shot": "manual:tray",
-        "zh": "用 Wayland，点托盘图标，或者再敲一次 chh。",
-        "say": "用 Way land，点托盘图标，或者再敲一次 | C. | H. | H.",
-        "en": "On Wayland, click the icon in the system tray. You can also run chh.",
-        "voice_en": "On Wayland, click the icon in the system tray. You can also run | C. | H. | H.",
-        "take_zh": 1504,
-        "rate_zh": 0.87,
-        "take_en": 1403,
-        "rate_en": 1.0,
-        "letters_zh": [3.16, 3.695, 4.235],
-        "letters_en": [4.225, 4.785, 5.32],
-        "breaks_en": [2.84],
-        "sub_en": [
-          "On Wayland, click the icon in the system tray.",
-          "You can also run chh."
-        ]
+        "zh": "想从终端重新打开浮窗，还是运行 chh。",
+        "say": "想从终端重新打开浮窗。还是运行 | C. | H. | H.",
+        "en": "To reopen the window from the terminal, run chh.",
+        "voice_en": "To reopen the window from the terminal, run | C. | H. | H.",
+        "rate_zh": 0.838,
+        "rate_en": 0.976,
+        "letters_zh": [2.85, 3.39, 3.915],
+        "letters_en": [2.585, 3.115, 3.655],
+        "hold": 0.9
+      }
+    ]
+  },
+  {
+    "id": "tray",
+    "zh": "用鼠标操作 · 托盘菜单",
+    "en": "Use the system tray",
+    "beats": [
+      {
+        "id": "tray-find",
+        "shot": "tray:find",
+        "zh": "不想记命令，就找这个图标。Windows 在任务栏右下角，找不到就点小箭头。",
+        "say": "不想记命令。  就找这个图标。  Windows 在任务栏右下角。  找不到就点小箭头。  ",
+        "en": "Prefer the mouse? Look for this icon near the clock on Windows. If it’s hidden, open the little arrow.",
+        "voice_en": "Prefer the mouse? Look for this icon near the clock on Windows. If it’s hidden, open the little arrow.",
+        "rate_zh": 0.883,
+        "rate_en": 0.976,
+        "take_zh": 2004
+      },
+      {
+        "id": "tray-show",
+        "shot": "tray:show",
+        "zh": "苹果电脑看菜单栏，Linux 看桌面面板。单击图标，就能打开输入框。",
+        "say": "苹果电脑看菜单栏。Linux 看桌面面板。单击图标。就能打开输入框。",
+        "en": "On Mac, look in the menu bar. On Linux, check the desktop panel. Click the icon to open the input box.",
+        "voice_en": "On Mac, look in the menu bar. On Linux, check the desktop panel. Click the icon to open the input box.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "take_zh": 2000,
+        "take_en": 2000
+      },
+      {
+        "id": "tray-settings",
+        "shot": "tray:settings",
+        "zh": "以 Windows 为例，右键点图标，进入「设置」。快捷键和麦克风都能在这里改。",
+        "say": "以 Windows 为例。  右键点图标。  进入「设置」。  快捷键和麦克风都能在这里改。  ",
+        "en": "On Windows, right-click the icon and choose Settings. Here you can change keyboard shortcuts and choose a microphone.",
+        "voice_en": "On Windows, right-click the icon and choose Settings.   Here you can change keyboard shortcuts and choose a microphone.",
+        "rate_zh": 0.883,
+        "rate_en": 1.025,
+        "take_zh": 2004,
+        "take_en": 2004
+      },
+      {
+        "id": "tray-model",
+        "shot": "tray:model",
+        "zh": "要接入模型，回到托盘菜单，点「主模型」，再点「配置渠道与模型」。",
+        "say": "要接入模型。回到托盘菜单。点「主模型」。再点「配置渠道与模型」。",
+        "en": "To add a model, open the tray menu again. Click Model, then Manage providers and models.",
+        "voice_en": "To add a model, open the tray menu again. Click Model, then Manage providers and models.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "hold": 0.73,
+        "take_zh": 2000,
+        "take_en": 2000
+      },
+      {
+        "id": "tray-panel",
+        "shot": "tray:panel",
+        "zh": "看到这个页面就对了。以后想换模型，也可以从刚才的菜单里直接选。",
+        "say": "看到这个页面就对了。以后想换模型，也可以从刚才的菜单里直接选。",
+        "en": "Here’s the setup window. Once you’ve added models, use the same menu to switch between them.",
+        "voice_en": "Here’s the setup window. Once you’ve added models, use the same menu to switch between them.",
+        "rate_zh": 0.838,
+        "rate_en": 0.976
       }
     ]
   }

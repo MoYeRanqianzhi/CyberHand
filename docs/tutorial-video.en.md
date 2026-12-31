@@ -2,44 +2,50 @@
 
 [中国话](tutorial-video.md) · [Installation](install.md) · [Configuration](configuration.md) · [Floating window](harness.md)
 
-The English edition runs about 13 minutes 44 seconds. The Chinese edition runs about 14 minutes 06 seconds. Each has 23 chapters. Extract `CyberHand-01-offline.zip` before opening `index-en.html` or `index.html`. The movies, transcript, subtitles and setup guide work from disk. Provider websites, installer downloads and remote models need an internet connection.
+The English edition runs about 18 minutes 07 seconds. The Chinese edition runs about 18 minutes 26 seconds. Each has 27 chapters. Extract `CyberHand-01-offline.zip` before opening `index-en.html` or `index.html`. The movies, transcript, subtitles and setup guide work from disk. Provider websites, installer downloads and remote models need an internet connection.
 
 Watching on a streaming site? Download `CyberHand-01-guides.zip` and open the same entry page after extraction. You can search the chapters on a second screen and copy commands and provider settings. The compact download also includes both transcripts and subtitle tracks.
 
 ## Follow along
 
-1. **Pick an installation method.** If you have an agent that can read websites and run local commands, send it the complete prompt in the first chapter. It includes a link to the installation skill. The skill doubles as a tutorial. Ask your agent to teach you, or follow the video using npm or the release script.
-2. **Check both programs.** In a new terminal run `ch --version` and `chh --version`. Use `ch` for the command line. Add one more `h` and run `chh` to open the floating window. Enter `/providers` in the floating window.
-3. **Choose a provider.** Watch the model overview and the complete OpenAI walkthrough, then jump to your provider. Copy its settings from the notes. Save the provider, add and save a model, then select Use model. **OpenCode Go requires `x-opencode-session` in Session header.** Enter the name alone. CyberHand supplies the value for each task.
-4. **Get your first reply.** In the floating window, send `Call show alone with the text Connected.` The Connected card completes the lesson. Ask CyberHand to teach you the next step using its built-in skill.
+1. **Pick an installation method.** Send the installation skill to an agent that can read pages and run commands. Ask it to walk you through each step, or install on your own. For one-command installation, check the repository and script address, copy the complete line for your OS, then jump to Set up your path. You can also use npm or review the script first.
+2. **Check the two programs.** In a new terminal run `ch --version` and `chh --version`. Check both program names and matching versions. The number `1.1.4514` on screen is an example. Use `ch` for the command line. Run `chh` to open the floating window.
+3. **Use the tray.** Click the icon to show the input box. On Windows, right-click and choose Settings to change shortcuts or select a microphone. To open setup choose Model, then Manage providers and models. Typing `/providers` in the floating window opens the same page.
+4. **Choose a provider.** Start with the full OpenAI walkthrough, then jump to your own provider. Select inputs to match that endpoint, region and plan. Main models need text input, text output and tools. Save the provider, add and save the model, then select Use model. **OpenCode Go requires `x-opencode-session` in Session header.** Enter only the name. CyberHand supplies the value.
+5. **Prefer an editor?** Back up your settings in `~/.cyberhand/`. Merge your provider and model from the notes. Keep credentials in `auth.json` or an environment variable. Set the terminal default in `config.json` and optionally override it in `app.json` for the window. Check with `ch models`. When the app is idle, reload from the tray or type `/reload`.
+6. **Get your first reply.** In the floating window, send `Call show alone with the text Connected.` The Connected card completes the lesson. Ask CyberHand to teach you the next step using its built-in skill.
 
 | Chapter | English | 中国话 |
 | --- | --- | --- |
 | Ask an agent to install it | 00:00 | 00:00 |
-| Install with npm | 00:46 | 00:43 |
-| Use the release scripts | 01:34 | 01:35 |
-| Check the install and launch | 02:22 | 02:23 |
-| Connect a model | 03:13 | 03:10 |
-| OpenAI walkthrough | 03:50 | 03:47 |
-| Anthropic and Claude | 05:09 | 05:08 |
-| Third-party gateways and OpenRouter | 05:36 | 05:37 |
-| DeepSeek | 06:07 | 06:10 |
-| Alibaba Cloud Model Studio API | 06:31 | 06:34 |
-| Qwen subscriptions | 07:01 | 07:06 |
-| QwenCloud Token Plan | 07:34 | 07:39 |
-| Model Studio Token Plan | 07:52 | 08:00 |
-| Model Studio Coding Plan | 08:16 | 08:25 |
-| MiniMax | 08:35 | 08:43 |
-| GLM and Z.ai | 09:01 | 09:06 |
-| Kimi and Moonshot | 09:26 | 09:32 |
-| Xiaomi MiMo | 09:50 | 09:55 |
-| OpenCode Go and the session header | 10:12 | 10:20 |
-| Ollama subscriptions and cloud models | 10:57 | 11:06 |
-| Run a local model with Ollama | 11:41 | 11:51 |
-| Send your first message | 12:27 | 12:43 |
-| Fix a connection problem | 13:04 | 13:24 |
+| One-command installation | 00:46 | 00:43 |
+| Install with npm | 01:28 | 01:27 |
+| Review the script before installing | 02:05 | 02:06 |
+| Set up your path | 02:35 | 02:35 |
+| Check the install and launch | 02:56 | 02:57 |
+| Use the system tray | 03:48 | 03:48 |
+| Connect a model | 04:22 | 04:18 |
+| OpenAI walkthrough | 05:08 | 05:08 |
+| Anthropic and Claude | 06:40 | 06:39 |
+| Third-party gateways and OpenRouter | 07:12 | 07:14 |
+| DeepSeek | 07:51 | 07:55 |
+| Alibaba Cloud Model Studio API | 08:18 | 08:24 |
+| Qwen subscriptions | 08:54 | 09:01 |
+| QwenCloud Token Plan | 09:31 | 09:38 |
+| Model Studio Token Plan | 09:56 | 10:06 |
+| Model Studio Coding Plan | 10:25 | 10:34 |
+| MiniMax | 10:52 | 10:59 |
+| GLM and Z.ai | 11:23 | 11:27 |
+| Kimi and Moonshot | 11:55 | 12:00 |
+| Xiaomi MiMo | 12:24 | 12:27 |
+| OpenCode Go and the session header | 12:52 | 12:57 |
+| Ollama subscriptions and cloud models | 13:42 | 13:49 |
+| Run a local model with Ollama | 14:34 | 14:43 |
+| Edit the configuration files | 15:29 | 15:40 |
+| Send your first message | 16:43 | 16:56 |
+| Fix a connection problem | 17:20 | 17:37 |
 
-Search for a provider, model or step. Expand the transcript to replay a sentence. Switching languages preserves the step and playback speed. The two recordings of `ch` and `chh` also align letter by letter. With the movie focused, use Space to pause, the arrow keys to move five seconds, `M` to mute and `F` for full screen. Append `#go`, `#local` or `#first` to the player filename to open a specific chapter.
+Search for a provider, model or step. Expand the transcript to replay a sentence. Switching languages preserves the step and playback speed. The two recordings of `ch` and `chh` also align letter by letter. The input checkboxes follow matching actions across both cuts. Expand the JSON example in any provider chapter to copy its `models.json`. Choose “See file setup” from a provider chapter to load matching sample files for that provider, or select one in the file chapter. The film and the printable guide use DeepSeek. With the movie focused, use Space to pause, the arrow keys to move five seconds, `M` to mute and `F` for full screen. Append `#auto`, `#tray`, `#go`, `#local`, `#files` or `#first` to the player filename to open a specific chapter.
 
 ## Build in a fresh checkout
 
@@ -49,7 +55,7 @@ Use [uv](https://docs.astral.sh/uv/) and Python 3.12. Run the commands at the re
 uv run --project tutorial --frozen python tutorial/build.py
 ```
 
-The default CPU build uses Skia and PyAV. It writes two 1080p MP4s, the materials, both ZIPs and `SHA256SUMS` under `tutorial/release/`. Each edition's `-description.txt` includes chapter times, the installation prompt, the first message and narration credits for publication. The checkout includes the approved voice recordings and native interface surfaces. Rebuilding the movies requires no voice model, Rust, Node.js, CyberHand installation, desktop session, system fonts or provider account.
+The default CPU build uses Skia and PyAV. It writes two 1080p MP4s, the materials, both ZIPs and `SHA256SUMS` under `tutorial/release/`. Each edition's `-description.txt` includes chapter times, the installation prompt, both one-command installers, the first message and narration credits for publication. The checkout includes the approved voice recordings and native interface surfaces. Rebuilding the movies requires no voice model, Rust, Node.js, CyberHand installation, desktop session, system fonts or provider account.
 
 For a machine with NVIDIA NVENC and a working desktop OpenGL driver, the following also produces independent 4K files. The portable download contains both HD movies. The local player offers both resolutions when all four movies are available.
 
@@ -65,6 +71,8 @@ uv run --project tutorial --frozen --extra gpu python tutorial/build.py --gpu --
 | Inspect a shot | `uv run --project tutorial --frozen python tutorial/film.py --lang en --line first-reply --width 1280 --output tutorial/release/card.mp4` |
 | Repackage existing HD movies after editing the player or notes | `uv run --project tutorial --frozen python tutorial/build.py --package-only` |
 | Check sources, notes and both HD movies | `uv run --project tutorial --frozen python tutorial/verify.py --movies 1080 --sheets` |
+
+To share the editable source, commit the lesson in the full Git repository and run `python tutorial/source.py`. It exports HEAD to `tutorial/release/CyberHand-01-source.zip` and writes a companion `.sha256` checksum. The archive includes both production guides, fonts, licenses, native artwork, edited voice takes, scripts and lockfiles. Extract it and run the build command above from the folder containing the bundled README. Extra assets are only needed to recapture the interface or synthesize new speech.
 
 Use `--clean` on `film.py` to omit burned-in captions. Use `--voice-only` to keep only the narration. Re-render an edition after changing its visuals, script, audio or timing. `--package-only` checks media properties and chapter positions. It cannot detect a new picture of the same length.
 
@@ -103,9 +111,26 @@ uv run --project tutorial --frozen python tutorial/timeline.py --lang zh --line 
 
 - [routes.json](../tutorial/lessons/routes.json) lists provider documentation, model IDs, protocols and base URLs. [notes.py](../tutorial/notes.py) builds the copyable handouts. Diagrams explain the routes through provider consoles. CyberHand configuration uses native forms and dummy secret entries. Cloud lessons were checked against provider documentation and client form behavior. Paid calls were not made to every service.
 - [installation.py](../tutorial/capture/installation.py) installs a pinned npm release in a disposable prefix and records the version lines from both short commands. `check_header.py` checks the packaged CLI against an isolated loopback service for a missing Go header, repeated requests within a task and a new task. It never contacts a cloud workspace.
-- [record.py](../tutorial/capture/record.py) exports a pinned product tree into `tutorial/.build/product/`. Test entry points run only in this copy. CyberHand handles form layout, hit testing, saving, model selection, WGPU editing and reply surfaces, and the native pointer. The offline renderer adds camera moves and ink. A reshoot requires Git history containing the product commit, the [source build environment](install.md#从源码构建) and a graphics device. Run `tutorial/capture/record.py`, then `tutorial/capture/pack.py` to store and verify the surfaces losslessly.
-- [reply.py](../tutorial/capture/reply.py) records new first-message results. Supply `--ollama`, a dedicated `--models` directory containing the lesson model and `--test` pointing at the instrumented Harness test executable. Optionally pass `--cli` to test the terminal examples. A private Ollama listens on a random loopback port with cloud access disabled. The relay admits only `show` and `handoff`. Review the two text cards in `.build/replies.json` before replacing `assets/replies.json` and recording the surfaces again. Model output varies. Keep private sessions, user settings and service logs out of the export.
-- The UI comes from [33b0146](https://github.com/MoYeRanqianzhi/CyberHand/commit/33b01465f3841929320187ddcab5b898e3cc2f79). Installation and header checks used the npm `0.1.0-alpha.21` package. The first replies came from `qwen3:4b` on Ollama `0.40.26` with a 32768-token context. A standalone `show` displays the card. A separate `handoff` ends the task. The terminal inserts show the model key and the `message` field from the returned JSON.
+- [record.py](../tutorial/capture/record.py) exports a pinned product tree into `tutorial/.build/product/`. Test entry points run only in this copy. CyberHand handles form layout, hit testing, saving, model selection, the editor, tray icon, native menus, settings, reply surfaces and pointer. The offline renderer adds camera moves and ink. A reshoot requires Git history containing the product commit, the [source build environment](install.md#从源码构建) and a graphics device. Run `tutorial/capture/record.py`, then `tutorial/capture/pack.py` to store and verify the surfaces losslessly.
+- [reply.py](../tutorial/capture/reply.py) records new first-message results. Supply `--ollama`, a dedicated `--models` directory containing the lesson model and `--test` pointing at the instrumented Harness test executable. Pass `--cli` as well to record the terminal example, or omit `--test` for a terminal-only recording. A private Ollama listens on a random loopback port with cloud access disabled. The relay admits only `show` and `handoff`. Review the two text cards in `.build/replies.json` before replacing `assets/replies.json` and recording the surfaces again. Model output varies. Keep private sessions, user settings and service logs out of the export.
+- The UI comes from [33b0146](https://github.com/MoYeRanqianzhi/CyberHand/commit/33b01465f3841929320187ddcab5b898e3cc2f79). [commands.json](../tutorial/assets/commands.json) records the actual versions separately from the example in the film. A standalone `show` displays the card. A separate `handoff` ends the task. The terminal inserts show the model key and the `message` field from the returned JSON.
+
+## Updating the model choices
+
+[routes.json](../tutorial/lessons/routes.json) drives the models, endpoints and input types. Check both the provider’s model card and the plan or gateway catalog. For instance, direct OpenAI shows Image, Audio and Video. The OpenRouter example adds Image and Audio for the same model according to that gateway’s list. Follow the plan’s own documentation for older plans. File inputs are separate from live calls. The client protocol also determines what attachments can be sent. For a new model, retime `clicks_zh` and `clicks_en` in input order. Each value is a fraction of the duration of that shot in that language.
+
+[examples.py](../tutorial/examples.py) creates the same documents for the screen and guide. To check the sixteen examples and the environment-variable alternative in temporary directories, pass a built CLI to the first command. The second checks the Go header against a loopback service.
+
+```sh
+uv run --project tutorial --frozen python tutorial/capture/check_examples.py --cli /path/to/cyberhand
+uv run --project tutorial --frozen python tutorial/capture/check_header.py /path/to/cyberhand
+```
+
+For a fresh response, first run `uv run --project tutorial --frozen python tutorial/capture/record.py --prepare-reply`. This builds the test hooks and prints the path for `reply.py --test`. After changing the local model or greeting, replace both replies before recording the surfaces. The recorder reads saved models back from disk to check inputs, outputs, tools and selection. Verification matches each click against the native hit boxes.
+
+An isolated Ollama server running `qwen3.5:4b` delivered [both recorded cards](../tutorial/assets/replies.json). Each run called `show` separately, then finished through a separate `handoff`. The cards read “已连接” and “Connected.” The [terminal receipt](../tutorial/assets/terminal.json) keeps only the full model name, command and returned `message`. Asking for OK alone sometimes produced extra greetings. The recorded command explicitly asks for OK via `handoff`.
+
+After changing the terminal example, record it with `reply.py --cli`, check `tutorial/.build/terminal.json` and replace `tutorial/assets/terminal.json`. When changing the local model, also record both cards. Packing requires a complete shoot of the current form data, prompts and cards. An interrupted or partial `--test` recording cannot replace the published set.
 
 ## Credits and reuse
 

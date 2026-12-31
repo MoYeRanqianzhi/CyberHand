@@ -3,10 +3,10 @@
 A command or model address is stored once. The video can zoom into an
 individual syllable without changing what a viewer gets from Copy.
 """
-from pathlib import Path
+from functools import lru_cache
 import json
 
-from course import ASSETS, LESSONS, ROUTES
+from course import ASSETS, ROUTES, STUDIO
 
 PROJECT = "github.com/MoYeRanqianzhi/CyberHand"
 SKILL = "https://raw.githubusercontent.com/MoYeRanqianzhi/CyberHand/main/.agents/skills/cyberhand-install/SKILL.md"
@@ -15,7 +15,14 @@ CHECK = {"zh": "装好后，请检查 PATH，列出 ch 和 chh 的版本号。",
          "en": "Check PATH, then show me both the ch and chh version numbers."}
 TEACH = {"zh": "请按这份安装 Skill，一步一步教我安装。每一步等我确认再继续。",
          "en": "Walk me through this install skill. Wait for my confirmation at each step."}
-RESULTS = json.loads((ASSETS / "commands.json").read_text(encoding="utf-8"))
+# A real, unmodified installation receipt remains available for QA. A
+# deliberately illustrative number prevents a future viewer from treating
+# the release used to test the command as a version they have to install.
+SAMPLE_VERSION = "1.1.4514"
+OBSERVED = json.loads((ASSETS / "commands.json").read_text(encoding="utf-8"))
+RESULTS = {cmd: value.rsplit(" ", 1)[0] + " " + SAMPLE_VERSION if cmd.startswith("ch")
+           else ("v" if value.startswith("v") else "") + SAMPLE_VERSION
+           for cmd, value in OBSERVED.items()}
 NPM = "npm i -g --include=optional --allow-scripts=cyberhand cyberhand"
 FALLBACK = NPM.replace("npm ", "npm.cmd ", 1)
 WIN = r'.\install.ps1 both -Dir "$HOME\.local\bin"'
@@ -24,9 +31,20 @@ WIN_PATH = r"%USERPROFILE%\.local\bin"
 UNIX_PATH = "$HOME/.local/bin"
 EXPORT = 'export PATH="$HOME/.local/bin:$PATH"'
 RELEASES = "https://" + PROJECT + "/releases/latest"
-LOCAL = "http://127.0.0.1:11434/v1"
-LOCAL_ID = "qwen3:4b"
-CLOUD_ID = ROUTES["cloud"]["model"] + "-cloud"
+# Preserve the review-first download commands from docs/install.md as
+# well as the single-command installation. Keep their URLs in lockstep.
+GET_WIN = f"Invoke-WebRequest {RELEASES}/download/install.ps1 -OutFile install.ps1"
+GET_UNIX = f"curl -fsSL {RELEASES}/download/install.sh -o install.sh"
+# Both commands use the current release and default per-user directory.
+# Run the Windows installer in its own scope. Display wrapping must not
+# put copied line breaks inside a download address.
+AUTO_WIN = f"& ([scriptblock]::Create((Invoke-RestMethod '{RELEASES}/download/install.ps1'))) both"
+AUTO_UNIX = f"curl -fsSL {RELEASES}/download/install.sh | sh -s -- both"
+LOCAL = STUDIO["base"]
+LOCAL_ID = STUDIO["model"]
+# The cloud model has no pre-existing quantization tag. Ollama's local
+# relay uses :cloud here, not the -cloud suffix of a versioned tag.
+CLOUD_ID = ROUTES["cloud"]["via_local"]
 PULL = "ollama pull " + LOCAL_ID
 PICK = "ollama list"
 SIGN_IN = "ollama signin"
@@ -39,6 +57,16 @@ PATHS = [
     ("/v1/messages", "anthropic-messages"),
     ("/chat/completions", "openai-completions"),
 ]
+
+@lru_cache(1)
+def terminal_receipt():
+    """Read the public subset of the actual local model reply.
+
+    Load it only when rendering the terminal insert. The recording tool
+    imports these shared command strings before a new take exists.
+    """
+    return json.loads((ASSETS / "terminal.json").read_text(encoding="utf-8"))
+
 
 # These are directions, not facsimile sign-in screens. Keep the portal
 # separate from its inference host, especially for geographic variants.

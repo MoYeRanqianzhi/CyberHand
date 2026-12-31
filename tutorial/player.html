@@ -51,6 +51,8 @@ nav button[hidden]{display:none}
 #now{font-variant-numeric:tabular-nums;letter-spacing:.04em;color:var(--blue);font-size:14px;font-weight:675}
 section h1{margin:5px 0 9px;font-weight:745;font-size:clamp(26px,2.3vw,38px);line-height:1.25;letter-spacing:-.035em}
 #summary{margin:0 0 23px;line-height:1.75;font-size:17px;color:var(--muted);overflow-wrap:anywhere}
+#profiles:not([hidden]){display:flex;align-items:center;gap:9px 14px;flex-wrap:wrap;margin:0 0 16px;color:var(--muted);font-size:14px;font-weight:600}
+#profile{max-width:100%;min-width:0;font-size:15px;padding:9px 13px;background:white}
 #fields{padding:1px 24px;border-radius:21px;background:white;border:1px solid #e2ebf9;box-shadow:0 20px 42px -39px #19376566}
 .field{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;padding:19px 0;align-items:center}
 .field+.field{border-top:1px solid #e5edf8}
@@ -212,6 +214,7 @@ footer a{font-weight:540}
   <div id="now"></div>
   <h1 id="caption"></h1><p id="summary"></p>
   <div id="jumps"></div>
+  <label id="profiles" hidden><span id="profile-label"></span><select id="profile"></select></label>
   <div id="fields"></div>
   <ul id="tips"></ul>
   <div id="links" class="links"></div>

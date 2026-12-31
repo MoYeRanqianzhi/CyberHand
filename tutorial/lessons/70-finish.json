@@ -139,6 +139,18 @@
         "rate_en": 0.98
       },
       {
+        "id": "help-media",
+        "shot": "setup:media",
+        "zh": "能聊天却发不了附件，检查模型的输入选项。再对照服务商的接口文档，确认它接收这种文件。",
+        "say": "能聊天却发不了附件。检查模型的输入选项。再对照服务商的接口文档。确认它接收这种文件。",
+        "en": "If chat works but a file fails, check your input settings. Then check which file types the endpoint accepts.",
+        "voice_en": "If chat works but a file fails, check your input settings. Then check which file types the endpoint accepts.",
+        "rate_zh": 0.823,
+        "rate_en": 0.98,
+        "take_zh": 2002,
+        "take_en": 2000
+      },
+      {
         "id": "help-local",
         "shot": "finish:local",
         "zh": "本地连接被拒绝，先启动 Ollama，确认端口号。再运行这条命令，检查模型有没有下载好。",

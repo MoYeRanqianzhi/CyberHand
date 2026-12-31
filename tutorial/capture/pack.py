@@ -23,12 +23,26 @@ DIMS = {"page": (3180, 2172), "line": (3120, 640)}
 
 def pack(folder):
     OUT.mkdir(exist_ok=True, parents=True)
-    raw = json.loads((folder / "list.json").read_text(encoding="utf-8"))
+    capture = (folder / "list.json").read_bytes()
+    stamp = folder / "complete.sha256"
+    if not stamp.exists() or stamp.read_text(encoding="ascii").strip() != sha256(capture).hexdigest():
+        raise ValueError("Run a complete record.py shoot before packing the native frames.")
+    raw = json.loads(capture)
+    # Never overwrite the public set with a small --test run. These
+    # checks must finish before the first reusable PNG is replaced.
+    routes = json.loads((ROOT / "lessons/routes.json").read_text(encoding="utf-8"))
+    if {r["id"]: r for r in raw["cases"]} != {r["id"]: r for r in routes}:
+        raise ValueError("Expected a full shoot with the current course catalogue.")
+    for field, source in (("prompts", "lessons/prompts.json"), ("cards", "assets/replies.json")):
+        if raw[field] != json.loads((ROOT / source).read_text(encoding="utf-8")):
+            raise ValueError("Reshoot the edited " + source)
     hits = json.loads((folder / "hits.json").read_text(encoding="utf-8"))
     # Reuse the same field layout across providers. Keep all hot zones
     # in a single file, still indexed by the exact hit-test action name.
     cards = json.loads((folder / "cards.json").read_text(encoding="utf-8"))
-    catalog = {"geometry": {}, "frames": {}, "shapes": dict(DIMS, **cards)}
+    catalog = {"geometry": {}, "frames": {}, "shapes": dict(DIMS, **cards),
+               "saved": json.loads((folder / "saved.json").read_text(encoding="utf-8")),
+               "tray": json.loads((folder / "tray.json").read_text(encoding="utf-8"))}
     keys = list(hits) + list(raw["prompts"]) + list(cards)
     for name in keys:
         if name in hits:
@@ -52,8 +66,11 @@ def pack(folder):
         elif page:
             stage = key.split("-")[-1]
             common = {"empty":"deployed", "protocol":"blank", "address":"channel",
-                      "name":"blank", "missing":"channel", "image":"deployed", "variable":"channel"}.get(stage, stage)
+                      "name":"blank", "missing":"channel", "audio":"image", "video":"image",
+                      "variable":"channel"}.get(stage, stage)
             parent = lang + "/studio-" + common
+            if stage == "image" and key.startswith("studio-"):
+                parent = lang + "/studio-deployed"
         else:
             parent = lang + "/welcome"
         if name == parent:
@@ -83,6 +100,15 @@ def pack(folder):
     (OUT / "cursor.rgba.z").write_bytes(zlib.compress(pen, 7))
     catalog["cursor"] = sha256(pen).hexdigest()
     catalog["routes"] = raw["cases"]
+    # Preserve the exact input strings and two short, reviewed responses
+    # used by the renderer. No user configuration or model logs are read.
+    catalog["prompts"] = raw["prompts"]
+    catalog["replies"] = raw["cards"]
+    # The product computes its tray icon analytically. Use the same lens
+    # at a higher sample density so a close-up never enlarges 32 pixels.
+    icon = (folder / "tray-icon.rgba").read_bytes()
+    Image.frombytes("RGBA", (192, 192), icon).save(OUT / "tray-icon.png")
+    catalog["tray_icon"] = sha256(icon).hexdigest()
     (OUT / "frames.json").write_text(json.dumps(catalog, ensure_ascii=False, sort_keys=True,
                                               indent=2) + "\n", encoding="utf-8")
     print("Verified", len(keys), "plates and 181 pointer frames")

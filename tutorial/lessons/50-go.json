@@ -101,14 +101,29 @@
       {
         "id": "go-model",
         "shot": "go:deployed",
-        "zh": "先保存渠道，再添加模型。这里用 Kimi K3，直接填模型 ID。",
-        "say": "先保存渠道，再添加模型。这里用基米 K 三，直接填模型 I D。",
-        "en": "Now save the provider and add a model. Copy the name from the list for your plan.",
-        "voice_en": "Now save the provider and add a model. Copy the name from the list for your plan.",
-        "take_zh": 702,
-        "rate_zh": 0.821,
-        "take_en": 251,
-        "rate_en": 0.91
+        "zh": "点添加模型。这里用 DeepSeek V4.1 Flash。按订阅页面的写法，把版本也填上。",
+        "say": "点添加模型，这里用 低普西克，微 四点一 弗莱什，按订阅页面的写法，把版本也填上。",
+        "en": "Add DeepSeek V4.1 Flash. Copy the version as shown in the Go catalog.",
+        "voice_en": "Add DeepSeek, V four point one Flash.  Copy the version as shown in the Go catalog.",
+        "rate_zh": 0.857,
+        "rate_en": 0.96,
+        "min": 5.95,
+        "take_zh": 2101,
+        "take_en": 2101
+      },
+      {
+        "id": "go-inputs",
+        "shot": "inputs:go",
+        "clicks_zh": [0.766],
+        "clicks_en": [0.573],
+        "zh": "用它处理截图，记得在输入这一行勾选图片。",
+        "say": "用它处理截图。记得在输入这一航勾选图片。",
+        "en": "To work with screenshots, select Image in the input row.",
+        "voice_en": "To work with screenshots, select Image in the input row.",
+        "rate_zh": 0.849,
+        "rate_en": 0.976,
+        "min": 3.7,
+        "take_zh": 2000
       },
       {
         "id": "go-use",

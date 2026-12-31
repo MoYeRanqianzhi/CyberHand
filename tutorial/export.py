@@ -12,10 +12,11 @@ import json
 from PIL import Image
 import skia as sk
 
-from course import ASSETS, LANG, LEXICON, RELEASE, ROOT, spoken
+from course import ASSETS, CATALOG, LANG, LEXICON, RELEASE, ROOT, spoken
+from examples import DEMO
 from film import groups, index
 from art import paper, pens
-from guidebook import GO_KEY, PROJECT, REQUEST
+from guidebook import AUTO_UNIX, AUTO_WIN, GO_KEY, PROJECT, REQUEST
 from notes import PROMPTS, docs
 from stage import hero
 from timeline import cut
@@ -50,6 +51,11 @@ def navigation(group):
     entry=first.start+(min(.305,max(0.,first.lead-.04)) if first.start else 0.)
     data={"entry":entry}
     for i,cue in enumerate(group):
+        if cue.row["shot"].startswith("inputs:"):
+            # Each input is a separate action. The order is shared, but
+            # the spoken words are at different offsets in each language.
+            data.setdefault("switches",{})[str(i)]=[
+                t * cue.duration for t in cue.row["clicks_"+cue.lang]]
         if "letters_"+cue.lang not in cue.row:
             continue
         times=cue.letters
@@ -79,10 +85,13 @@ def description(lang, chapters):
     if lang == "zh":
         intro = [
             "CyberHand 第一课｜从安装到收到第一条回复", "",
-            "已经有 AI 助手，就让它读安装 Skill 帮你装。想自己操作，选 npm 或官方脚本。",
-            "装好以后，跳到你用的模型平台。保存配置、设为主模型，再回到浮窗发一条消息。", "",
+            "让已有的 AI 助手读安装 Skill 帮你装，或用一条命令自己安装。也可以用 npm，或先检查脚本再运行。",
+            "用鼠标从托盘打开配置页，跳到自己的模型平台。喜欢改文件的同学可以直接看进阶章节。",
+            "按服务商支持的类型勾选图片、音频和视频，保存并设为主模型，然后发一条消息。", "",
             "项目首页  " + project, "",
             "复制这句话发给已有的助手", REQUEST, "",
+            "一键安装会立即运行官方脚本。先核对仓库地址，只选对应系统的一条。", "",
+            "Windows PowerShell", AUTO_WIN, "", "macOS 或 Linux", AUTO_UNIX, "",
             "在 CyberHand 浮窗里发送", PROMPTS["zh/hello"], "",
             "使用 OpenCode Go 时，在「会话请求头」填 " + GO_KEY + "。只填名称。", "",
             "章节",
@@ -91,10 +100,13 @@ def description(lang, chapters):
     else:
         intro = [
             "CyberHand 01 | Install CyberHand and get your first reply", "",
-            "Ask an AI assistant to install CyberHand with the installation skill, or follow the npm or release script steps.",
-            "Jump to your provider, save your settings, select your main model and send a message from the floating window.", "",
+            "Use the installation skill with an existing AI assistant or install CyberHand with one command. You can also use npm or inspect the scripts first.",
+            "Use the tray menu to set up your provider, or skip to the chapter on editing configuration files.",
+            "Choose the media inputs your provider supports, save the model and select it. Then send a message from the floating window.", "",
             "Project page  " + project + "/blob/main/README.en.md", "",
             "Send this to your current assistant", REQUEST, "",
+            "These commands run the official installer immediately. Check the repository address and use just one.", "",
+            "Windows PowerShell", AUTO_WIN, "", "macOS or Linux", AUTO_UNIX, "",
             "Send this from CyberHand", PROMPTS["en/hello"], "",
             "For OpenCode Go, enter " + GO_KEY + " in Session header. Enter the name alone.", "",
             "Chapters",
@@ -149,7 +161,8 @@ def write_notes(folder,cues,edition):
         heading=f"## {at}  {name}"
         aid.extend([heading,"",row["intro"],""])
         for caption,value in row["fields"]:
-            aid.extend(["**"+caption+"**","","```text",value,"```",""])
+            syntax="json" if value.startswith("{") else "text"
+            aid.extend(["**"+caption+"**","","```"+syntax,value,"```",""])
         aid.extend(["- "+v for v in row["tips"]])
         aid.extend(["","  ·  ".join(f"[{v}]({url})" for v,url in row["links"]), ""])
         talk.extend([heading,""])
@@ -185,7 +198,13 @@ def write_notes(folder,cues,edition):
     hero(canvas,cues[0].at(3.15))
     pixel=surface.makeImageSnapshot().toarray(colorType=sk.ColorType.kRGBA_8888_ColorType)
     Image.fromarray(pixel).convert("RGB").save(folder/(suffix+".jpg"),quality=94,subsampling=0)
-    edition[lang]=dict(name=label,title=title,duration=table[-1]["end"],chapters=table)
+    # A selector in the file chapter keeps the provider name in all
+    # documents consistent, including slash-qualified gateway model IDs.
+    # The static handout retains the profile demonstrated in the film.
+    profiles={("local" if key=="studio" else key): docs("files",lang,profile=key)
+              for key in CATALOG if key!=DEMO}
+    edition[lang]=dict(name=label,title=title,duration=table[-1]["end"],chapters=table,
+                       profiles=profiles,example=DEMO)
     print(lang,len(cues),"takes,",len(table),"chapters,",clock(table[-1]["end"]),flush=True)
 
 

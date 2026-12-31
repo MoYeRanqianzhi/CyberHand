@@ -54,6 +54,20 @@
         "rate_en": 1.0
       },
       {
+        "id": "qwen-inputs",
+        "shot": "inputs:qwen",
+        "clicks_zh": [0.324, 0.463],
+        "clicks_en": [0.289, 0.427],
+        "zh": "在输入一栏，加上图片和视频。输出保留文本。",
+        "say": "在输入一栏，加上图片和视频，输出保留文本。  ",
+        "en": "Under Input, add Image and Video. Keep text output.",
+        "voice_en": "Under Input, add Image and Video. Keep text output.",
+        "rate_zh": 0.871,
+        "rate_en": 0.976,
+        "min": 4.38,
+        "take_zh": 2001
+      },
+      {
         "id": "qwen-done",
         "shot": "qwen:done",
         "zh": "套餐用来交互式工作。配置好之后，直接在浮窗里提问。",
@@ -100,15 +114,42 @@
       {
         "id": "qwencloud-deployed",
         "shot": "qwencloud:deployed",
-        "zh": "保存后，添加套餐里支持的模型，再设为主模型。订阅额度用在交互式对话里。",
-        "say": "保存后。添加套餐里支持的模型。再设为主模型。订阅额度用在交互式对话里。",
-        "en": "Save, add a model on your plan, and select it. Use your subscription for interactive requests.",
-        "voice_en": "Save, add a model on your plan, and select it.   Use your subscription for interactive requests.",
-        "take_zh": 257,
-        "rate_zh": 0.906,
-        "take_en": 256,
-        "rate_en": 1.02,
-        "min": 6.4
+        "zh": "点保存，添加模型。这里也用套餐里的千问三点八 Flash。",
+        "say": "点保存，添加模型，这里也用套餐里的千问三点八 Flash。  ",
+        "en": "Save the provider. Add the same Qwen 3.8 Flash model from your plan.",
+        "voice_en": "Save the provider.   Add the same Qwen three point eight Flash model from your plan.",
+        "rate_zh": 0.871,
+        "rate_en": 1.01,
+        "take_zh": 2001,
+        "take_en": 2002
+      },
+      {
+        "id": "qwencloud-inputs",
+        "shot": "inputs:qwencloud",
+        "clicks_zh": [0.235, 0.38],
+        "clicks_en": [0.235, 0.38],
+        "zh": "输入勾上图片和视频，工具调用也要开着。",
+        "say": "输入勾上图片和视频。工具调用也要开着。",
+        "en": "Select Image and Video under Input. Leave tool calling on.",
+        "voice_en": "Select Image and Video under Input. Leave tool calling on.",
+        "rate_zh": 0.849,
+        "rate_en": 0.97,
+        "min": 4.38,
+        "take_zh": 2000,
+        "take_en": 2104
+      },
+      {
+        "id": "qwencloud-done-direct",
+        "shot": "qwencloud:done",
+        "zh": "保存，再设为主模型。用浮窗就能和它对话了。",
+        "say": "保存。再设为主模型。用浮窗就能和它对话了。",
+        "en": "Save and select the model to use it in the floating window.",
+        "voice_en": "Save and select the model to use it in the floating window.",
+        "rate_zh": 0.849,
+        "rate_en": 1.01,
+        "min": 4.65,
+        "take_zh": 2000,
+        "take_en": 2002
       }
     ]
   },
@@ -145,14 +186,28 @@
       {
         "id": "token-deployed",
         "shot": "token:deployed",
-        "zh": "从套餐支持的文本模型里选一个。用这里的 Flash，保存，再设为主模型。",
-        "say": "从套餐支持的文本模型里选一个。用这里的 Flash，保存，再设为主模型。",
-        "en": "Add a model from the list for your plan. Here we use Flash. Save and select the model.",
-        "voice_en": "Add a model from the list for your plan. Here we use Flash. Save and select the model.",
-        "take_zh": 23,
-        "rate_zh": 0.86,
-        "take_en": 32,
-        "rate_en": 1.0
+        "zh": "保存百炼的套餐渠道，再从支持列表里复制 Flash 的模型名。",
+        "say": "保存百炼的套餐渠道。再从支持列表里复制 弗莱什 的模型名。",
+        "en": "Save this plan as a provider. Then copy the Flash model ID from your plan’s catalog.",
+        "voice_en": "Save this plan as a provider. Then copy the Flash model I D from your plan’s catalog.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "take_zh": 2000,
+        "take_en": 2000
+      },
+      {
+        "id": "token-inputs",
+        "shot": "inputs:token",
+        "clicks_zh": [0.265, 0.403],
+        "clicks_en": [0.258, 0.397],
+        "zh": "百炼这里也勾选图片和视频。工具调用保持开启。",
+        "say": "百炼这里也勾选图片和视频。工具调用保持开启。",
+        "en": "Here too, select Image and Video. Keep tools enabled.",
+        "voice_en": "Here too, select Image and Video.   Keep tools enabled.",
+        "rate_zh": 0.838,
+        "rate_en": 0.959,
+        "min": 4.38,
+        "take_en": 2001
       },
       {
         "id": "token-done",
@@ -201,15 +256,38 @@
       {
         "id": "coding-deployed",
         "shot": "coding:deployed",
-        "zh": "模型名也要换成这个套餐支持的版本。点保存，设为主模型，就能交互使用。",
-        "say": "模型名也要换成这个套餐支持的版本。点保存，设为主模型，就能交互使用。",
-        "en": "Add the exact model version listed on your plan. Save and select it for interactive use.",
-        "voice_en": "Add the exact model version listed on your plan. Save and select it for interactive use.",
-        "take_zh": 254,
-        "rate_zh": 0.835,
-        "take_en": 4,
-        "rate_en": 1.0,
-        "min": 6.4
+        "zh": "看清订单支持的型号。这个套餐里，我们用千问三点七 Plus。",
+        "say": "看清订单支持的型号。这个套餐里，我们用千问三点七 Plus。",
+        "en": "Check the exact models on your plan. For this one, we’ll use Qwen 3.7 Plus.",
+        "voice_en": "Check the exact models on your plan. For this one, we’ll use Gwen three point seven Plus.",
+        "rate_zh": 0.838,
+        "rate_en": 0.976
+      },
+      {
+        "id": "coding-inputs",
+        "shot": "inputs:coding",
+        "clicks_zh": [0.683],
+        "clicks_en": [0.673],
+        "zh": "这个套餐支持图片理解，记得把图片输入勾上。",
+        "say": "这个套餐支持图片理解，记得把图片输入勾上。",
+        "en": "This plan supports image understanding. Select Image under Input.",
+        "voice_en": "This plan supports image understanding. Select Image under Input.",
+        "rate_zh": 0.838,
+        "rate_en": 0.98,
+        "min": 3.7,
+        "take_en": 2000
+      },
+      {
+        "id": "coding-done-direct",
+        "shot": "coding:done",
+        "zh": "点保存，设为主模型。这样就能使用原来套餐的额度了。",
+        "say": "点保存，设为主模型，这样就能使用原来套餐的额度了。  ",
+        "en": "Save and select the model to use your existing plan.",
+        "voice_en": "Save and select the model to use your existing plan.",
+        "rate_zh": 0.871,
+        "rate_en": 0.976,
+        "min": 4.65,
+        "take_zh": 2001
       }
     ]
   },
@@ -254,6 +332,21 @@
         "rate_zh": 0.86,
         "take_en": 702,
         "rate_en": 0.972
+      },
+      {
+        "id": "minimax-inputs",
+        "shot": "inputs:minimax",
+        "clicks_zh": [0.656, 0.805],
+        "clicks_en": [0.51, 0.651],
+        "zh": "想让它分析照片或视频，就在输入这一行，勾选图片和视频。",
+        "say": "想让它分析照片或视频，就在输入这一行，勾选图片和视频。  ",
+        "en": "To analyze photos or clips, select Image and Video in the input row.",
+        "voice_en": "To analyze photos or clips, select Image and Video in the input row.",
+        "rate_zh": 0.871,
+        "rate_en": 0.994,
+        "min": 4.85,
+        "take_zh": 2001,
+        "take_en": 2003
       },
       {
         "id": "minimax-done",
@@ -316,15 +409,41 @@
       {
         "id": "glm-deployed",
         "shot": "glm:deployed",
-        "zh": "保存渠道。添加模型时，照着你的模型列表填版本。这里用 GLM 5.4，保存并选用。",
-        "say": "保存渠道。添加模型时，照着你的模型列表填版本。这里用 G L M 五点四，保存并选用。",
-        "en": "Save the provider. Use the model name in your catalog. Here we use version 5.4. Save it and select it.",
-        "voice_en": "Save the provider.   Use the model name in your catalog.   Here we use version 5.4.   Save it and select it.",
-        "take_en": 35,
-        "rate_en": 1.0,
-        "min": 6.4,
-        "take_zh": 256,
-        "rate_zh": 0.88
+        "zh": "填好密钥，保存渠道。再点添加模型，这里选 GLM 5.4。",
+        "say": "填好密钥。  保存渠道。  再点添加模型。  这里选 G L M 五点四。  ",
+        "en": "Enter the key, save the provider and add a model. We’ll use GLM 5.4.",
+        "voice_en": "Enter the key, save the provider and add a model.   We’ll use G L M five point four.",
+        "rate_zh": 0.883,
+        "rate_en": 0.959,
+        "take_zh": 2004,
+        "take_en": 2001
+      },
+      {
+        "id": "glm-inputs",
+        "shot": "inputs:glm",
+        "clicks_zh": [0.259, 0.44],
+        "clicks_en": [0.245, 0.413],
+        "zh": "打开图片和视频输入，输出用文本。",
+        "say": "打开图片和视频输入，输出用文本。  ",
+        "en": "Turn on Image and Video under Input. Use text for the output.",
+        "voice_en": "Turn on Image and Video under Input. Use text for the output.",
+        "rate_zh": 0.871,
+        "rate_en": 0.976,
+        "min": 3.9,
+        "take_zh": 2001
+      },
+      {
+        "id": "glm-done-direct",
+        "shot": "glm:done",
+        "zh": "点保存，再点设为主模型。看到选中的标记就好了。",
+        "say": "点保存。再点设为主模型。看到选中的标记就好了。",
+        "en": "Save, then select Use model. Look for the check mark.",
+        "voice_en": "Save, then select Use model. Look for the check mark.",
+        "rate_zh": 0.849,
+        "rate_en": 0.994,
+        "min": 4.65,
+        "take_zh": 2000,
+        "take_en": 2003
       }
     ]
   },
@@ -361,14 +480,28 @@
       {
         "id": "kimi-deployed",
         "shot": "kimi:deployed",
-        "zh": "添加模型。这里用 Kimi K3.1 Pro，注意模型名里的小数点和短横线。",
-        "say": "添加模型。这里用基米 K 三点一 Pro，注意模型名里的小数点和短横线。",
-        "en": "Add this model. Copy the entire name. Include all the punctuation.",
-        "voice_en": "Add this model.   Copy the entire name.   Include all the punctuation.",
-        "take_zh": 256,
-        "rate_zh": 0.88,
-        "take_en": 53,
-        "rate_en": 0.965
+        "zh": "保存后添加 Kimi K3.2 Flash。模型名里的小数点和短横线都要保留。",
+        "say": "保存后添加 基米，K 三点二 Flash，模型名里的小数点和短横线都要保留。",
+        "en": "Save and add Kimi K3.2 Flash. Keep the decimal point and both dashes.",
+        "voice_en": "Save, and, add Key me, Kay three point two Flash. Keep the decimal point and both dashes.",
+        "rate_zh": 0.845,
+        "rate_en": 1.05,
+        "take_zh": 2105,
+        "take_en": 2102
+      },
+      {
+        "id": "kimi-inputs",
+        "shot": "inputs:kimi",
+        "clicks_zh": [0.455, 0.608],
+        "clicks_en": [0.243, 0.39],
+        "zh": "让它看截图或者读视频，把图片和视频这两项都勾上。",
+        "say": "让它看截图或者读视频，把图片和视频这两项都勾上。",
+        "en": "Select Image and Video so it can understand screenshots and video clips.",
+        "voice_en": "Select Image and Video so it can understand screenshots and video clips.",
+        "rate_zh": 0.838,
+        "rate_en": 0.98,
+        "min": 4.38,
+        "take_en": 2000
       },
       {
         "id": "kimi-done",
@@ -427,17 +560,30 @@
         "rate_en": 0.972
       },
       {
+        "id": "mimo-inputs",
+        "shot": "inputs:mimo",
+        "clicks_zh": [0.556, 0.657, 0.763],
+        "clicks_en": [0.643, 0.741, 0.84],
+        "zh": "小米这个模型还能听录音。看输入这一行，图片、音频、视频，三项都勾上。",
+        "say": "小米这个模型还能听录音。  看输入这一航。  图片、音频、视频。  三项都勾上。  ",
+        "en": "This model can listen to recordings too. Under Input, select Image, Audio and Video.",
+        "voice_en": "This model can listen to recordings too.   Under Input, select Image, Audio and Video.",
+        "rate_zh": 0.883,
+        "rate_en": 1.025,
+        "min": 5.9,
+        "take_zh": 2004,
+        "take_en": 2004
+      },
+      {
         "id": "mimo-done",
         "shot": "mimo:done",
-        "zh": "保持文字输入、文字输出和工具调用开启。保存模型，选它做主模型。",
-        "say": "保持文字输入、文字输出和工具调用开启。保存模型，选它做主模型。",
-        "en": "Check these three settings before you save. Select this model for the floating window.",
-        "voice_en": "Check these three settings before you save. Select this model for the floating window.",
-        "take_zh": 256,
-        "rate_zh": 0.88,
-        "take_en": 254,
-        "rate_en": 0.98,
-        "min": 5.56
+        "zh": "输出选文本，工具调用保持开启。保存，再设为主模型。",
+        "say": "输出选文本，工具调用保持开启。保存，再设为主模型。",
+        "en": "Keep text output and tools enabled. Save and select the model.",
+        "voice_en": "Keep text output and tools enabled.   Save and select the model.",
+        "rate_zh": 0.838,
+        "rate_en": 1.025,
+        "take_en": 2004
       }
     ]
   }

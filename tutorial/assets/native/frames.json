@@ -3,15 +3,15 @@
   "frames": {
     "en/bailian-active": {
       "kind": "page",
-      "map": "a623b46a10",
+      "map": "00de85283d",
       "parent": "en/studio-active",
-      "sha256": "5a6f83e77c626bc9af6aad09dfa2e3e1052fab1f25d9425efe61a64a7a6d9bc5"
+      "sha256": "fc9883b3643ca65b2e9368ecda320bfcc9915fbe41d504848a21de2f550cc20d"
     },
     "en/bailian-added": {
       "kind": "page",
-      "map": "11931ba2a6",
+      "map": "12a0f48fdd",
       "parent": "en/studio-added",
-      "sha256": "ecbb92e5204c247aea156a26ee9f0e71c205ba7849330a019503b79222effddb"
+      "sha256": "f08ee207e7b465d6632ac8032d0178b07d975c30f633ef9f3cf3de8c97e3600d"
     },
     "en/bailian-channel": {
       "kind": "page",
@@ -23,19 +23,31 @@
       "kind": "page",
       "map": "273d997765",
       "parent": "en/studio-deployed",
-      "sha256": "b01b8284ed2458523588f3b0fa9811db83bc27c4c63941bff1f69ea797734bb1"
+      "sha256": "d04d5e766166d9b459639f06548f5bac3833b1023a326b9efc312ad4fb0e6175"
+    },
+    "en/bailian-image": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "en/studio-image",
+      "sha256": "6e9379ef77d5f5100bdc711f9d8af6a8ecebf4adb8028c3f534c320f4cd4df37"
+    },
+    "en/bailian-video": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "en/studio-image",
+      "sha256": "e3c54214da32ecd72cee51a512ef4fed36737568eeb57dfa96405f4764846f3f"
     },
     "en/claude-active": {
       "kind": "page",
-      "map": "695005ab68",
+      "map": "0a12fdfabc",
       "parent": "en/studio-active",
-      "sha256": "06d826a77cb04e03baea656f4d443db39c48cbe77169225ed7a3e4b4c85756f5"
+      "sha256": "37145d9e14422f630b134d2f4930cf02f7540a84466d27e24a03212bd0b8c295"
     },
     "en/claude-added": {
       "kind": "page",
-      "map": "bd795ab4ec",
+      "map": "adc1f6db56",
       "parent": "en/studio-added",
-      "sha256": "83b4486c4ae732ce253e69f1fe42fb089ecc9170612f90dc22507193b799a9cd"
+      "sha256": "4e522dc5e6ee89fe56e2a07039629a6e59ff711b1b41f8a069cc0007b46613c3"
     },
     "en/claude-channel": {
       "kind": "page",
@@ -47,7 +59,13 @@
       "kind": "page",
       "map": "09d53a5044",
       "parent": "en/studio-deployed",
-      "sha256": "5b20fbf512d1008394617b912550c1586c5818dac140522575bddd2611191802"
+      "sha256": "08994cac159d1fece9917933a18ba1dbbc6d9cddfde9479707703fef5bdce5b3"
+    },
+    "en/claude-image": {
+      "kind": "page",
+      "map": "09d53a5044",
+      "parent": "en/studio-image",
+      "sha256": "3732947163834decc16dedda820e251d9a3dd96465996c701eb3c6abe8df4c48"
     },
     "en/claude-menu": {
       "kind": "page",
@@ -57,15 +75,15 @@
     },
     "en/cloud-active": {
       "kind": "page",
-      "map": "1671195952",
+      "map": "2a1367a632",
       "parent": "en/studio-active",
-      "sha256": "8ed18de941b8f68473283d586be69636d4baf6b3fdc68e687d9af47a0d581643"
+      "sha256": "3e4f10db07b23a33cfec1402c65dddfae30a7a17792bec1418b196f8e62b8162"
     },
     "en/cloud-added": {
       "kind": "page",
-      "map": "869f830ac3",
+      "map": "11d9c5e250",
       "parent": "en/studio-added",
-      "sha256": "e3a2b782479fbf6d2ef96769c074cb33758ab78503d2763ca46e00d388beb538"
+      "sha256": "30b54e936bd8505f43069084c4a83256cf69bdf858eca9201dd45d4ad8a28b30"
     },
     "en/cloud-channel": {
       "kind": "page",
@@ -77,19 +95,25 @@
       "kind": "page",
       "map": "f0f1876102",
       "parent": "en/studio-deployed",
-      "sha256": "f7dedeb903ca8cb823dabcc7e048a950e4426293c1fca3c5f27c3ef84dad102d"
+      "sha256": "a5626af7e8ec767eef919a09e2cb442bd3ddf81f64a1e354769e0c9be6a31e89"
+    },
+    "en/cloud-image": {
+      "kind": "page",
+      "map": "f0f1876102",
+      "parent": "en/studio-image",
+      "sha256": "2efe97fee3ceb1b9bfc50699c61a215b07bf1a2c9546ee610c46d6d75ccf7f0d"
     },
     "en/coding-active": {
       "kind": "page",
       "map": "9211ead0c6",
       "parent": "en/studio-active",
-      "sha256": "3bb03e5d597472c60f709d4e48a9f5618f98dbca69af1b79d17406d06c15237d"
+      "sha256": "441dd3937a20fc0f1f1d02c1337850ec15a0895ddae5150775aa7030d4eda73b"
     },
     "en/coding-added": {
       "kind": "page",
       "map": "0d08b12cfa",
       "parent": "en/studio-added",
-      "sha256": "229a57ef212b391258274927162b4d3dc11fd6ff2bbbd15d04beecb25c73c1e5"
+      "sha256": "725ed133274d278c57e6d0a224cbdd597ab53d6709ab8cca9d3cac9a1dbfa4d5"
     },
     "en/coding-channel": {
       "kind": "page",
@@ -103,17 +127,23 @@
       "parent": "en/studio-deployed",
       "sha256": "40ac17f71aa04272c3d2bba75f8a6b1f5025cb5222a9cee425afebef89d4f359"
     },
+    "en/coding-image": {
+      "kind": "page",
+      "map": "9fd7db8630",
+      "parent": "en/studio-image",
+      "sha256": "7c1c5dfffb958d41b5be6a7eebb78e12d486ef32408e13524a8fa05a07b9d567"
+    },
     "en/deepseek-active": {
       "kind": "page",
       "map": "0a1bd8797d",
       "parent": "en/studio-active",
-      "sha256": "d28c11bb1c414834ccd4e0270ff03d9a237469c395d43d1d196b0267011f962c"
+      "sha256": "e488499c86729a1a23fc7472b78efd61a9d6e2eeacc861aae5d7d5db37b8be6f"
     },
     "en/deepseek-added": {
       "kind": "page",
       "map": "6d80f38351",
       "parent": "en/studio-added",
-      "sha256": "9cc04dcf7be31ad775971841524b33f82153eb703587fb0470f570fd69d7edd3"
+      "sha256": "6f44ea17ceaf925807d037eba0c797fb21be5aea8de22ed43bdb7692801e8620"
     },
     "en/deepseek-channel": {
       "kind": "page",
@@ -127,17 +157,23 @@
       "parent": "en/studio-deployed",
       "sha256": "08fb2da2b3f081bb4838d9fd9f2ebff05a004ad37a4cefb6dcb2a02b1f460d20"
     },
+    "en/deepseek-image": {
+      "kind": "page",
+      "map": "57d48ff8ec",
+      "parent": "en/studio-image",
+      "sha256": "90990d38e4f65307f5179c54bcca43b6c6207449c9dae1431a5991dab95256ab"
+    },
     "en/glm-active": {
       "kind": "page",
       "map": "9109772922",
       "parent": "en/studio-active",
-      "sha256": "6f6bb444714bb8bba16b8413d0e87f20b41b8abb1536b2bec91df00ac6c525f4"
+      "sha256": "4e748ecf39edaa0c9511d2b5efbd8a26698ad4de20155f129d5096dc10cb0010"
     },
     "en/glm-added": {
       "kind": "page",
       "map": "b5810c328d",
       "parent": "en/studio-added",
-      "sha256": "d0c5131aabe5a1d54a97e8b32f9478a7f3ce8af42ca568387c037fe88c8dc866"
+      "sha256": "69473abdc318664438cf59b8df0a7c9feac9993e1abfac2ac59fd864355c13c8"
     },
     "en/glm-channel": {
       "kind": "page",
@@ -151,17 +187,29 @@
       "parent": "en/studio-deployed",
       "sha256": "0e2d2ee59104f1fe3e190b770a410d1e33db656fb0d0dc6b310b81f0878a6a01"
     },
+    "en/glm-image": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "en/studio-image",
+      "sha256": "a4c7a03d435f7427106b43f1d7ee1e4f06cb2836e0788bf72e20d46bec32266d"
+    },
+    "en/glm-video": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "en/studio-image",
+      "sha256": "ff439fd5c6476f4f4b52f99d52ddbb65f332781d79217387c7f7b133c9227d5e"
+    },
     "en/go-active": {
       "kind": "page",
-      "map": "74f4785ed7",
+      "map": "bfe56fffa8",
       "parent": "en/studio-active",
-      "sha256": "0f2cd5df043c725640ce2d7ae62d1aab8b43a9b98beb71880b24c04c3ec60a46"
+      "sha256": "06605e9aa02ac62fd853de403d3841eb04723a6edb612ff70262362ec2a4b2ab"
     },
     "en/go-added": {
       "kind": "page",
-      "map": "b208fbe528",
+      "map": "4fda298a85",
       "parent": "en/studio-added",
-      "sha256": "16ecb55bf2983596d21800d02e13a9c4c5ffa0589d18fada11dd42a48832ae91"
+      "sha256": "56ec4e9851e1d1674b1d49f8ae768de35d93bc31f9b67043d3e347a21a182626"
     },
     "en/go-address": {
       "kind": "page",
@@ -185,13 +233,19 @@
       "kind": "page",
       "map": "58f14732ea",
       "parent": "en/studio-deployed",
-      "sha256": "d2c47811be73344fc55a54eedefa800333ac7847bbca6b815c4f66e214dbcc39"
+      "sha256": "763d70c8a2b550147a1fed0040f77e75eec2e83a545ae9f3f767ee2787da3844"
     },
     "en/go-empty": {
       "kind": "page",
       "map": "58f14732ea",
       "parent": "en/studio-deployed",
       "sha256": "3a2f778fd26850e14800c7190b93ea46b6c6857a9c4a1a299eac2b3f8e5c94d1"
+    },
+    "en/go-image": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "en/studio-image",
+      "sha256": "1ff580e72130bf849298952d257140531a0a709821d36ac560122b7483330bfc"
     },
     "en/go-menu": {
       "kind": "page",
@@ -237,15 +291,15 @@
     },
     "en/kimi-active": {
       "kind": "page",
-      "map": "8718657842",
+      "map": "35394ad047",
       "parent": "en/studio-active",
-      "sha256": "284ade978f44f0ff727110a152bc00c5a7194746cf62e31cdc31901e9e6ba954"
+      "sha256": "87693975d94938fa761222e202660894955ab321528ed534b475e84ec514ca97"
     },
     "en/kimi-added": {
       "kind": "page",
-      "map": "2d1e2f0b01",
+      "map": "6aa78c89b3",
       "parent": "en/studio-added",
-      "sha256": "490ddfb11e1d53cd5e419707932a1a52d642c63a77a0fac578257499f11852f1"
+      "sha256": "b7babec5d59a825b42f335f919b772a0ac94456b142d4752dc1eb0181dc0e4e9"
     },
     "en/kimi-channel": {
       "kind": "page",
@@ -257,7 +311,19 @@
       "kind": "page",
       "map": "4b040c8589",
       "parent": "en/studio-deployed",
-      "sha256": "61799d7fea8a58dbb4ce5ff4a6f259f7619a7feb845ccb7e13ccd7091be56d64"
+      "sha256": "41fc8046007a7bffbbb61ffe378c39aa04b4e948a415436eab639735d7427ad8"
+    },
+    "en/kimi-image": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "en/studio-image",
+      "sha256": "7c0e6dc14bb652f1f32e531f7ec5f866c72cc088ebf95ba71edd016aa61d8093"
+    },
+    "en/kimi-video": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "en/studio-image",
+      "sha256": "9cd0bd244fd5f16e1dcd24781befa8769fb318d216a12760181a0fd3f23a7460"
     },
     "en/learn": {
       "kind": "line",
@@ -269,13 +335,19 @@
       "kind": "page",
       "map": "15ba9b6699",
       "parent": "en/studio-active",
-      "sha256": "d8c09095f6b282fc40516b21cff5132ee9ef8998afa608eb6b2c171e05761ae7"
+      "sha256": "b3a6edabb9b9504c7d48c0baa3ea48984ba0efc7735007d064a071a9c286b4b3"
     },
     "en/mimo-added": {
       "kind": "page",
       "map": "3a132785bc",
       "parent": "en/studio-added",
-      "sha256": "862116dc0b79289dbedacfc0301c0bfae312958546fab458041d8abe51fbae47"
+      "sha256": "7105c2e33ca81feff1881e4e15d3b560e7625faad122fa1182c5664df3b4e538"
+    },
+    "en/mimo-audio": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "en/studio-image",
+      "sha256": "6527621992c34a5f808c7968d75c291d5af081ff7b76e76c37028adeca53c4df"
     },
     "en/mimo-channel": {
       "kind": "page",
@@ -289,17 +361,29 @@
       "parent": "en/studio-deployed",
       "sha256": "ecd7d99b9d850bdbe89738876925ba10ec30719e246468ba78936d9c54dd3449"
     },
+    "en/mimo-image": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "en/studio-image",
+      "sha256": "a2a1823cb3822ecef737ab559d47a16b9c3b7f66a3924b484c5e08b46f095a02"
+    },
+    "en/mimo-video": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "en/studio-image",
+      "sha256": "0f9d3442496fa7785ad32450bb8a1eae77e9274f5e98f53a17ea09b1fd007ed6"
+    },
     "en/minimax-active": {
       "kind": "page",
       "map": "67b97e8d3a",
       "parent": "en/studio-active",
-      "sha256": "1b378b9b3c6e7222babfd093a963d31137f53a7f8cfacd8559031c4c9bde8e86"
+      "sha256": "6334a29697d0eac1d6ffb4ac3074cc86601c47ae76a453c635270d2f62c6f6b3"
     },
     "en/minimax-added": {
       "kind": "page",
       "map": "4a61e63e91",
       "parent": "en/studio-added",
-      "sha256": "61b6c3d8490248d0dba8b0f2ac1eb466059bd15b44a6da19aa4c9be775ae38c6"
+      "sha256": "b4dc29ab3c7636da448d53b5d23341994b1384b2e3ceb1c1540d63bec0220e52"
     },
     "en/minimax-channel": {
       "kind": "page",
@@ -313,23 +397,41 @@
       "parent": "en/studio-deployed",
       "sha256": "2d6f967d174c43bd90a55c35ee617bdd06414729cd86bf51000cfb7fbe828c0c"
     },
+    "en/minimax-image": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "en/studio-image",
+      "sha256": "f34fde60448a8e51dcf56d7b12eec65e889a602a5aa9b595ce1dde7dfd1d0d41"
+    },
+    "en/minimax-video": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "en/studio-image",
+      "sha256": "32c2c582db633a9e30357f4daae2bca0097aaabae9b34541c8633a1fb6d4b1ba"
+    },
     "en/openai-active": {
       "kind": "page",
-      "map": "fff6e29488",
+      "map": "a99e52ab95",
       "parent": "en/studio-active",
-      "sha256": "003c046c9415e7c8c5bab8143af265dde397a1e1c00bfd66426a8a29048af6d5"
+      "sha256": "4c8b3b2d450df8675cb7f9bee7606325cd32fb512e0bff59177af7d7a770b920"
     },
     "en/openai-added": {
       "kind": "page",
-      "map": "68cb5652e9",
+      "map": "17139653c8",
       "parent": "en/studio-added",
-      "sha256": "1dbc3daed4992f1650df3a2c7dee17f02249c6d428e43b4e942a47e319ee12da"
+      "sha256": "8cfbe7edef492e73a37f93fa3be69bd48069104ecb2d4b50f3f0bdef55e5eac4"
     },
     "en/openai-address": {
       "kind": "page",
       "map": "c6481a9a5f",
       "parent": "en/studio-channel",
       "sha256": "d04916d5cf1f0f058b868d4e7ceec37bf231e2fd28c0862728cc33bbb2dbeba1"
+    },
+    "en/openai-audio": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "en/studio-image",
+      "sha256": "45dc79d6b35153b1c429ce4462e2bdac7d7db7af7f5f7ea9345deeea75f65113"
     },
     "en/openai-blank": {
       "kind": "page",
@@ -347,7 +449,7 @@
       "kind": "page",
       "map": "9c748a2966",
       "parent": "en/studio-deployed",
-      "sha256": "0550723b81b15f377e085f7ac4328c765e273c4e15442df9717c4dbc0cd6816a"
+      "sha256": "5f6ced778a2627602ddf9f03a092918313363585af357b75d53813c4bff1ee7b"
     },
     "en/openai-empty": {
       "kind": "page",
@@ -358,8 +460,8 @@
     "en/openai-image": {
       "kind": "page",
       "map": "9c748a2966",
-      "parent": "en/studio-deployed",
-      "sha256": "debfcdc0a3240edbe88b6f5413a775e264124c72346491f957666d088e9d130c"
+      "parent": "en/studio-image",
+      "sha256": "027083d5e0c96b607272c4e318b1bfb4f9665bfae73226ca98b47e9386c56a60"
     },
     "en/openai-menu": {
       "kind": "page",
@@ -397,6 +499,12 @@
       "parent": "en/studio-channel",
       "sha256": "45fbf9702b4306814589357e40c4035d4a35b37c430e3ff7350b3f4c87ff93e5"
     },
+    "en/openai-video": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "en/studio-image",
+      "sha256": "8fcc124cf528dddeb0e6c4386b387182554c2af9e232bf0bcfbdcc4a0b30d035"
+    },
     "en/pick": {
       "kind": "line",
       "map": "",
@@ -407,13 +515,13 @@
       "kind": "page",
       "map": "e2b3dd84c4",
       "parent": "en/studio-active",
-      "sha256": "da34f392600015f28f77b75e9d4a6160414d3581666a40488e561680bb197b0d"
+      "sha256": "7f9ba553fc269e4d18f5247b846d88e1cbb64bc7b7c53af55946e9b11bc0543a"
     },
     "en/qwen-added": {
       "kind": "page",
       "map": "102a6c04aa",
       "parent": "en/studio-added",
-      "sha256": "629e0fbb0f036a8fdd2dc76052e5f29b4e9f489476d7c3d9af78f57d044b1a11"
+      "sha256": "6dc790c7363038f6a78f578c01e3dfcdf2036995da93aa5218c6e223ef9f99e7"
     },
     "en/qwen-channel": {
       "kind": "page",
@@ -427,17 +535,29 @@
       "parent": "en/studio-deployed",
       "sha256": "20acd7c16e8748960748b47bd9a85b65282b9ac0cc149566d975a40d2f4f6e96"
     },
+    "en/qwen-image": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "en/studio-image",
+      "sha256": "1c103fe6b19b5067f7dc3c3194f62c8f1731b801cc8b90697655c3ab0bcf6719"
+    },
+    "en/qwen-video": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "en/studio-image",
+      "sha256": "8b424321f216b9fd34c7cbebe7cfeb253fb0de12c43b9ec7030ad6c8118821c8"
+    },
     "en/qwencloud-active": {
       "kind": "page",
       "map": "b1d89202c2",
       "parent": "en/studio-active",
-      "sha256": "b1c243fa93b0de63db3f61da38c33cc92e3c4ce1b3b4d8fbd78777e456a8ae5a"
+      "sha256": "44adf9f54c58d469c67fba26e7315f1c3635ff0bebc7deb01a62a84b5d34dee6"
     },
     "en/qwencloud-added": {
       "kind": "page",
       "map": "01b7af299b",
       "parent": "en/studio-added",
-      "sha256": "df79000a31eaa050b020db689b38f7dd36884d5f674207e5bf68244b250e4e8e"
+      "sha256": "5cbcd5c2c4982a9cbf6b981317d79510f0e35ccbce5b0c3334faa91b05d286ed"
     },
     "en/qwencloud-channel": {
       "kind": "page",
@@ -451,17 +571,35 @@
       "parent": "en/studio-deployed",
       "sha256": "591f4a92cf15af8c7b7b5a0496081121339560aaa28447be3c5573f1c3ec0e81"
     },
+    "en/qwencloud-image": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "en/studio-image",
+      "sha256": "34dc3a5ee4e4e2085c5d6b3e29ed262711db9a5495659698640c861a5b8c982d"
+    },
+    "en/qwencloud-video": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "en/studio-image",
+      "sha256": "a90efe34235ffafdd2dba6bda825b9259a8f4cb1401f2aa43ce98c159584dd89"
+    },
     "en/relay-active": {
       "kind": "page",
-      "map": "8cd4784490",
+      "map": "56d2386a4d",
       "parent": "en/studio-active",
-      "sha256": "c272c29a9df32a1e58109e529322703ead237bb6b0c7bc6fef0239e25bd285ed"
+      "sha256": "6ec28c570032fa4a49073bbdff913864b5cb95c0bba88c7dd31918122add4a77"
     },
     "en/relay-added": {
       "kind": "page",
-      "map": "f767eb3e17",
+      "map": "1dbf3f8c01",
       "parent": "en/studio-added",
-      "sha256": "a04cb1e389f5dcedcea4444df4ed939745cb924fd5d6e70aa9849cffa4d61b67"
+      "sha256": "2d7422b4bf4c007a6afed57fc19a589d497ff6cf6c0d8bc6f66ec717f3184153"
+    },
+    "en/relay-audio": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "en/studio-image",
+      "sha256": "393b60e31540f5d93c2526f28a79da620405c6a45d57dd3ee75c1c3e64230fac"
     },
     "en/relay-channel": {
       "kind": "page",
@@ -473,13 +611,25 @@
       "kind": "page",
       "map": "7dbd37657f",
       "parent": "en/studio-deployed",
-      "sha256": "082195188aa51225ac6a2efed2de14aea8e670c85f7c79b35285993df06fbf92"
+      "sha256": "d5f06e5db044a45a0a4c9716d253f6633e6b4bdeed47cf211583f505edc69876"
+    },
+    "en/relay-image": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "en/studio-image",
+      "sha256": "6b309ef338e281ed4e045ea0123ee7d23ff63307c65f2a00359326b202d9a6fd"
+    },
+    "en/reload": {
+      "kind": "line",
+      "map": "",
+      "parent": "en/welcome",
+      "sha256": "f45bdf4185fadc4cde278f68db561da32440a27001dc20e5f7ee6a3f584edad7"
     },
     "en/reply": {
       "kind": "en/reply",
       "map": "",
       "parent": "",
-      "sha256": "83b608eab071bd664c4d6ef3635303e8a4b3a0ce808f6489e18fc6e449d0dd19"
+      "sha256": "f169dd9b3ea231b38bfd0d5365ea6679fa522842ac2e8c4cba36bb46dc27d5ae"
     },
     "en/settings": {
       "kind": "line",
@@ -489,15 +639,15 @@
     },
     "en/studio-active": {
       "kind": "page",
-      "map": "a0e37616f3",
+      "map": "5ba3b2eb5c",
       "parent": "zh/studio-active",
-      "sha256": "a530525c4d5cca9f511733c3e0e470ee131939de6c5bc9412e8048034c1d1d97"
+      "sha256": "6359b91f65b0d4840eb34603baaf1ff262ecc3b9c3b1ee767918f837f87d7165"
     },
     "en/studio-added": {
       "kind": "page",
-      "map": "0aa7b43f24",
+      "map": "8924ce682a",
       "parent": "zh/studio-added",
-      "sha256": "4406ea3bc2bce4fb539a90b67f7f31cf56a99b48d345e1dff411d53632fb8ccd"
+      "sha256": "c244873b3bbaae89197c95eb4d23f7b80697f38a5126725dcf55a0c8de0b8ec6"
     },
     "en/studio-address": {
       "kind": "page",
@@ -521,13 +671,19 @@
       "kind": "page",
       "map": "b42ca06d5d",
       "parent": "zh/studio-deployed",
-      "sha256": "28b292c09cc989c250b9b77382a803ded5709c05eb8143b178ebece4645f4a71"
+      "sha256": "0f0548e51582d123bb34963e63eaea11646132f160e14b9396829564fcb04eb5"
     },
     "en/studio-empty": {
       "kind": "page",
       "map": "b42ca06d5d",
       "parent": "en/studio-deployed",
       "sha256": "fb6e21c968e3005c0624506dec784a250e6778c744ab4e699e708abb1f18e07f"
+    },
+    "en/studio-image": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "en/studio-deployed",
+      "sha256": "947dac65a158714878a0798a93aba64570135ef37cb88e61b111e842978c456d"
     },
     "en/studio-menu": {
       "kind": "page",
@@ -563,13 +719,13 @@
       "kind": "page",
       "map": "c2dd7d8e79",
       "parent": "en/studio-active",
-      "sha256": "6a7cad85dbac2616a9ae0c0f3a7b473ff0670feb8ab6cfd52af59489456b838c"
+      "sha256": "760c02bafae92c9ff59146b2b9e54dc1819810a2f61b1d72688ecc27501f29ac"
     },
     "en/token-added": {
       "kind": "page",
       "map": "7243824de0",
       "parent": "en/studio-added",
-      "sha256": "0a168240f6b51f19b5e7d76733f023a96b986229b9023f7c0972e95bf363bfe0"
+      "sha256": "0ab13d592f5ff1cc3aa652f46ba2f69558cab358428bedf6bf34c31b86c57a92"
     },
     "en/token-channel": {
       "kind": "page",
@@ -583,6 +739,60 @@
       "parent": "en/studio-deployed",
       "sha256": "bde454142870960d0520e045b3d4ed60edc320f29db1975bb77be772f97a1bda"
     },
+    "en/token-image": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "en/studio-image",
+      "sha256": "701b18135e76cb68641255e3857e785bd5bd8c1790375e862a9e593b951cb960"
+    },
+    "en/token-video": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "en/studio-image",
+      "sha256": "4ef9f3527ae6eac01d33cdda5b3e6cafc7b5fec7c5f9fd64bd6fad0d977a1f42"
+    },
+    "en/tray-back": {
+      "kind": "en/tray-back",
+      "map": "",
+      "parent": "",
+      "sha256": "2bbd35b4404d18ae1f58124dad6e7f4c92c40d462e79d1286405cd941dcf3316"
+    },
+    "en/tray-manage": {
+      "kind": "en/tray-manage",
+      "map": "",
+      "parent": "",
+      "sha256": "bc9bb436e1896ba473216b702ca451040fc1223023d598c3edae51995831889d"
+    },
+    "en/tray-model": {
+      "kind": "en/tray-model",
+      "map": "",
+      "parent": "",
+      "sha256": "68ed6a64958667ec17e1bc01c143e4912a768e43c7d3912d5b6d300be792c17c"
+    },
+    "en/tray-preferences": {
+      "kind": "en/tray-preferences",
+      "map": "",
+      "parent": "",
+      "sha256": "b49573d3cd109bc9d95ea1f8256db5f57afbc21dfe63fa36213beee8844edda8"
+    },
+    "en/tray-reload": {
+      "kind": "en/tray-reload",
+      "map": "",
+      "parent": "",
+      "sha256": "a591efd2c44228538646972418a87b4c89af43055147acb5f44b418a9a0de2fa"
+    },
+    "en/tray-settings": {
+      "kind": "en/tray-settings",
+      "map": "",
+      "parent": "",
+      "sha256": "0ff7742479679723e96e45bf3417c6e318329eb065838654fe9728d4fc7930f1"
+    },
+    "en/tray-show": {
+      "kind": "en/tray-show",
+      "map": "",
+      "parent": "",
+      "sha256": "6e5d6357ae8007ccd944f0ff7f8cf48f7699f7cd8efada808f2a5ae74567334d"
+    },
     "en/welcome": {
       "kind": "line",
       "map": "",
@@ -591,15 +801,15 @@
     },
     "zh/bailian-active": {
       "kind": "page",
-      "map": "a623b46a10",
+      "map": "00de85283d",
       "parent": "zh/studio-active",
-      "sha256": "66816b763381c00d2f76c751e007c50d9fe38ae515cbeaee08ab7e076bb70c95"
+      "sha256": "e1180b06dd007cb57c7fec55a54b15bd09b050aac710f9a0315c249aaefbb2aa"
     },
     "zh/bailian-added": {
       "kind": "page",
-      "map": "11931ba2a6",
+      "map": "12a0f48fdd",
       "parent": "zh/studio-added",
-      "sha256": "a57e6e41c649b901b75548c81cfdec4882f9f45cf17c8354c1574d7c5d067053"
+      "sha256": "75ca4e14615a762c66c21f311cfec8643b1453fcd8cc2c38dd19f5bf23f9a893"
     },
     "zh/bailian-channel": {
       "kind": "page",
@@ -611,19 +821,31 @@
       "kind": "page",
       "map": "273d997765",
       "parent": "zh/studio-deployed",
-      "sha256": "049f3f9258136b85e2108098e1b1866d7deedda59d395407745fd8bf12cdd494"
+      "sha256": "2994434dc340004dbc428a4a3b7a0072c4b8f91ec5773d175f0a3dbe37aff17e"
+    },
+    "zh/bailian-image": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "zh/studio-image",
+      "sha256": "2144d788f318bd0fe4cc959e139a7658c483e0573d07c3c4aa47cf65544399de"
+    },
+    "zh/bailian-video": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "zh/studio-image",
+      "sha256": "5681950cbe1d86f956d528c88cc1ac982ebaea8bdb0378e1905e3acfa648da25"
     },
     "zh/claude-active": {
       "kind": "page",
-      "map": "695005ab68",
+      "map": "0a12fdfabc",
       "parent": "zh/studio-active",
-      "sha256": "5ef54cbe6f54fd00f2add76422fc757e72ad900b003d0e5902470d56e5501633"
+      "sha256": "4d5152a8fdad805d2310947ec4227b203d91e8b75019dee0abc7ffcd6abfc380"
     },
     "zh/claude-added": {
       "kind": "page",
-      "map": "bd795ab4ec",
+      "map": "adc1f6db56",
       "parent": "zh/studio-added",
-      "sha256": "4af8feef7c36165cc468ef6d83bf1a985d319379013ec571b8ff657b23e96890"
+      "sha256": "42279c29db7fc239996bb43232843fd817f808808fa5e3dd0d3659ac4b806c80"
     },
     "zh/claude-channel": {
       "kind": "page",
@@ -635,7 +857,13 @@
       "kind": "page",
       "map": "09d53a5044",
       "parent": "zh/studio-deployed",
-      "sha256": "29a033a348d1f1239c44bf9f0cc3e566bd17c47dee21ee4e04204bfe3086e737"
+      "sha256": "fcbb0ec9f9aa4dab560008b7aed355ee68c5c5d8dd40d0d3543c38d359590afb"
+    },
+    "zh/claude-image": {
+      "kind": "page",
+      "map": "09d53a5044",
+      "parent": "zh/studio-image",
+      "sha256": "830f8fda21f2e0f888f247cb243b8054d29b70817fb6669e88aef5daf73734b9"
     },
     "zh/claude-menu": {
       "kind": "page",
@@ -645,15 +873,15 @@
     },
     "zh/cloud-active": {
       "kind": "page",
-      "map": "1671195952",
+      "map": "2a1367a632",
       "parent": "zh/studio-active",
-      "sha256": "82f0f215f4f7a6b4aad211bc0c62dcf188924508deb574dba1c5aa44bd92cc04"
+      "sha256": "ec13eb0c2ff4ec23760ed6e617955e5729fe6a4dbf75ccfe82ff6e3e6fab7f8c"
     },
     "zh/cloud-added": {
       "kind": "page",
-      "map": "869f830ac3",
+      "map": "11d9c5e250",
       "parent": "zh/studio-added",
-      "sha256": "95e64a0f2765b0028b1c6d089c5457db8e8cb7a814c0a43a530341199219b02a"
+      "sha256": "899c8d11f88a880dc18769a1002f635672123cf341c0543cb17da6698a6cd37d"
     },
     "zh/cloud-channel": {
       "kind": "page",
@@ -665,19 +893,25 @@
       "kind": "page",
       "map": "f0f1876102",
       "parent": "zh/studio-deployed",
-      "sha256": "61b6663ceb9ed6dcb8558dc0de88ea9142dca5e57c670f6c8d1541759c27d287"
+      "sha256": "6974f2cdd887673527f6ccc93576248baa82ffbcfec286bdbd7b8d5a8ff5eacf"
+    },
+    "zh/cloud-image": {
+      "kind": "page",
+      "map": "f0f1876102",
+      "parent": "zh/studio-image",
+      "sha256": "0ea3682795d0b00132a473e0f6385be82348756a8b5bcfbe1c7a3b63508b8918"
     },
     "zh/coding-active": {
       "kind": "page",
       "map": "9211ead0c6",
       "parent": "zh/studio-active",
-      "sha256": "461187a66a040b6eeef0bb338d23953f9375899c8314d5fe3f34e9d037b6c4e6"
+      "sha256": "38e73047d348b09b3e487d61c0023be23e873964f64d7bb293ad212598fec244"
     },
     "zh/coding-added": {
       "kind": "page",
       "map": "0d08b12cfa",
       "parent": "zh/studio-added",
-      "sha256": "83f9a2134f03a8ed177da7ba1df8c3a9557c2248e6b5e17702bd6e9ded38af1f"
+      "sha256": "c670cc7d174534f554d29ad0313d9be8d16b9c978a0a4dc08c931c57fd8a1e0f"
     },
     "zh/coding-channel": {
       "kind": "page",
@@ -691,17 +925,23 @@
       "parent": "zh/studio-deployed",
       "sha256": "ccc02022516282e177111ece35e520d3a7bb6568c46db871167997bd34d56336"
     },
+    "zh/coding-image": {
+      "kind": "page",
+      "map": "9fd7db8630",
+      "parent": "zh/studio-image",
+      "sha256": "b72f1f88352fb3c6f300aad40dacca2147b3e21f18ab8340bb8907f48cca4d06"
+    },
     "zh/deepseek-active": {
       "kind": "page",
       "map": "0a1bd8797d",
       "parent": "zh/studio-active",
-      "sha256": "38efa3a347e07d5f7285a7db8e1aa31b7081fec85ed02ee70ca822690001075d"
+      "sha256": "1195ec930cae80f227df87df8004ed85174030c859ad254b8d1a20808918b51b"
     },
     "zh/deepseek-added": {
       "kind": "page",
       "map": "6d80f38351",
       "parent": "zh/studio-added",
-      "sha256": "bcbf8b9bcdd4b1a56aa42a62ab1c803b4582035ac742cd46e3dabc0b109e06e7"
+      "sha256": "d189555ba8ed0cf67c3a760936deb9367b023294d98ccfa8a9e41193f1fde217"
     },
     "zh/deepseek-channel": {
       "kind": "page",
@@ -715,17 +955,23 @@
       "parent": "zh/studio-deployed",
       "sha256": "57cf38f746bd83a2f0b378c91ae555f004a4034dac581b62ccec4d1de9e3cf11"
     },
+    "zh/deepseek-image": {
+      "kind": "page",
+      "map": "57d48ff8ec",
+      "parent": "zh/studio-image",
+      "sha256": "74e11888205bf6a4a48b6844a3674dd00cea39ecf3744287ed710a35caf2083f"
+    },
     "zh/glm-active": {
       "kind": "page",
       "map": "9109772922",
       "parent": "zh/studio-active",
-      "sha256": "d7e4d1c68dfe391a54a44f0d1fbd0e926515fabc148c20085cc5a6628de774fd"
+      "sha256": "c48a88e25e443a5189c9989944d7ac661b868ab56f69f49161cb44e13f28ac81"
     },
     "zh/glm-added": {
       "kind": "page",
       "map": "b5810c328d",
       "parent": "zh/studio-added",
-      "sha256": "b9b355668071e06517e2a2fd80fa4e6ca07bb258e4cb1ad13de0e9dea0741806"
+      "sha256": "7cdfc61055e0c9337ab0583c1e54d2ef89afc2c4d2c18fb02671365c6bba91af"
     },
     "zh/glm-channel": {
       "kind": "page",
@@ -739,17 +985,29 @@
       "parent": "zh/studio-deployed",
       "sha256": "679122bf9898786a7e2e417fb6659a6d0eaf6a477b16863e61e6488eac02d3ce"
     },
+    "zh/glm-image": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "zh/studio-image",
+      "sha256": "2755072587007a59ef4382140b32b2b055f247230a1355a1cf320d2bfd4641aa"
+    },
+    "zh/glm-video": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "zh/studio-image",
+      "sha256": "3d88d9d516b0f8bf995433649447f880d4c4ff8943d78be3ced859d064ae2a5e"
+    },
     "zh/go-active": {
       "kind": "page",
-      "map": "74f4785ed7",
+      "map": "bfe56fffa8",
       "parent": "zh/studio-active",
-      "sha256": "d93eea7d543e910a3b1b2dca4da48e649c9becae756cfed14094fa0fbf324ac6"
+      "sha256": "a6c05858c3cc14f177e2c2c44f107bd671225dbcb4fce6705dcdf2713d319dcd"
     },
     "zh/go-added": {
       "kind": "page",
-      "map": "b208fbe528",
+      "map": "4fda298a85",
       "parent": "zh/studio-added",
-      "sha256": "20e1721fb38eb7b3d56f5997f07ac192e0f59ea87d3dfe66d4e95c2ad58dafbf"
+      "sha256": "c9e71f0b29dd7e07cae316111a7d36c88565a85f1de8db8587e9788c18f0406d"
     },
     "zh/go-address": {
       "kind": "page",
@@ -773,13 +1031,19 @@
       "kind": "page",
       "map": "58f14732ea",
       "parent": "zh/studio-deployed",
-      "sha256": "d9978cd3112feb49a5d54f1a726b62cdc3e4db3c835e6f5bcd3a6ee6ffe5e040"
+      "sha256": "6e9b8d094d54e737fc12385781809a58f2f4d020cdbaa5125178249bfe1e1450"
     },
     "zh/go-empty": {
       "kind": "page",
       "map": "58f14732ea",
       "parent": "zh/studio-deployed",
       "sha256": "309ce385195a68837d588c34f8ed81b6758564adb491095c901fc502bc621a38"
+    },
+    "zh/go-image": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "zh/studio-image",
+      "sha256": "3802bef6cf105ca2e9477a37887f200573c48f541b48f5b1c605018c73ae3bc0"
     },
     "zh/go-menu": {
       "kind": "page",
@@ -825,15 +1089,15 @@
     },
     "zh/kimi-active": {
       "kind": "page",
-      "map": "8718657842",
+      "map": "35394ad047",
       "parent": "zh/studio-active",
-      "sha256": "d30a58dd5c335f0a192a0fc6bfbcd982329d338ec1bcb296445c55779e755fb8"
+      "sha256": "8e03fc4ce6af121a76c0d160ab6b647662b8f06c5b36af95a232f30b8d7229a6"
     },
     "zh/kimi-added": {
       "kind": "page",
-      "map": "2d1e2f0b01",
+      "map": "6aa78c89b3",
       "parent": "zh/studio-added",
-      "sha256": "1467197a3b77d8e248a1977e798bb0e3d6425db5aa7c3819ca9eec676bc54d78"
+      "sha256": "d8691671b9103182e88b77247314e0111b2fe0e80bec9e20d018f38521f48f97"
     },
     "zh/kimi-channel": {
       "kind": "page",
@@ -845,7 +1109,19 @@
       "kind": "page",
       "map": "4b040c8589",
       "parent": "zh/studio-deployed",
-      "sha256": "065468ea2953aa2330e3d7f39a501a373f39acef0ac006f133eeeccd8518e110"
+      "sha256": "c05d8f9dbf84e9729b001537e6b1d407afde7b97c81973d843b3270d572b7828"
+    },
+    "zh/kimi-image": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "zh/studio-image",
+      "sha256": "abe38d7957e20f9e19715e521295a71871037ab7907c84381e529482a8a225f4"
+    },
+    "zh/kimi-video": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "zh/studio-image",
+      "sha256": "1b5d330275747a81219b9241d41856fd00c45e830a317e43ce0ee340e6783488"
     },
     "zh/learn": {
       "kind": "line",
@@ -857,13 +1133,19 @@
       "kind": "page",
       "map": "15ba9b6699",
       "parent": "zh/studio-active",
-      "sha256": "0e75852ea5d5ea71c64bf9c09b5360fc30f2e0d1e4a790985d468aff047d661a"
+      "sha256": "b1d6167036ed4550f5d1aef3a58c17f2140a279fd4fd470486d6f5c97274df8b"
     },
     "zh/mimo-added": {
       "kind": "page",
       "map": "3a132785bc",
       "parent": "zh/studio-added",
-      "sha256": "b8ce79cc25ecfc32cecb4c7b16e30faa9eccae6711a5798064536e38a699359e"
+      "sha256": "435d6ee674b15543b07e61a88e4f567320f915c13c2139157a8c5545570c2bd7"
+    },
+    "zh/mimo-audio": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "zh/studio-image",
+      "sha256": "04337662b69fd6bb9fd0525578b57d3458aea8c61b111534bcb8b5c461fdd6ac"
     },
     "zh/mimo-channel": {
       "kind": "page",
@@ -877,17 +1159,29 @@
       "parent": "zh/studio-deployed",
       "sha256": "816082402e77fb70775840c472f84e4d9ee1d1c9dcd989c193811c8e9f2d24d7"
     },
+    "zh/mimo-image": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "zh/studio-image",
+      "sha256": "b37df03c8bd28959a1e7f6900827b737813b014c31be4e66eb88c7ab3efbe94b"
+    },
+    "zh/mimo-video": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "zh/studio-image",
+      "sha256": "9f13f17d96cab237c0f2ff6ef913e64b0248e60bc48cb4c2f24253ab3c8c7c68"
+    },
     "zh/minimax-active": {
       "kind": "page",
       "map": "67b97e8d3a",
       "parent": "zh/studio-active",
-      "sha256": "c3edc0d699890449e749db4f5ac3b4386e8cf622a075255cde639160612dc1e9"
+      "sha256": "6ff2082da7a114efb93f38d90cd224dfcd9c024d9b4aabf3af6aa8f261af96d3"
     },
     "zh/minimax-added": {
       "kind": "page",
       "map": "4a61e63e91",
       "parent": "zh/studio-added",
-      "sha256": "3f60050f360d3a1aefc099355860a4dae7b3242438852e0c120872e8d3dfd00a"
+      "sha256": "8030f8afc9f5ce6aab99ffe70db38e2d948452c6efa9a641507198f694a77ea2"
     },
     "zh/minimax-channel": {
       "kind": "page",
@@ -901,23 +1195,41 @@
       "parent": "zh/studio-deployed",
       "sha256": "a0e6ee9cf8a4ab366d561d83f5edefc48b2644bf51a7f38c199cfdae0cfc9319"
     },
+    "zh/minimax-image": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "zh/studio-image",
+      "sha256": "3e359b7c43e78d2dd67829e4fefb9d1ce1853c2c935b7d47519ae6151b191b4a"
+    },
+    "zh/minimax-video": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "zh/studio-image",
+      "sha256": "27412d810ee6f2d007f152e8edb9d93b42a6a8d603ec856a7403954fc9ddb05d"
+    },
     "zh/openai-active": {
       "kind": "page",
-      "map": "fff6e29488",
+      "map": "a99e52ab95",
       "parent": "zh/studio-active",
-      "sha256": "65c596b2ece2a37168a5077f985c57463a8bf58de25f3f28e8f51598cb5f23c7"
+      "sha256": "c6ffd6f15078231e2a29b28b251bde08db888c02eb9e27463bbdb03fc1b4ae6d"
     },
     "zh/openai-added": {
       "kind": "page",
-      "map": "68cb5652e9",
+      "map": "17139653c8",
       "parent": "zh/studio-added",
-      "sha256": "a0b2304f4908d8dcc2f07a70fbfc346d86a92708aadac13fdaa4bf445011ee8c"
+      "sha256": "4ecb6c8f06c507b8b9bdc621d9a7aa5c4a7aeebb58c9c95a12873c038295ba1d"
     },
     "zh/openai-address": {
       "kind": "page",
       "map": "c6481a9a5f",
       "parent": "zh/studio-channel",
       "sha256": "0d34b1038bc897f3e5c9232467b082fea6c4243a7a7c34f19e99b183a7055729"
+    },
+    "zh/openai-audio": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "zh/studio-image",
+      "sha256": "f05338713656be8edfe027b71e23a624aa6b011897fd486e7df253362916dd5f"
     },
     "zh/openai-blank": {
       "kind": "page",
@@ -935,7 +1247,7 @@
       "kind": "page",
       "map": "9c748a2966",
       "parent": "zh/studio-deployed",
-      "sha256": "016518321f86fdb57067eddd3a26ae920e35f1ab9923aaa2632206e20c4dad38"
+      "sha256": "23a4dcd0760f77f8ce61d092924b7570cca140a3f0542c2df55413f543c04521"
     },
     "zh/openai-empty": {
       "kind": "page",
@@ -946,8 +1258,8 @@
     "zh/openai-image": {
       "kind": "page",
       "map": "9c748a2966",
-      "parent": "zh/studio-deployed",
-      "sha256": "4a4d545d245d6f9fc5495d13503332cbe04d0fe76899d00e8214adea2675c75f"
+      "parent": "zh/studio-image",
+      "sha256": "c7a0f32774951876fbcb6f5337fadd2fbc77b094e5b421e2dfc711c0f4e423b1"
     },
     "zh/openai-menu": {
       "kind": "page",
@@ -985,6 +1297,12 @@
       "parent": "zh/studio-channel",
       "sha256": "af8541ecbb54e497de0114192da37f158c523efdf1c92daa5f3695d0e56f0afe"
     },
+    "zh/openai-video": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "zh/studio-image",
+      "sha256": "a5ce796d62665c8ce9706b5bdff0f1002b44f99e06bd490ae44bfb5fc75e2a96"
+    },
     "zh/pick": {
       "kind": "line",
       "map": "",
@@ -995,13 +1313,13 @@
       "kind": "page",
       "map": "e2b3dd84c4",
       "parent": "zh/studio-active",
-      "sha256": "bdc4255f762801f78b27130372186d648a69d66d1208bd83f3b1d49bd7b96f3c"
+      "sha256": "100a8304c07c8161aad3cf31db58465cef222a5fae60590ffdb5b6308d25ef5f"
     },
     "zh/qwen-added": {
       "kind": "page",
       "map": "102a6c04aa",
       "parent": "zh/studio-added",
-      "sha256": "b037b8713104e045c4e7dae3e911e77cd287075036ea605320674091534c8783"
+      "sha256": "9df4f0619575b333b3f70cf5d7657bd072732b49f3a836772864ad650e983fd0"
     },
     "zh/qwen-channel": {
       "kind": "page",
@@ -1015,17 +1333,29 @@
       "parent": "zh/studio-deployed",
       "sha256": "b74bd87f0e4c86fbb15070cf81824571c29df13355c46fe1c287474f5b0cab67"
     },
+    "zh/qwen-image": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "zh/studio-image",
+      "sha256": "a11c13268bc116c23f0942ec514dc6d461e6fbc3e071043fabeba45ceb4e4400"
+    },
+    "zh/qwen-video": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "zh/studio-image",
+      "sha256": "24943d413bb95582992404404599f67962d3ee4e91a1639cfd3d5c6d41bf746a"
+    },
     "zh/qwencloud-active": {
       "kind": "page",
       "map": "b1d89202c2",
       "parent": "zh/studio-active",
-      "sha256": "5a2d7a010a9035d0169ac3c0fd1d3fcad17fddfb6ab3836ef2762af951fc1876"
+      "sha256": "95eff8d67dfe6f0538ef87944b5b996d017c0306d63881b8b7a2f813b81b51f4"
     },
     "zh/qwencloud-added": {
       "kind": "page",
       "map": "01b7af299b",
       "parent": "zh/studio-added",
-      "sha256": "ac9d05c9e539808f0a383366db265d3ec814858320776abacb21bdf97a89eb78"
+      "sha256": "c791e7f1cbba5e45b0b97b7228ccce08e772fdbe829c7d5b64a1181a1bcead5b"
     },
     "zh/qwencloud-channel": {
       "kind": "page",
@@ -1039,17 +1369,35 @@
       "parent": "zh/studio-deployed",
       "sha256": "479c000419101182a641d1690bf7e51f06ae817bfc84c09fe010fff0ded3da3d"
     },
+    "zh/qwencloud-image": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "zh/studio-image",
+      "sha256": "f1c2be31a72f8757fab3b5b587e814a6e6a3f367f749b5a6f4b78cf56fc64900"
+    },
+    "zh/qwencloud-video": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "zh/studio-image",
+      "sha256": "dfbbbc8bb06d5481ca367defc914e23ff352daa98989be55746b6f0e1dcd463d"
+    },
     "zh/relay-active": {
       "kind": "page",
-      "map": "8cd4784490",
+      "map": "56d2386a4d",
       "parent": "zh/studio-active",
-      "sha256": "4f180746f5fc91b78ed8e2448dbd6c687975c6febe4d70af5cd94462ec363b1f"
+      "sha256": "52b01a6a4a0c791441a98bf11a376fe31451f5724374de9243fc5dda4998cbc7"
     },
     "zh/relay-added": {
       "kind": "page",
-      "map": "f767eb3e17",
+      "map": "1dbf3f8c01",
       "parent": "zh/studio-added",
-      "sha256": "2bf3f3d7c9dae9e155cddb205d14fd4e1f17c79f6a3fdf6bf87e354ab3d811b2"
+      "sha256": "29d2d0db7dd6501f83d2be87218e29ad4149427f721fe6f3fbf0c528ee37c74d"
+    },
+    "zh/relay-audio": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "zh/studio-image",
+      "sha256": "ec032ba7fc617608d25a415fac37bdaa88cc653f114124c2ecb2051a0a568c7f"
     },
     "zh/relay-channel": {
       "kind": "page",
@@ -1061,7 +1409,19 @@
       "kind": "page",
       "map": "7dbd37657f",
       "parent": "zh/studio-deployed",
-      "sha256": "6fdb2d3aff0fd05ba86f1467ba42605e0db118216ff6d85a1131dbadd8bfea0c"
+      "sha256": "5b60baa2b7db5552a57c235016300198e90043dd6ae7a3efb10949776398fca6"
+    },
+    "zh/relay-image": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "zh/studio-image",
+      "sha256": "53fc9b86469776034761963f740f27f796fd4cb703bedbb3bc6198d0ab6eb82d"
+    },
+    "zh/reload": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "f45bdf4185fadc4cde278f68db561da32440a27001dc20e5f7ee6a3f584edad7"
     },
     "zh/reply": {
       "kind": "zh/reply",
@@ -1077,15 +1437,15 @@
     },
     "zh/studio-active": {
       "kind": "page",
-      "map": "a0e37616f3",
+      "map": "5ba3b2eb5c",
       "parent": "",
-      "sha256": "59c4625337edad310c1cce99a6cf9249717b13645319b1a3321b82b0db8bbac1"
+      "sha256": "bf800b85a58969ef3d3794e1f80315b42a8e245af57eb096cebe74197052c4f6"
     },
     "zh/studio-added": {
       "kind": "page",
-      "map": "0aa7b43f24",
+      "map": "8924ce682a",
       "parent": "",
-      "sha256": "942c4e173a240584bf8b6bcdba2ae8e06b1f04524f60204237f4733748cf2c1d"
+      "sha256": "f27fe9850f05e83f94474b6454154af26bb309fed59a137eaebd352062d42b3a"
     },
     "zh/studio-address": {
       "kind": "page",
@@ -1109,13 +1469,19 @@
       "kind": "page",
       "map": "b42ca06d5d",
       "parent": "",
-      "sha256": "d2d1bcfed349485b5603212123f32033660de97feda93a0e5c099eea9a8560f1"
+      "sha256": "c2c01796c9b53d25823095e9312778f7d271f8fad3ad4738ee8061c31f1ce376"
     },
     "zh/studio-empty": {
       "kind": "page",
       "map": "b42ca06d5d",
       "parent": "zh/studio-deployed",
       "sha256": "85668fb48c0d21b819e6f894e6d9e41a0910881a546dbd09c7d588517f949151"
+    },
+    "zh/studio-image": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "zh/studio-deployed",
+      "sha256": "eb6b02fbc7bab950cc88b62f8c6cc4ffab437cdb839a8f2158966e59c1f42314"
     },
     "zh/studio-menu": {
       "kind": "page",
@@ -1151,13 +1517,13 @@
       "kind": "page",
       "map": "c2dd7d8e79",
       "parent": "zh/studio-active",
-      "sha256": "f9be285d0768d743be1b7680096894f0acebbfed90224cb478752c1a72c9bc8e"
+      "sha256": "61c9ae42ee051eab5adcfc0e94eed0f64c9c2281ee533edfde44be349928ff0d"
     },
     "zh/token-added": {
       "kind": "page",
       "map": "7243824de0",
       "parent": "zh/studio-added",
-      "sha256": "6003625011ca82f6dfb9d016950d697bc38f61a12e508b2a7493c504e04f5bda"
+      "sha256": "495e12bef01184aaa60dd5b0e9285f08347eed02560dc8175add8074eb80c088"
     },
     "zh/token-channel": {
       "kind": "page",
@@ -1171,6 +1537,60 @@
       "parent": "zh/studio-deployed",
       "sha256": "edd944110050eece72e840477bd0ed57f36bcb8890a1ed155f4a9fd89ccb56e6"
     },
+    "zh/token-image": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "zh/studio-image",
+      "sha256": "b326147a5e38ee7d4eab0f587654553a777a554cae33c303b9a70cd39bacdd04"
+    },
+    "zh/token-video": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "zh/studio-image",
+      "sha256": "88fe2a96344c30bd09d0983028cc320177193773556a041d76600e14a61c319b"
+    },
+    "zh/tray-back": {
+      "kind": "zh/tray-back",
+      "map": "",
+      "parent": "",
+      "sha256": "a983599ea0b34143bf631acd7bf085b1bbd9c07166e23c76fe728822d52394f6"
+    },
+    "zh/tray-manage": {
+      "kind": "zh/tray-manage",
+      "map": "",
+      "parent": "",
+      "sha256": "15c079de218ed768da76144633a3863705316324bc3d020e3a4debcb32f10271"
+    },
+    "zh/tray-model": {
+      "kind": "zh/tray-model",
+      "map": "",
+      "parent": "",
+      "sha256": "813c0ab8ea271c2660f129c9f68cd37d787bccdcf7a9a95008c603d46b0744f7"
+    },
+    "zh/tray-preferences": {
+      "kind": "zh/tray-preferences",
+      "map": "",
+      "parent": "",
+      "sha256": "94361e0438663cb8450875200922986b16394e5d165fe17d70c1dced283da584"
+    },
+    "zh/tray-reload": {
+      "kind": "zh/tray-reload",
+      "map": "",
+      "parent": "",
+      "sha256": "f3f540b2fdcdd4661fc2a170c11776bb9dc4a8a5a042463ed586ac24f54abdcc"
+    },
+    "zh/tray-settings": {
+      "kind": "zh/tray-settings",
+      "map": "",
+      "parent": "",
+      "sha256": "e4e45f6894b79c40e6e6d4c04fb91d83f087cf382624ac55d5d3c482ce3190c5"
+    },
+    "zh/tray-show": {
+      "kind": "zh/tray-show",
+      "map": "",
+      "parent": "",
+      "sha256": "34de21eda6b3213ea90f758a7f70bfa894c0c5fc0ddfa3374717a6e730a218ae"
+    },
     "zh/welcome": {
       "kind": "line",
       "map": "",
@@ -1179,6 +1599,68 @@
     }
   },
   "geometry": {
+    "00de85283d": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"bailian/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"bailian\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "01b7af299b": {
       "Close": [
         1001.0,
@@ -1635,6 +2117,68 @@
         32.0
       ]
     },
+    "0a12fdfabc": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"claude/claude-opus-5-6\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"claude\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "0a1bd8797d": {
       "Close": [
         1001.0,
@@ -1695,74 +2239,6 @@
         671.0,
         102.0,
         36.0
-      ]
-    },
-    "0aa7b43f24": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"studio/qwen3:4b\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"studio\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
-      ],
-      "Use(\"studio/qwen3:4b\")": [
-        877.0,
-        225.0,
-        89.0,
-        34.0
       ]
     },
     "0d08b12cfa": {
@@ -1957,14 +2433,82 @@
         34.0
       ]
     },
-    "11931ba2a6": {
+    "11d9c5e250": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"bailian/qwen-plus\")": [
+      "Edit(\"cloud/deepseek-v4.1-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"cloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"cloud/deepseek-v4.1-flash\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "12a0f48fdd": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"bailian/qwen3.8-flash\")": [
         290.0,
         208.0,
         740.0,
@@ -2018,7 +2562,7 @@
         102.0,
         36.0
       ],
-      "Use(\"bailian/qwen-plus\")": [
+      "Use(\"bailian/qwen3.8-flash\")": [
         877.0,
         225.0,
         89.0,
@@ -2087,14 +2631,14 @@
         36.0
       ]
     },
-    "1671195952": {
+    "17139653c8": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"cloud/gemma4:31b\")": [
+      "Edit(\"openai/gpt-6.3-astra\")": [
         290.0,
         208.0,
         740.0,
@@ -2136,7 +2680,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"cloud\")": [
+      "Provider(\"openai\")": [
         25.0,
         171.0,
         222.0,
@@ -2147,6 +2691,80 @@
         671.0,
         102.0,
         36.0
+      ],
+      "Use(\"openai/gpt-6.3-astra\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "1dbf3f8c01": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"relay/openai/gpt-6.3-astra\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"relay\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"relay/openai/gpt-6.3-astra\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
       ]
     },
     "273d997765": {
@@ -2343,14 +2961,76 @@
         32.0
       ]
     },
-    "2d1e2f0b01": {
+    "2a1367a632": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"kimi/kimi-k3.1-pro\")": [
+      "Edit(\"cloud/deepseek-v4.1-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"cloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "35394ad047": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"kimi/kimi-k3.2-flash\")": [
         290.0,
         208.0,
         740.0,
@@ -2403,12 +3083,6 @@
         671.0,
         102.0,
         36.0
-      ],
-      "Use(\"kimi/kimi-k3.1-pro\")": [
-        877.0,
-        225.0,
-        89.0,
-        34.0
       ]
     },
     "3a132785bc": {
@@ -3185,6 +3859,136 @@
         32.0
       ]
     },
+    "4fda298a85": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"go/deepseek-v4.1-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"go/deepseek-v4.1-flash\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "56d2386a4d": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"relay/openai/gpt-6.3-astra\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"relay\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "57d48ff8ec": {
       "Advanced": [
         290.0,
@@ -3573,6 +4377,68 @@
         32.0
       ]
     },
+    "5ba3b2eb5c": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"studio/qwen3.5:4b\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "66a13c76b4": {
       "Advanced": [
         290.0,
@@ -3829,14 +4695,14 @@
         36.0
       ]
     },
-    "68cb5652e9": {
+    "6aa78c89b3": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"openai/gpt-5.4-mini\")": [
+      "Edit(\"kimi/kimi-k3.2-flash\")": [
         290.0,
         208.0,
         740.0,
@@ -3878,7 +4744,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"openai\")": [
+      "Provider(\"kimi\")": [
         25.0,
         171.0,
         222.0,
@@ -3890,73 +4756,11 @@
         102.0,
         36.0
       ],
-      "Use(\"openai/gpt-5.4-mini\")": [
+      "Use(\"kimi/kimi-k3.2-flash\")": [
         877.0,
         225.0,
         89.0,
         34.0
-      ]
-    },
-    "695005ab68": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"claude/claude-sonnet-4-6\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"claude\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
       ]
     },
     "6d80f38351": {
@@ -4093,68 +4897,6 @@
         225.0,
         89.0,
         34.0
-      ]
-    },
-    "74f4785ed7": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"go/kimi-k3\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"go\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
       ]
     },
     "7dbd37657f": {
@@ -4583,14 +5325,14 @@
         36.0
       ]
     },
-    "869f830ac3": {
+    "8924ce682a": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"cloud/gemma4:31b\")": [
+      "Edit(\"studio/qwen3.5:4b\")": [
         290.0,
         208.0,
         740.0,
@@ -4632,7 +5374,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"cloud\")": [
+      "Provider(\"studio\")": [
         25.0,
         171.0,
         222.0,
@@ -4644,135 +5386,11 @@
         102.0,
         36.0
       ],
-      "Use(\"cloud/gemma4:31b\")": [
+      "Use(\"studio/qwen3.5:4b\")": [
         877.0,
         225.0,
         89.0,
         34.0
-      ]
-    },
-    "8718657842": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"kimi/kimi-k3.1-pro\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"kimi\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
-      ]
-    },
-    "8cd4784490": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"relay/openai/gpt-5.4-mini\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"relay\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
       ]
     },
     "9109772922": {
@@ -5293,14 +5911,14 @@
         32.0
       ]
     },
-    "a0e37616f3": {
+    "a99e52ab95": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"studio/qwen3:4b\")": [
+      "Edit(\"openai/gpt-6.3-astra\")": [
         290.0,
         208.0,
         740.0,
@@ -5342,7 +5960,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"studio\")": [
+      "Provider(\"openai\")": [
         25.0,
         171.0,
         222.0,
@@ -5355,14 +5973,14 @@
         36.0
       ]
     },
-    "a623b46a10": {
+    "adc1f6db56": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"bailian/qwen-plus\")": [
+      "Edit(\"claude/claude-opus-5-6\")": [
         290.0,
         208.0,
         740.0,
@@ -5404,7 +6022,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"bailian\")": [
+      "Provider(\"claude\")": [
         25.0,
         171.0,
         222.0,
@@ -5415,6 +6033,12 @@
         671.0,
         102.0,
         36.0
+      ],
+      "Use(\"claude/claude-opus-5-6\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
       ]
     },
     "b1d89202c2": {
@@ -5477,74 +6101,6 @@
         671.0,
         102.0,
         36.0
-      ]
-    },
-    "b208fbe528": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"go/kimi-k3\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"go\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
-      ],
-      "Use(\"go/kimi-k3\")": [
-        877.0,
-        225.0,
-        89.0,
-        34.0
       ]
     },
     "b37b817308": {
@@ -5871,14 +6427,14 @@
         34.0
       ]
     },
-    "bd795ab4ec": {
+    "bfe56fffa8": {
       "Close": [
         1001.0,
         24.0,
         34.0,
         34.0
       ],
-      "Edit(\"claude/claude-sonnet-4-6\")": [
+      "Edit(\"go/deepseek-v4.1-flash\")": [
         290.0,
         208.0,
         740.0,
@@ -5920,7 +6476,7 @@
         220.0,
         39.0
       ],
-      "Provider(\"claude\")": [
+      "Provider(\"go\")": [
         25.0,
         171.0,
         222.0,
@@ -5931,12 +6487,6 @@
         671.0,
         102.0,
         36.0
-      ],
-      "Use(\"claude/claude-sonnet-4-6\")": [
-        877.0,
-        225.0,
-        89.0,
-        34.0
       ]
     },
     "c14eb8eaa1": {
@@ -6580,145 +7130,71 @@
         361.0,
         32.0
       ]
+    }
+  },
+  "prompts": {
+    "en/hello": "Call show alone with the text Connected.",
+    "en/learn": "Teach me to add a file using your skill.",
+    "en/pick": "/model",
+    "en/reload": "/reload",
+    "en/settings": "/providers",
+    "en/welcome": "",
+    "zh/hello": "单独调用 show，正文写“已连接”。",
+    "zh/learn": "用内置 Skill 教我添加附件。",
+    "zh/pick": "/model",
+    "zh/reload": "/reload",
+    "zh/settings": "/providers",
+    "zh/welcome": ""
+  },
+  "replies": {
+    "en": {
+      "card": {
+        "files": [],
+        "image": null,
+        "options": [],
+        "table": [],
+        "text": "Connected.",
+        "title": "",
+        "wait_for_reply": false
+      },
+      "model": "qwen3.5:4b",
+      "prompt": "Call show alone with the text Connected."
     },
-    "f767eb3e17": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"relay/openai/gpt-5.4-mini\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"relay\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
-      ],
-      "Use(\"relay/openai/gpt-5.4-mini\")": [
-        877.0,
-        225.0,
-        89.0,
-        34.0
-      ]
-    },
-    "fff6e29488": {
-      "Close": [
-        1001.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Edit(\"openai/gpt-5.4-mini\")": [
-        290.0,
-        208.0,
-        740.0,
-        98.0
-      ],
-      "EditProvider": [
-        786.0,
-        24.0,
-        132.0,
-        34.0
-      ],
-      "Field(\"search\")": [
-        27.0,
-        83.0,
-        222.0,
-        37.0
-      ],
-      "Maximize": [
-        967.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "Minimize": [
-        933.0,
-        24.0,
-        34.0,
-        34.0
-      ],
-      "NewModel": [
-        904.0,
-        155.0,
-        126.0,
-        36.0
-      ],
-      "NewProvider": [
-        28.0,
-        657.0,
-        220.0,
-        39.0
-      ],
-      "Provider(\"openai\")": [
-        25.0,
-        171.0,
-        222.0,
-        57.0
-      ],
-      "Reload": [
-        928.0,
-        671.0,
-        102.0,
-        36.0
-      ]
+    "zh": {
+      "card": {
+        "files": [],
+        "image": null,
+        "options": [],
+        "table": [],
+        "text": "已连接",
+        "title": "",
+        "wait_for_reply": false
+      },
+      "model": "qwen3.5:4b",
+      "prompt": "单独调用 show，正文写“已连接”。"
     }
   },
   "routes": [
     {
       "api": "openai-completions",
+      "auth": "none",
       "base": "http://127.0.0.1:11434/v1",
       "detail": true,
+      "docs": [
+        "https://ollama.com/library/qwen3.5:4b",
+        "https://docs.ollama.com/openai"
+      ],
       "id": "studio",
-      "model": "qwen3:4b"
+      "input": [
+        "text",
+        "image"
+      ],
+      "model": "qwen3.5:4b",
+      "name": "Ollama",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-responses",
@@ -6726,13 +7202,24 @@
       "base": "https://api.openai.com/v1",
       "detail": true,
       "docs": [
-        "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
         "https://developers.openai.com/api/docs/quickstart/",
-        "https://help.openai.com/en/articles/8156019"
+        "https://help.openai.com/en/articles/8156019",
+        "https://openai.com/index/introducing-gpt-6-3-astra/",
+        "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
       ],
       "id": "openai",
-      "model": "gpt-5.4-mini",
-      "name": "OpenAI"
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "model": "gpt-6.3-astra",
+      "name": "OpenAI",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "anthropic-messages",
@@ -6741,12 +7228,19 @@
       "docs": [
         "https://platform.claude.com/docs/en/about-claude/models/overview",
         "https://platform.claude.com/docs/en/api/messages/create",
-        "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/types/model_param.py",
-        "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/_client.py"
+        "https://www.anthropic.com/claude/opus"
       ],
       "id": "claude",
-      "model": "claude-sonnet-4-6",
-      "name": "Anthropic"
+      "input": [
+        "text",
+        "image"
+      ],
+      "model": "claude-opus-5-6",
+      "name": "Anthropic",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6754,11 +7248,21 @@
       "base": "https://openrouter.ai/api/v1",
       "docs": [
         "https://openrouter.ai/docs/quickstart",
-        "https://openrouter.ai/openai/gpt-5.4-mini"
+        "https://openrouter.ai/openai/gpt-6.3-astra",
+        "https://openrouter.ai/api/v1/models"
       ],
       "id": "relay",
-      "model": "openai/gpt-5.4-mini",
-      "name": "OpenRouter"
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "model": "openai/gpt-6.3-astra",
+      "name": "OpenRouter",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6766,11 +7270,20 @@
       "base": "https://api.deepseek.com",
       "docs": [
         "https://api-docs.deepseek.com/",
-        "https://api-docs.deepseek.com/guides/tool_calls"
+        "https://api-docs.deepseek.com/guides/tool_calls",
+        "https://api-docs.deepseek.com/guides/vision"
       ],
       "id": "deepseek",
+      "input": [
+        "text",
+        "image"
+      ],
       "model": "deepseek-flash",
-      "name": "DeepSeek"
+      "name": "DeepSeek",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6779,12 +7292,23 @@
       "docs": [
         "https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope",
         "https://help.aliyun.com/zh/model-studio/qwen-function-calling",
-        "https://help.aliyun.com/zh/model-studio/more-tools"
+        "https://help.aliyun.com/zh/model-studio/more-tools",
+        "https://help.aliyun.com/zh/model-studio/vision",
+        "https://help.aliyun.com/zh/model-studio/models"
       ],
       "en": "Alibaba Cloud Model Studio",
       "id": "bailian",
-      "model": "qwen-plus",
-      "name": "阿里云百炼"
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "model": "qwen3.8-flash",
+      "name": "阿里云百炼",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6793,12 +7317,22 @@
       "docs": [
         "https://platform.qianwenai.com/docs/developer-guides/clients-and-developer-tools/other-tools.md",
         "https://platform.qianwenai.com/docs/token-plan/personal/token-plan-personal-overview.md",
-        "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/"
+        "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/",
+        "https://platform.qianwenai.com/docs/models/qwen3-8-flash.md"
       ],
       "en": "Qianwen Token Plan",
       "id": "qwen",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
       "model": "qwen3.8-flash",
-      "name": "千问 Token Plan"
+      "name": "千问 Token Plan",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6807,11 +7341,21 @@
       "docs": [
         "https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools.md",
         "https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview.md",
-        "https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage.md"
+        "https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage.md",
+        "https://docs.qwencloud.com/models/qwen3-8-flash.md"
       ],
       "id": "qwencloud",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
       "model": "qwen3.8-flash",
-      "name": "QwenCloud Token Plan"
+      "name": "QwenCloud Token Plan",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6819,12 +7363,22 @@
       "base": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
       "docs": [
         "https://help.aliyun.com/zh/model-studio/more-tools",
-        "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview"
+        "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview",
+        "https://platform.qianwenai.com/docs/models/qwen3-8-flash.md"
       ],
       "en": "Model Studio Token Plan",
       "id": "token",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
       "model": "qwen3.8-flash",
-      "name": "百炼 Token Plan"
+      "name": "百炼 Token Plan",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6836,8 +7390,16 @@
       ],
       "en": "Model Studio Coding Plan",
       "id": "coding",
+      "input": [
+        "text",
+        "image"
+      ],
       "model": "qwen3.7-plus",
-      "name": "百炼 Coding Plan"
+      "name": "百炼 Coding Plan",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6849,9 +7411,18 @@
         "https://platform.minimax.cn/docs/coding-plan/intro"
       ],
       "id": "minimax",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
       "model": "MiniMax-M4",
       "name": "MiniMax",
-      "other": "https://api.minimax.io/v1"
+      "other": "https://api.minimax.io/v1",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6860,13 +7431,23 @@
       "docs": [
         "https://docs.bigmodel.cn/cn/guide/develop/openai/introduction",
         "https://docs.z.ai/guides/overview/quick-start",
-        "https://docs.bigmodel.cn/cn/coding-plan/tool/others"
+        "https://docs.bigmodel.cn/cn/coding-plan/tool/others",
+        "https://docs.bigmodel.cn/cn/guide/models/glm-5.4"
       ],
       "en": "Zhipu GLM",
       "id": "glm",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
       "model": "glm-5.4",
       "name": "智谱 GLM",
-      "other": "https://api.z.ai/api/paas/v4"
+      "other": "https://api.z.ai/api/paas/v4",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6874,12 +7455,22 @@
       "base": "https://api.moonshot.cn/v1",
       "docs": [
         "https://platform.moonshot.cn/docs/guide/start-using-kimi-api",
-        "https://platform.moonshot.ai/docs/guide/start-using-kimi-api"
+        "https://platform.moonshot.ai/docs/guide/start-using-kimi-api",
+        "https://platform.kimi.com/docs/guide/kimi-k3-2-flash-quickstart"
       ],
       "id": "kimi",
-      "model": "kimi-k3.1-pro",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "model": "kimi-k3.2-flash",
       "name": "Kimi",
-      "other": "https://api.moonshot.ai/v1"
+      "other": "https://api.moonshot.ai/v1",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6892,8 +7483,18 @@
       ],
       "en": "Xiaomi MiMo",
       "id": "mimo",
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
       "model": "mimo-v2.6-pro",
-      "name": "小米 MiMo"
+      "name": "小米 MiMo",
+      "output": [
+        "text"
+      ],
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6906,9 +7507,17 @@
         "https://opencode.ai/inference/go/v1/models"
       ],
       "id": "go",
-      "model": "kimi-k3",
+      "input": [
+        "text",
+        "image"
+      ],
+      "model": "deepseek-v4.1-flash",
       "name": "OpenCode Go",
-      "session_header": "x-opencode-session"
+      "output": [
+        "text"
+      ],
+      "session_header": "x-opencode-session",
+      "tools": true
     },
     {
       "api": "openai-completions",
@@ -6917,17 +7526,465 @@
       "docs": [
         "https://docs.ollama.com/cloud",
         "https://docs.ollama.com/openai",
-        "https://ollama.com/library/gemma4:31b-cloud"
+        "https://ollama.com/library/deepseek-v4.1-flash/tags",
+        "https://ollama.com/api/tags"
       ],
       "id": "cloud",
-      "model": "gemma4:31b",
-      "name": "Ollama Cloud"
+      "input": [
+        "text",
+        "image"
+      ],
+      "model": "deepseek-v4.1-flash",
+      "name": "Ollama Cloud",
+      "output": [
+        "text"
+      ],
+      "tools": true,
+      "via_local": "deepseek-v4.1-flash:cloud"
     }
   ],
+  "saved": {
+    "en/bailian": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "bailian/qwen3.8-flash",
+      "tools": true
+    },
+    "en/claude": {
+      "api": "anthropic-messages",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "claude/claude-opus-5-6",
+      "tools": true
+    },
+    "en/cloud": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "cloud/deepseek-v4.1-flash",
+      "tools": true
+    },
+    "en/coding": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "coding/qwen3.7-plus",
+      "tools": true
+    },
+    "en/deepseek": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "deepseek/deepseek-flash",
+      "tools": true
+    },
+    "en/glm": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "glm/glm-5.4",
+      "tools": true
+    },
+    "en/go": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "go/deepseek-v4.1-flash",
+      "tools": true
+    },
+    "en/kimi": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "kimi/kimi-k3.2-flash",
+      "tools": true
+    },
+    "en/mimo": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "mimo/mimo-v2.6-pro",
+      "tools": true
+    },
+    "en/minimax": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "minimax/MiniMax-M4",
+      "tools": true
+    },
+    "en/openai": {
+      "api": "openai-responses",
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "openai/gpt-6.3-astra",
+      "tools": true
+    },
+    "en/qwen": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "qwen/qwen3.8-flash",
+      "tools": true
+    },
+    "en/qwencloud": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "qwencloud/qwen3.8-flash",
+      "tools": true
+    },
+    "en/relay": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "relay/openai/gpt-6.3-astra",
+      "tools": true
+    },
+    "en/studio": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "studio/qwen3.5:4b",
+      "tools": true
+    },
+    "en/token": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "token/qwen3.8-flash",
+      "tools": true
+    },
+    "zh/bailian": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "bailian/qwen3.8-flash",
+      "tools": true
+    },
+    "zh/claude": {
+      "api": "anthropic-messages",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "claude/claude-opus-5-6",
+      "tools": true
+    },
+    "zh/cloud": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "cloud/deepseek-v4.1-flash",
+      "tools": true
+    },
+    "zh/coding": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "coding/qwen3.7-plus",
+      "tools": true
+    },
+    "zh/deepseek": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "deepseek/deepseek-flash",
+      "tools": true
+    },
+    "zh/glm": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "glm/glm-5.4",
+      "tools": true
+    },
+    "zh/go": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "go/deepseek-v4.1-flash",
+      "tools": true
+    },
+    "zh/kimi": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "kimi/kimi-k3.2-flash",
+      "tools": true
+    },
+    "zh/mimo": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "mimo/mimo-v2.6-pro",
+      "tools": true
+    },
+    "zh/minimax": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "minimax/MiniMax-M4",
+      "tools": true
+    },
+    "zh/openai": {
+      "api": "openai-responses",
+      "input": [
+        "text",
+        "image",
+        "audio",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "openai/gpt-6.3-astra",
+      "tools": true
+    },
+    "zh/qwen": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "qwen/qwen3.8-flash",
+      "tools": true
+    },
+    "zh/qwencloud": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "qwencloud/qwen3.8-flash",
+      "tools": true
+    },
+    "zh/relay": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "audio"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "relay/openai/gpt-6.3-astra",
+      "tools": true
+    },
+    "zh/studio": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "studio/qwen3.5:4b",
+      "tools": true
+    },
+    "zh/token": {
+      "api": "openai-completions",
+      "input": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output": [
+        "text"
+      ],
+      "selection": "token/qwen3.8-flash",
+      "tools": true
+    }
+  },
   "shapes": {
     "en/reply": [
       2280,
       550
+    ],
+    "en/tray-back": [
+      1690,
+      630
+    ],
+    "en/tray-manage": [
+      1690,
+      630
+    ],
+    "en/tray-model": [
+      1690,
+      1820
+    ],
+    "en/tray-preferences": [
+      1690,
+      2160
+    ],
+    "en/tray-reload": [
+      1690,
+      1820
+    ],
+    "en/tray-settings": [
+      1690,
+      1820
+    ],
+    "en/tray-show": [
+      1690,
+      1820
     ],
     "line": [
       3120,
@@ -6940,6 +7997,107 @@
     "zh/reply": [
       2280,
       550
+    ],
+    "zh/tray-back": [
+      1690,
+      630
+    ],
+    "zh/tray-manage": [
+      1690,
+      630
+    ],
+    "zh/tray-model": [
+      1690,
+      1820
+    ],
+    "zh/tray-preferences": [
+      1690,
+      2160
+    ],
+    "zh/tray-reload": [
+      1690,
+      1820
+    ],
+    "zh/tray-settings": [
+      1690,
+      1820
+    ],
+    "zh/tray-show": [
+      1690,
+      1820
     ]
-  }
+  },
+  "tray": {
+    "en/tray-back": [
+      44.0,
+      34.0,
+      61.0
+    ],
+    "en/tray-manage": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "en/tray-model": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "en/tray-preferences": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "en/tray-reload": [
+      44.0,
+      34.0,
+      265.0
+    ],
+    "en/tray-settings": [
+      44.0,
+      34.0,
+      197.0
+    ],
+    "en/tray-show": [
+      44.0,
+      34.0,
+      61.0
+    ],
+    "zh/tray-back": [
+      44.0,
+      34.0,
+      61.0
+    ],
+    "zh/tray-manage": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "zh/tray-model": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "zh/tray-preferences": [
+      44.0,
+      34.0,
+      95.0
+    ],
+    "zh/tray-reload": [
+      44.0,
+      34.0,
+      265.0
+    ],
+    "zh/tray-settings": [
+      44.0,
+      34.0,
+      197.0
+    ],
+    "zh/tray-show": [
+      44.0,
+      34.0,
+      61.0
+    ]
+  },
+  "tray_icon": "f1e2e12d8ed905af6aa0be7a9c08335951b55fc30d5e22e7e5b05ad66e787fa3"
 }

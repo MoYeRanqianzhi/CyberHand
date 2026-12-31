@@ -1,14 +1,11 @@
 """Provider close-ups. One camera follows live geometry across both languages."""
-from math import sin
-import skia as sk
 
-from course import ROUTES
+from course import CATALOG, ROUTES
 from board import folio, panel, spread
 from guidebook import (BEIJING, CHINA_CODING, GO_KEY, PATHS, SINGAPORE, STEPS)
-from art import (PAPER, INK, BLUE, DIM, TEAL, R, clamp, grad, gloss, label, lerp,
-                 paint, pointer, step, width, box)
-from stage import Camera, track, field, section, wall
-from ink import click, guide, mark, travel
+from art import INK, DIM, clamp, label, pointer, step, width
+from stage import Camera, track, field, section
+from ink import click, guide, travel
 
 WHOLE=(530.,362.,1.)
 TOP=(631.,180.,1.37)
@@ -128,7 +125,7 @@ def go(c,s,op):
         if t>at-.91:
             cam.tap("Save",t,at-.1,fade=False)
     elif op=="deployed":
-        section(c,s,name,"添加模型" if z else "Add model","kimi-k3",
+        section(c,s,name,"添加模型" if z else "Add model",ROUTES["go"]["model"],
                 "按订阅的模型列表填写" if z else "Copy the model ID\nfrom the Go catalog.")
         cam=show("saved" if t<1.56 else "empty" if t<at*.56 else "deployed",
                  track(WHOLE,MODEL,step(1.57,3.1,t)))
@@ -137,10 +134,10 @@ def go(c,s,op):
         elif t<at*.56:
             cam.tap("id",t,at*.56-.13,.1)
         else:
-            cam.underline("id",t,56.,at*.56+.19,.66,3)
+            cam.underline("id",t,id_span(ROUTES["go"]["model"]),at*.56+.19,.66,3)
     elif op=="active":
-        section(c,s,name,"设为主模型" if z else "Use model","go/kimi-k3")
-        save_use(c,s,"go",MODEL)
+        section(c,s,name,"设为主模型" if z else "Use model","go/"+ROUTES["go"]["model"])
+        save_use(c,s,"go")
     else:
         raise KeyError(op)
 
@@ -239,14 +236,13 @@ def show(c,s,route,op):
             cam.circle("api",t,d*.20,.75,178,variant=2,opacity=1-step(d*.41,d*.51,t))
         guide(c,"line",(left,870.,length,5),t,d*.64,.8,s.seed%5,size=5.6)
     elif op=="deployed":
-        select_last=route in ("qwencloud","coding","glm")
         more={
             "relay":("保留斜杠两边的内容","Keep both sides of the slash."),
             "claude":("注意版本之间的连字符","Keep the dashes."),
             "minimax":("保留大小写","Keep the original case."),
             "kimi":("保留小数点和短横线","Keep the dot and dashes."),
             "bailian":("选择当前地域支持的模型","Check the regional catalog."),
-            "cloud":("直连云端，末尾不加 -cloud","Direct API, no -cloud suffix."),
+            "cloud":("直连云端，末尾不加 :cloud","Direct API, no :cloud suffix."),
             "mimo":("按列表使用小写","Use lowercase."),
         }.get(route,("",""))
         section(c,s,name,"添加模型" if z else "Add model",model,more[0 if z else 1])
@@ -254,18 +250,11 @@ def show(c,s,route,op):
         # provider before the model form, because the previous beat was
         # a comparison of domains.
         start=.23*d if "other" in r else 0.
-        end=d*.51 if select_last else d
         if t<start:
             page("channel",DEFAULT)
-        elif t<end:
-            cam=page("deployed",track(DEFAULT,IDENTITY,step(start-.15,start+min(1.18,(end-start)*.41),t)))
-            length=min(280.,sum(4.1 if ch in "il1.:" else 7.9 if ch.isupper() or ch in "mw" else 6.9 for ch in model))
-            cam.underline("id",t,length,start+(end-start)*.43,min(.9,(end-start)*.35),s.seed%4)
         else:
-            from dataclasses import replace
-            # Re-time the same two target hits for the condensed cut.
-            tail=replace(s,sec=t-end,frames=round((d-end)*s.fps))
-            save_use(c,tail,route,IDENTITY)
+            cam=page("deployed",track(DEFAULT,IDENTITY,step(start-.15,start+min(1.18,(d-start)*.41),t)))
+            cam.underline("id",t,id_span(model),start+(d-start)*.43,min(.9,(d-start)*.35),s.seed%4)
     elif op=="done":
         more={
             "bailian":("订阅请用套餐地址和密钥","Plan users need a plan key\nand a matching address."),
@@ -275,22 +264,7 @@ def show(c,s,route,op):
             "qwen":("用浮窗交互提问","Use the plan interactively."),
         }.get(route,("",""))
         section(c,s,name,"设为主模型" if z else "Use model",route+"/"+model,more[0 if z else 1])
-        if route in ("deepseek","minimax","mimo"):
-            # Keep the switch visible during the first clause. Move to
-            # Save only after the audience has seen its enabled state.
-            from dataclasses import replace
-            lead=d*.375
-            if t<lead:
-                cam=page("deployed",track(IDENTITY,CAPS,step(-.11,.69,t)))
-                if route=="mimo":
-                    x,y,w,h=cam.coords((283.,254.,260.,146.))
-                    guide(c,"ring",(x,y,w,h),t,.72,.97,1,size=5.4)
-                else:
-                    cam.circle("tools",t,.79,.82,variant=2)
-            else:
-                save_use(c,replace(s,sec=t-lead,frames=round((d-lead)*s.fps)),route,CAPS)
-        else:
-            save_use(c,s,route,IDENTITY)
+        save_use(c,s,route)
     else:
         raise KeyError((route,op))
 
@@ -301,13 +275,14 @@ def show(c,s,route,op):
 CHOOSE=(836.,236.,2.03)
 IDENTITY=(494.,168.,1.99)
 CLOSE_SAVE=(827.,539.,1.86)
-CAPS=(522.,309.,2.04)
+# Include the entire ID, the four file inputs and the tool toggle.
+CAPS=(528.,276.,2.04)
 MENU=(816.,250.,1.82)
 DEFAULT=(657.,216.,1.40)
 
 
 def brand(route,z):
-    r=ROUTES[route]
+    r=CATALOG[route]
     return r["name"] if z else r.get("en",r["name"])
 
 
@@ -332,7 +307,80 @@ def selection(c,s,cam,start=.67):
           t,start,stroke,variant=3,size=5.2)
 
 
-def save_use(c,s,route,origin=CAPS,form="deployed",finish=True):
+def id_span(model):
+    # The native provider editor uses a proportional UI font. Keep the
+    # pen stroke close to the text, even for a vendor/name route.
+    return min(280.,sum(4.1 if ch in "il1.:" else 7.9 if ch.isupper() or ch in "mw" else 6.9
+                        for ch in model))
+
+
+def final_form(route):
+    # Each successful click is photographed before continuing to Save.
+    # Reusing "deployed" would briefly uncheck the new inputs on camera.
+    extra=CATALOG[route]["input"][1:]
+    return extra[-1] if extra else "deployed"
+
+
+def inputs(c,s,route):
+    """Click the actual Input row, preserving a visible pause after each hit.
+
+    The lens rests before any selection changes. The native snapshots on
+    both sides of the cut come from the same live draft in course_catalog.
+    The sweep never visits Output or the two realtime controls.
+    """
+    t,d,z=s.sec,s.duration,s.zh
+    r=CATALOG[route]
+    choices=r["input"][1:]
+    names={"image":("图片","Image"),"audio":("音频","Audio"),"video":("视频","Video")}
+    extra=("、" if z else "  ·  ").join(names[m][0 if z else 1] for m in choices)
+    note=("按中转接口勾选" if z else "Check the gateway catalog.") if route=="relay" else (
+          "看截图时勾选" if z else "Enable for screenshots.") if route=="deepseek" else ""
+    section(c,s,brand(route,z),"输入模态" if z else "Model inputs",extra,note)
+    # Keep the right edge of Video inside the crop in both languages.
+    # The default Text entry and the left row headings stay in view.
+    start=CAPS if route=="openai" else IDENTITY
+    view=track(start,CAPS,step(-.15,min(.93,d*s.row["clicks_"+s.lang][0]-.33),t))
+    # Independent marks from the two performances place the cursor at
+    # the name of the input as spoken. The player exports those same
+    # marks to stay on the matching switch during a language change.
+    fractions=s.row["clicks_"+s.lang]
+    times=[p*d for p in fractions]
+    count=sum(t>=at for at in times)
+    state=choices[count-1] if count else "deployed"
+    cam=Camera(c,key(s,route,state),view)
+    def action(m):
+        return f'Toggle("input", "{m}")'
+    for i,(mode,at) in enumerate(zip(choices,times,strict=True)):
+        x,y,w,h=cam.hit(action(mode))
+        # Stop the cursor over the checkbox. It leaves the word visible
+        # and traverses skipped choices without ever activating them.
+        pos=(x+min(29.,w*.17),y+h*.52)
+        if i==0:
+            origin=(x-99.,y+119.)
+        else:
+            ox,oy,ow,oh=cam.hit(action(choices[i-1]))
+            origin=(ox+min(29.,ow*.17),oy+oh*.52)
+        # Give each click an exclusive handoff frame. Stay on the last
+        # switch until the next approach actually starts. Independent
+        # fade-in windows would leave a hole or duplicate the cursor.
+        start=max(at-.70,times[i-1]+.165) if i else at-.7
+        end=max(times[i+1]-.70,at+.165) if i+1<len(times) else d
+        if start<=t<end:
+            p=travel(origin,pos,clamp((t-start)/(at-.035-start)),-22.)
+            fade=step(times[0]-.70,times[0]-.45,t)*(1-step(times[-1]+.15,times[-1]+.48,t))
+            pointer(c,*p,t,1.87,1.-step(.025,.17,abs(t-at)),fade)
+        click(c,*pos,t-at)
+        # A short mark lands directly underneath each chosen input. It
+        # stays within the narrow gap above the next native row.
+        guide(c,"line",(x+7.,y+h+6.,w-14.,2.),t,at+.095,.43,i,tip=False,size=4.2)
+    if t>times[-1]+.34 and d-times[-1]>1.14:
+        # Highlight the switch on the right, not just the label. Leave
+        # enough time for the entire mark before moving down to Save.
+        cam.circle("tools",t,times[-1]+.54,min(.72,d-times[-1]-.64),
+                   variant=2,tip=False,opacity=.85)
+
+
+def save_use(c,s,route,origin=CAPS,finish=True):
     """Show *both* actions. A saved model has not yet been selected."""
     t,d=s.sec,s.duration
     a,b=d*.326,d*(.685 if finish else .917)
@@ -340,7 +388,7 @@ def save_use(c,s,route,origin=CAPS,form="deployed",finish=True):
     view=track(origin,CLOSE_SAVE,begin)
     if t>=a:
         view=track(WHOLE,CHOOSE,step(a+.07,b-.64,t))
-    state=form if t<a else "added" if t<b else "active"
+    state=final_form(route) if t<a else "added" if t<b else "active"
     cam=Camera(c,key(s,route,state),view)
     if t<a:
         cam.tap("Save",t,a-.095,.65,fade=True)
@@ -446,27 +494,18 @@ def openai(c,s,op):
         if t<mid:
             cam.tap("id",t,mid-.11,.14)
         else:
-            cam.underline("id",t,78.,mid+.49,.75,1)
+            cam.underline("id",t,id_span(m),mid+.49,.75,1)
     elif op=="tools":
-        title("保留三项","Keep three\nsettings","文字输入和输出" if z else "Text in and out",
+        title("主模型必需","Required for\nthe main model","文字输入和输出" if z else "Text in and out",
               "工具调用" if z else "Tool calling")
-        cam=plate("deployed",track(IDENTITY,CAPS,step(-.21,1.15,t)))
+        cam=plate(final_form("openai") if s.row["id"]=="help-tools" else "deployed",
+                  track(IDENTITY,CAPS,step(-.21,1.15,t)))
         for i,target in enumerate(('Toggle("input", "text")','Toggle("output", "text")','tools')):
             delay=d*(.225+i*.227)
             cam.circle(target,t,delay,.67,variant=i,tip=delay-.48<t<delay+.82)
-    elif op=="image":
-        title("图片输入","Image input",m,
-              "按实际能力勾选" if z else "Match the model’s capabilities.")
-        mid=d*.47
-        cam=plate("deployed" if t<mid else "image",CAPS)
-        target='Toggle("input", "image")'
-        if t<mid:
-            cam.tap(target,t,mid-.12,.28)
-        else:
-            cam.circle(target,t,mid+.4,.78,variant=1)
     elif op=="store":
         title("设为主模型","Use model",m)
-        save_use(c,s,"openai",CAPS,"image",False)
+        save_use(c,s,"openai",finish=False)
     elif op=="active":
         title("当前主模型","In use","openai/"+m,
               "跳到「发送第一条消息」" if z else "Skip to the first message.")

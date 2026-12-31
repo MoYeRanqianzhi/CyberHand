@@ -19,7 +19,8 @@ fn course_plates() -> Result<()> {
     let mut target = offscreen::Offscreen::new(&gpu.device, w, h, format);
     let mut sheet = None;
     let mut index = serde_json::Map::new();
-    crate::providers::course_catalog(&shots["cases"], scale, |key, line, controls, hits| {
+    let mut saved = serde_json::Map::new();
+    crate::providers::course_catalog(&shots["cases"], scale, &mut saved, |key, line, controls, hits| {
         ensure!((line.width, line.height) == (w, h));
         if sheet.is_none() {
             sheet = Some(Renderer::new(gpu.clone(), line, &bg, &frame)?);
@@ -34,6 +35,7 @@ fn course_plates() -> Result<()> {
         Ok(())
     })?;
     std::fs::write(root.join("hits.json"), serde_json::to_vec_pretty(&index)?)?;
+    std::fs::write(root.join("saved.json"), serde_json::to_vec_pretty(&saved)?)?;
     let factor = 5.;
     let (width, height) = ((WIDTH * factor) as u32, (HEIGHT * factor) as u32);
     let input_bytes = std::fs::read(root.join("editor.bgra"))?;
@@ -59,8 +61,9 @@ fn course_plates() -> Result<()> {
     // A presentation has dynamic height and its own layout. Read it back
     // at the same scale as the input, retaining transparent edge pixels.
     let mut sizes = serde_json::Map::new();
-    for (lang, data) in shots["cards"].as_object().unwrap() {
-        let (line, frame) = crate::delivery::course_document(&data["card"], lang == "zh", factor)?;
+    // Menus and reply cards have variable heights. Use the same glass
+    // stack and capture scale for both, preserving the rounded corners.
+    let mut surface = |name: &str, line: Line, frame: Frame| -> Result<()> {
         let (w, h) = (line.width, line.height);
         let paper = std::fs::read(root.join("paper.bgra"))?;
         ensure!(w <= 3180 && h <= 2172);
@@ -72,9 +75,15 @@ fn course_plates() -> Result<()> {
         let bg = Backdrop::blur(&crop, w, h, factor);
         let mut output = offscreen::Offscreen::new(&gpu.device, w, h, format);
         let renderer = Renderer::new(gpu.clone(), &line, &bg, &frame)?;
-        std::fs::write(root.join(format!("{lang}/reply.rgba")), &*output.draw(&renderer, &frame)?)?;
-        sizes.insert(format!("{lang}/reply"), serde_json::json!([w,h]));
+        std::fs::write(root.join(format!("{name}.rgba")), &*output.draw(&renderer, &frame)?)?;
+        sizes.insert(name.into(), serde_json::json!([w,h]));
+        Ok(())
+    };
+    for (lang, data) in shots["cards"].as_object().unwrap() {
+        let (line, frame) = crate::delivery::course_document(&data["card"], lang == "zh", factor)?;
+        surface(&format!("{lang}/reply"), line, frame)?;
     }
+    crate::tray::course_tray(&root, factor, &mut surface)?;
     std::fs::write(root.join("cards.json"), serde_json::to_vec_pretty(&sizes)?)?;
     crate::pointer::course_pointer(&root)?;
     Ok(())

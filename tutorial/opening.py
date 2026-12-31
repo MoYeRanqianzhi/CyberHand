@@ -1,13 +1,12 @@
-"""An agent installation first. Then two self-service routes to the same check."""
-import skia as sk
+"""An agent installation first. Then three self-service routes to the same check."""
 
-from art import (BLUE, DIM, INK, PAPER, R, SAMPLE, TEAL, VIOLET, box, clamp,
-                 gloss, grad, label, lerp, paint, photo, pointer, step, width)
+from art import (BLUE, DIM, INK, PAPER, TEAL, box, clamp, gloss, label, lerp,
+                 paint, pointer, step, width)
 from board import command, editor_insert, folio, mono, panel, spread, terminal_font
-from guidebook import (CHECK, EXPORT, FALLBACK, NPM, PROJECT, RELEASES, REQUEST,
+from guidebook import (AUTO_UNIX, AUTO_WIN, EXPORT, FALLBACK, NPM, PROJECT, RELEASES, REQUEST,
                        RESULTS, SKILL, TEACH, UNIX, UNIX_PATH, WIN, WIN_PATH)
-from ink import click, guide, travel
-from stage import editor, section
+from ink import guide
+from stage import editor
 
 
 def page(c,s,copy=False):
@@ -48,6 +47,53 @@ def page(c,s,copy=False):
         guide(c,"check",(1650,740,62,57),t,d*.66,.6,3,size=7.)
 
 
+def automatic(c,s,windows):
+    """One paste, one Enter. The printed line breaks are soft wraps.
+
+    Keep both sides of the repository name together for the trust check.
+    That leaves enough room to show the entire installer path in a large
+    fixed pitch. Never insert a platform-specific continuation character.
+    """
+    z,t,d=s.zh,s.sec,s.duration
+    src=AUTO_WIN if windows else AUTO_UNIX
+    a,b=src.index("https://"),src.index("/releases/")
+    end=src.index(".ps1")+4 if windows else src.index(".sh")+3
+    # Retain the quotes in the PowerShell command, including the leading
+    # one beside https. Joining the rows must yield the exact copy field.
+    split=a-int(windows)
+    rows=(src[:split],src[split:b],src[b:])
+    assert "".join(rows)==src
+    title=("Windows   ·   PowerShell" if windows else "macOS  /  Linux   ·   "+("终端" if z else "Terminal"))
+    label(c,title,99,232,68,715,INK,cap=1710)
+    x,y,w,h=panel(c,s,(92.,303.,1736.,466.),47.)
+    label(c,"›",x+55,y+145,66,585,BLUE)
+    font=terminal_font(46)
+    cell=font.measureText("M")
+    xx=x+139.
+    assert cell*max(map(len,rows)) < w-195
+    start=.13*d
+    speed=step(start,start+.31,t)
+    pos=0
+    for i,line in enumerate(rows):
+        yy=y+137.+109.*i
+        # A paste fills every line together. The second and third lines
+        # point out the official project and the platform's installer.
+        for j,letter in enumerate(line):
+            color=BLUE if a<=pos<end else TEAL if pos>=len(src)-4 else INK
+            c.drawString(letter,xx+j*cell,yy,font,paint(color,speed))
+            pos+=1
+    guide(c,"line",(xx+cell*(a-split),y+267,cell*(b-a),5.),t,.285*d,.93,1,
+          size=5.3,tip=t<.535*d)
+    suffix=src.index("install.")-b
+    guide(c,"line",(xx+cell*suffix,y+377,cell*(end-b-suffix),6.),t,.56*d,.76,2,
+          size=5.5,tip=t<.76*d)
+    label(c,"复制讲义中的一整行" if z else "Copy the complete line from the notes.",
+          111,867,38,565,DIM,cap=1310)
+    hit=step(d*.77,d*.82,t)*(1.-step(d*.84,d*.91,t))
+    box(c,1561,800+hit*6,246,94,25,BLUE,.09+.13*hit)
+    label(c,"Enter",1684.,861+hit*6,39,638,BLUE,align=.5)
+
+
 def results(c,s,step_name):
     check=step_name in ("verify","success")
     data=[(key,RESULTS[key]) for key in
@@ -59,9 +105,12 @@ def results(c,s,step_name):
     if not active:
         title="安装好了" if z else "Both programs are installed"
     command(c,s,title,data,enter=active,delay=.35)
+    # The example number is intentionally independent of real releases.
+    # This also applies to the optional Node.js and npm prerequisite check.
+    label(c,"版本号示例" if z else "Example versions",1759.,239.,33,554,DIM,align=1.)
     if not active:
-        # The color change is a line drawn beneath real output, never a
-        # substitute success message or a made-up package version.
+        # Underline only the two program names. The version is an
+        # illustration, independent of the build used for the recording.
         for i,name in enumerate(["cyberhand","cyberhand-harness"]):
             at=.42+i*s.duration*.46
             guide(c,"line",(234.,524.+245*i,len(name)*22.8,6.),s.sec,at,.74,i,
@@ -199,7 +248,7 @@ def launch(c,s,tray=False):
     z,t=s.zh,s.sec
     keys=s.letters
     after=keys[-1]+.53
-    top="在 Wayland 上唤出浮窗" if z else "Reopen the window on Wayland"
+    top="从终端重新打开浮窗" if z else "Reopen from the terminal"
     title=top if tray else ("启动桌面浮窗" if z else "Launch the floating window")
     label(c,title,100,246,70,718,INK,cap=1700)
     panel(c,s,(100.,317.,1710.,225.),46.)
@@ -230,10 +279,10 @@ def keyboard(c,s):
     z=s.zh
     label(c,"随时唤出浮窗" if z else "Bring the window back",
           95,253,70,715,INK,cap=1570.)
-    frames=[("Windows  /  X11","Alt"),("macOS","Option")]
+    frames=[("Windows  /  Linux","Alt"),("macOS","Option")]
     for i,(name,mod) in enumerate(frames):
         y=333+i*272
-        at=1.04+i*s.duration*.45
+        at=s.duration*((.364,.679) if z else (.295,.812))[i]
         panel(c,s,(100,y,1717,228),47.)
         label(c,name,166,y+132,48,640,INK)
         for j,key in enumerate((mod,"X")):
@@ -244,7 +293,8 @@ def keyboard(c,s):
             box(c,x,y+47+h*8,206,134,27,BLUE,h*.17)
             label(c,key,x+103,y+132+h*8,47,616,INK,align=.5)
         label(c,"+",1457,y+133,50,556,DIM,align=.5)
-        guide(c,"line",(1173,y+198,551,7),s.sec,at,.74,i,size=5.9,lift=.57)
+        guide(c,"line",(1173,y+198,551,7),s.sec,at,.74,i,
+              tip=s.sec<at+1.10,size=5.9,lift=.09)
 
 
 def draw(c,s,op):
@@ -265,7 +315,7 @@ def draw(c,s,op):
             editor_insert(c,s,"learn","让 CyberHand 教你" if z else "Ask CyberHand to teach you")
         elif op=="lesson":
             spread(c,s,"从哪一步开始" if z else "Choose where to start",[
-                ("第一次安装" if z else "New here","手动安装" if z else "Install the programs"),
+                ("第一次安装" if z else "New here","一键安装" if z else "One-command installation"),
                 ("已经装好" if z else "Already installed","接入模型" if z else "Connect a model"),
                 ("已经配置好" if z else "Model ready","发送第一条消息" if z else "Send your first message"),
             ],1)
@@ -288,17 +338,19 @@ def draw(c,s,op):
     elif op=="choice":
         spread(c,s,"选一种方法" if z else "Choose one method",[
             ("有 npm" if z else "Have npm","继续看这一节" if z else "Continue with this chapter"),
-            ("没有 npm" if z else "No npm","下一节    /    官方脚本" if z else "Next chapter    /    Release scripts")],1)
+            ("先检查脚本" if z else "Review the script","下一节    /    下载并检查" if z else "Next chapter    /    Inspect the installer")],1)
     elif op in ("install","policy"):
         policy=op=="policy"
         title=("PowerShell 禁止运行脚本" if z else "PowerShell blocks the script") if policy else (
             "用 npm 安装" if z else "Install with npm")
         command(c,s,title,[(FALLBACK if policy else NPM,"")],
                 emphasis=(0,"npm.cmd" if policy else "--allow-scripts=cyberhand"))
-    elif op=="skip":
-        # This is only a direction to the next chapter. Keep it one line,
-        # without another list of installation methods.
-        text="跳到「检查安装与启动」" if z else "Skip to the installation check"
+    elif op in ("auto-win","auto-unix"):
+        automatic(c,s,op=="auto-win")
+    elif op in ("skip","next-path"):
+        # Jump past methods that would reinstall the same components.
+        text=(("跳到「设置路径」" if z else "Jump to Set up your path") if op=="next-path" else
+              ("跳到「检查安装与启动」" if z else "Skip to the installation check"))
         tw=label(c,text,960,541,82,712,INK,align=.5,cap=1620)
         guide(c,"line",(960-tw*.5,579,tw,8),t,d*.24,.94,2,size=6.4)
     elif op=="systems":
@@ -348,8 +400,8 @@ def draw(c,s,op):
             ("屏幕录制" if z else "Screen Recording","让应用看屏幕" if z else "See the screen"),
             ("辅助功能" if z else "Accessibility","让应用操作电脑" if z else "Control the computer")],
             columns=750.)
-    elif op=="wayland":
-        spread(c,s,"Wayland 屏幕共享" if z else "Screen sharing on Wayland",[
+    elif op=="linux":
+        spread(c,s,"Linux 屏幕共享" if z else "Screen sharing on Linux",[
             ("需要看屏幕" if z else "Screen tasks","按提示选择要共享的屏幕" if z else "Choose a screen when prompted"),
             ("文字对话" if z else "Text chat","可以先跳过" if z else "Skip sharing for now")],
             1)

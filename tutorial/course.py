@@ -11,7 +11,12 @@ BUILD = ROOT / ".build"
 RELEASE = ROOT / "release"
 LANG = {"zh": "中国话", "en": "English"}
 LEXICON = LESSONS / "reading.jsonl"
-ROUTES = {r["id"]: r for r in json.loads((LESSONS / "routes.json").read_text(encoding="utf-8"))}
+# "studio" is the example provider name in the local Ollama chapter.
+# Keep its model and input modes in the same catalogue as the cloud routes.
+# Its chapter has a different ID and a separate installation walkthrough.
+CATALOG = {r["id"]: r for r in json.loads((LESSONS / "routes.json").read_text(encoding="utf-8"))}
+STUDIO = CATALOG["studio"]
+ROUTES = {key: row for key, row in CATALOG.items() if key != "studio"}
 
 
 def chapters(select=()):

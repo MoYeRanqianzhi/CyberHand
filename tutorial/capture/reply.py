@@ -1,6 +1,6 @@
 """Optional fresh take of the first-message sequence on an isolated Ollama.
 
-Supply an Ollama binary and a course-only models directory containing qwen3:4b.
+Supply an Ollama binary and a course-only copy of the model in the studio route.
 No real user profile, account, existing daemon or desktop is used. The default
 film and native reshoot both read the already recorded presentation instead.
 
@@ -16,17 +16,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 import json
-import os
 import socket
 import sys
 import subprocess
 import time
 
 from check_header import isolated
-from record import BUILD, ROOT
+from record import BUILD, ROOT, routes
 
 MAX = 16 * 1024**2
-MODEL = "qwen3:4b"
+STUDIO = routes()["studio"]
+MODEL = STUDIO["model"]
 LOOPBACK = "127.0.0.1"
 
 
@@ -190,8 +190,8 @@ def relay(host):
 
 def configure(home, url):
     """Use the same minimal permission profile for both product entry points."""
-    provider = {"api":"openai-completions","base_url":url,"models":[
-        {"id":MODEL,"input":["text"],"output":["text"],"tools":True}]}
+    provider = {"api":STUDIO["api"],"base_url":url,"models":[
+        {"id":MODEL, **{k:STUDIO[k] for k in ("input", "output", "tools")}}]}
     settings = {"agent":{"model":"studio/"+MODEL,"shell":False,"max_subagents":0,
                          "file_access":"workspace"}}
     for name, obj in [("config",settings),("models",{"providers":{"studio":provider}})]:
@@ -225,6 +225,11 @@ def terminal(binary, host, home):
         result = launch([*before.split()[1:],prompt[:-1]])
         if result.get("status") != "done" or result.get("message","").strip() != "OK":
             raise ValueError("Expected the completed CLI reply to consist of OK")
+        # Keep only the three public strings the viewer can reproduce.
+        # Never include session IDs, timing data or configuration paths.
+        receipt = {"model":key, "command":command, "message":result["message"].strip()}
+        (BUILD / "terminal.json").write_text(json.dumps(receipt,ensure_ascii=False,indent=2)
+                                              + "\n",encoding="utf-8",newline="\n")
         print("ch agent replied OK",flush=True)
 
 
@@ -235,7 +240,17 @@ def run(args):
         room=Path(tmp)
         with server(args.ollama.resolve(),args.models.resolve(),room,args.context) as host:
             if args.cli:
-                terminal(args.cli.resolve(),host,room/"terminal")
+                # A small model may add a greeting or use an incomplete
+                # handoff. Retry in a fresh home, never trim a longer
+                # response to manufacture the two-letter message.
+                for attempt in range(args.tries):
+                    try:
+                        terminal(args.cli.resolve(),host,room/f"terminal-{attempt}")
+                        break
+                    except ValueError:
+                        if attempt+1 == args.tries:
+                            raise
+                        print("Repeat the terminal prompt in a new profile",flush=True)
             if not args.test:
                 return
             for lang,word in [("zh","已连接"),("en","Connected")]:
@@ -277,6 +292,8 @@ if __name__=="__main__":
     parser.add_argument("--tries",type=int,default=3)
     parser.add_argument("--output",type=Path,default=BUILD/"replies.json")
     args=parser.parse_args()
+    if args.tries < 1:
+        parser.error("--tries must be positive")
     if not args.cli and not args.test:
         parser.error("Pass --test, --cli or both")
     run(args)

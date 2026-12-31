@@ -43,14 +43,41 @@
       {
         "id": "cloud-model",
         "shot": "cloud:deployed",
-        "zh": "保存渠道，再添加模型。用云端列表里的名字。这里填 Gemma，末尾不用加 cloud。",
-        "say": "保存渠道。再添加模型。用云端列表里的名字。这里填杰玛。末尾不用加 cloud。",
-        "en": "Save the provider and add a model. Use the name in the cloud catalog. In this case, leave off the cloud suffix.",
-        "voice_en": "Save the provider and add a model.   Use the name in the cloud catalog.   In this case, leave off the cloud suffix.",
-        "take_zh": 705,
-        "rate_zh": 0.911,
-        "take_en": 256,
-        "rate_en": 1.02
+        "zh": "保存后，添加 DeepSeek V4.1 Flash。直连云端，填这个名字就够了。",
+        "say": "保存后，添加 低普西克，微 四点一 弗莱什，直连云端，填这个名字就够了。",
+        "en": "Save, then add DeepSeek V4.1 Flash. For the direct connection, use this name without a suffix.",
+        "voice_en": "Save, then add deep seek, V four point one Flash. For the direct connection, use this name without a suffix.",
+        "rate_zh": 0.857,
+        "rate_en": 0.97,
+        "take_zh": 2101,
+        "take_en": 2104
+      },
+      {
+        "id": "cloud-inputs",
+        "shot": "inputs:cloud",
+        "clicks_zh": [0.455],
+        "clicks_en": [0.572],
+        "zh": "这个云端模型能看图。图片输入和工具调用都要打开。",
+        "say": "这个云端模型能看图。图片输入和工具调用都要打开。",
+        "en": "This cloud model can see images. Enable image input and tool calling.",
+        "voice_en": "This cloud model can see images. Enable image input and tool calling.",
+        "rate_zh": 0.849,
+        "rate_en": 0.976,
+        "min": 3.7,
+        "take_zh": 2000
+      },
+      {
+        "id": "cloud-done-direct",
+        "shot": "cloud:done",
+        "zh": "点保存，设为主模型。直接连云端的配置就完成了。",
+        "say": "点保存。设为主模型。直接连云端的配置就完成了。",
+        "en": "Save and select the model. That completes the direct cloud setup.",
+        "voice_en": "Save and select the model. That completes the direct cloud setup.",
+        "rate_zh": 0.849,
+        "rate_en": 0.98,
+        "min": 4.65,
+        "take_zh": 2000,
+        "take_en": 2000
       },
       {
         "id": "cloud-signin",
@@ -67,14 +94,14 @@
       {
         "id": "cloud-proxy",
         "shot": "local:proxy",
-        "zh": "把服务地址换成本机地址，密钥留空。在模型名末尾加上这段，推理仍然在云端完成。",
-        "say": "把服务地址换成本机地址，密钥留空。在模型名末尾加上这段，推理仍然在云端完成。",
-        "en": "Use the local address and leave the key blank. Add this suffix to the model name. The model still runs in the cloud.",
-        "voice_en": "Use the local address and leave the key blank.   Add this suffix to the model name.   The model still runs in the cloud.",
-        "take_zh": 22,
-        "rate_zh": 0.815,
-        "take_en": 5,
-        "rate_en": 0.965
+        "zh": "换成本机地址，密钥留空。模型名后面加英文冒号，再写 cloud。这样还是在云端运行。",
+        "say": "换成本机地址，密钥留空，模型名后面加英文冒号，再写 克劳德，这样还是在云端运行。",
+        "en": "Use the local address and leave the key blank. Add a colon followed by cloud. The model still runs in the cloud.",
+        "voice_en": "Use the local address and leave the key blank. Add a colon followed by cloud. The model still runs in the cloud.",
+        "rate_zh": 0.857,
+        "rate_en": 0.984,
+        "take_zh": 2101,
+        "take_en": 2100
       },
       {
         "id": "cloud-done",
@@ -111,14 +138,14 @@
       {
         "id": "local-pull",
         "shot": "local:pull",
-        "zh": "打开终端，用这条命令下载模型。这里选千问三的小模型，它也能调用工具。",
-        "say": "打开终端。用这条命令下载模型。这里选千问三的小模型。它也能调用工具。",
-        "en": "Open a terminal and run this command to download the model. This four billion parameter model supports tools.",
-        "voice_en": "Open a terminal and run this command to download the model.   This four billion parameter model supports tools.",
-        "take_zh": 254,
-        "rate_zh": 0.835,
-        "take_en": 5,
-        "rate_en": 0.965
+        "zh": "在终端运行这条命令。我们用千问三点五的四十亿参数版，体积小，能读图，也能调用工具。",
+        "say": "在终端运行这条命令，我们用千问三点五的四十亿参数版，体积小，能读图，也能调用工具。  ",
+        "en": "Run this command to download Qwen 3.5. This compact four-billion-parameter model reads images and uses tools.",
+        "voice_en": "Run this command to download Gwen three point five.   This compact four billion parameter model reads images and uses tools.",
+        "rate_zh": 0.871,
+        "rate_en": 1.025,
+        "take_zh": 2001,
+        "take_en": 2004
       },
       {
         "id": "local-list",
@@ -173,27 +200,40 @@
       {
         "id": "local-model",
         "shot": "local:model",
-        "zh": "把刚才复制的模型名粘进来。保留文字输入、文字输出和工具调用，点保存。",
-        "say": "把刚才复制的模型名粘进来。保留文字输入、文字输出和工具调用，点保存。",
-        "en": "Enter the model name. Leave text and tools on. Save your changes.",
-        "voice_en": "Enter the model name. Leave text and tools on. Save your changes.",
-        "take_zh": 254,
-        "rate_zh": 0.835,
-        "take_en": 32,
-        "rate_en": 1.0,
-        "min": 4.55
+        "zh": "把复制的完整名称粘贴到模型 ID 这一栏，检查小数点和冒号。",
+        "say": "把复制的完整名称粘贴到模型 爱滴 这一栏。检查小数点和冒号。",
+        "en": "Paste the full name into the model ID field. Check the decimal point and the colon.",
+        "voice_en": "Paste the full name into the model I D field. Check the decimal point and the colon.",
+        "rate_zh": 0.849,
+        "rate_en": 0.994,
+        "take_zh": 2000,
+        "take_en": 2003
+      },
+      {
+        "id": "local-inputs",
+        "shot": "inputs:studio",
+        "clicks_zh": [0.439],
+        "clicks_en": [0.577],
+        "zh": "本地模型也能看截图。勾选图片，再确认工具调用已经打开。",
+        "say": "本地模型也能看截图，勾选图片，再确认工具调用已经打开。  ",
+        "en": "This local model can read screenshots too. Select Image and check that tools are enabled.",
+        "voice_en": "This local model can read screenshots too.   Select Image and check that tools are enabled.",
+        "rate_zh": 0.871,
+        "rate_en": 0.959,
+        "min": 3.7,
+        "take_zh": 2001,
+        "take_en": 2001
       },
       {
         "id": "local-use",
         "shot": "local:active",
-        "zh": "点设为主模型。对话时保持 Ollama 运行，第一次加载模型需要一点时间。",
-        "say": "点，设为主模型。对话时保持欧拉玛运行。第一次加载模型，需要一点时间。",
-        "en": "Select Use model. Leave the local server running. The model takes a moment to load.",
-        "voice_en": "Select Use model.     Leave the local server running.     The model takes a moment to load.",
-        "take_zh": 23,
-        "rate_zh": 0.815,
-        "take_en": 252,
-        "rate_en": 0.94
+        "zh": "保存后点设为主模型。记得让 Ollama 保持运行，第一次加载需要一点时间。",
+        "say": "保存后点设为主模型。  记得让 Ollama 保持运行。  第一次加载需要一点时间。  ",
+        "en": "Save and select the model. Keep Ollama running. Loading for the first time can take a moment.",
+        "voice_en": "Save and select the model. Keep Ollama running. Loading for the first time can take a moment.",
+        "rate_zh": 0.883,
+        "rate_en": 0.976,
+        "take_zh": 2004
       }
     ]
   }

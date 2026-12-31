@@ -19,12 +19,17 @@ from scipy.signal import resample_poly
 import skia as sk
 
 import art
-from course import ASSETS, BUILD, LANG, RELEASE, ROUTES, signature, spoken
+from course import ASSETS, BUILD, CATALOG, LANG, RELEASE, signature, spoken
+from examples import DEMO, VARIABLE, files, models, selection
 from export import BASE, navigation, subtitles
-from film import draw, groups, index
-from guidebook import GO_KEY, LOCAL_ID
+from film import draw, expose, groups, index
+from ink import timings
+from providers import CAPS, key
+from stage import Camera
+from guidebook import (AUTO_UNIX, AUTO_WIN, CLOUD_ID, GET_UNIX, GET_WIN, GO_KEY, LOCAL_ID,
+                       OBSERVED, RESULTS, SAMPLE_VERSION, UNIX, WIN, terminal_receipt)
 from mix import METER, vocal
-from notes import PROMPTS, docs
+from notes import PROMPTS, agent_call, docs
 from timeline import AUDIO, RATE, cut, manifest, voice
 
 CHECKS = BUILD / "checks"
@@ -47,6 +52,12 @@ def sha(path):
 def native():
     frames = art.info()["frames"]
     shapes = art.info()["shapes"]
+    # Keeping an unreferenced old form in the source kit can mislead the
+    # next editor even if the new movies never display it.
+    directory = ASSETS / "native"
+    images = {file.relative_to(directory).as_posix() for file in directory.rglob("*.png")}
+    require(images == {name + ".png" for name in frames} | {"tray-icon.png"},
+            "Check for missing or obsolete native PNGs")
     for name, spec in frames.items():
         # Reconstruct real premultiplied pixels, not the PNG difference.
         # Validate parent edges too so repainting a similar form does not
@@ -69,13 +80,51 @@ def native():
     routes = {row["id"]:row for row in art.info()["routes"]}
     # Adding a source link does not affect pixels. Changing the model ID,
     # protocol or base URL does, and needs a fresh native take.
-    for name,route in ROUTES.items():
-        for attr in ("id","base","api","model","auth","session_header"):
+    require(routes.keys() == CATALOG.keys(), "Missing or obsolete provider in the capture")
+    for name,route in CATALOG.items():
+        for attr in ("id","base","api","model","auth","session_header","input","output","tools"):
             require(routes[name].get(attr)==route.get(attr), f"Reshoot {name}: changed {attr}")
+        require(route["input"][0]=="text" and len(set(route["input"]))==len(route["input"])
+                and route["output"]==["text"] and route["tools"] is True,
+                "The demonstration requires text and tools: "+name)
+        for lang in LANG:
+            key = f"{lang}/{name}"
+            # A recorded selection is trusted only after the app has
+            # opened and resolved its saved catalogue a second time.
+            saved = art.info()["saved"][key]
+            require(saved == {"selection":selection(name), **{k:route[k] for k in
+                    ("input","output","tools","api")}}, "Saved model differs: "+key)
+            previous = "deployed"
+            for mode in route["input"][1:]:
+                before,after = key+"-"+previous,key+"-"+mode
+                require(before in frames and after in frames and
+                        frames[before]["sha256"]!=frames[after]["sha256"], "Missing checkbox change: "+after)
+                field = f'Toggle("input", "{mode}")'
+                require(field in art.info()["geometry"][frames[before]["map"]],
+                        "No live control in "+before+": "+mode)
+                previous=mode
+            require(all(key+"-"+part in frames for part in ("added","active")), "Missing saved or selected card")
+    with Image.open(ASSETS/"native/tray-icon.png") as icon:
+        require(icon.size==(192,192) and sha256(icon.tobytes()).hexdigest()==art.info()["tray_icon"],
+                "Tray lens is missing")
+    for lang in LANG:
+        for state in ("show","settings","model","reload","back","manage","preferences"):
+            key=f"{lang}/tray-{state}"
+            require(key in frames and key in art.info()["tray"], "Missing native tray shot: "+key)
+    require(CLOUD_ID == CATALOG["cloud"]["model"] + ":cloud", "Check the local relay tag")
+    require(all(s.endswith(SAMPLE_VERSION) for s in RESULTS.values()) and
+            all(OBSERVED[k]!=v for k,v in RESULTS.items()), "Check example versions")
     require(GO_KEY=="x-opencode-session", "Check the Go header name")
     require(routes["studio"]["model"]==LOCAL_ID,"Local model changed")
+    require(terminal_receipt()=={"model":selection("studio"), "command":agent_call(), "message":"OK"},
+            "Record a fresh CLI reply for the selected local model and exact command")
+    # A newly recorded result may have the same model and a different
+    # title. Catch stale raster assets even when their own hashes match.
+    replies = read_json(ASSETS/"replies.json")
+    require(art.info().get("prompts")==PROMPTS and art.info().get("replies")==replies,
+            "Reshoot the native input and reply surfaces after an edit")
     for lang, line in (("zh","已连接"),("en","Connected")):
-        reply = read_json(ASSETS/"replies.json")[lang]
+        reply = replies[lang]
         card = reply["card"]
         require(reply["prompt"]==PROMPTS[lang+"/hello"] and reply["model"]==LOCAL_ID,
                 "Record a new local presentation after changing the prompt")
@@ -99,7 +148,7 @@ def delivery(cue, wav):
     text=spoken(row,lang)
     require("|" not in row[lang] and "赛博憨豆" not in row[lang], "Reading aid in caption: "+name)
     if cue.zh:
-        require(row[lang].count("CyberHand")==text.count("赛博憨豆"),
+        require(row[lang].count("CyberHand")+row[lang].count(".cyberhand")==text.count("赛博憨豆"),
                 "Check Chinese brand pronunciation: "+name)
     expected={
         "npm-components":"chhchh" if cue.zh else "chchh",
@@ -123,8 +172,8 @@ def delivery(cue, wav):
         onset=wav[pos:pos+round(.145*RATE)]
         require(np.std(onset)>.13*np.std(wav), f"Silent {letter} at {sec}s in {name}")
     # The complete command must remain readable while the spelled word
-    # is being spoken. Wayland has a lead-in sentence in English, so
-    # inspect the caption at the actual key time, not a fixed row number.
+    # is being spoken. Inspect the caption at its actual key time in
+    # each edition since the two introductions have different lengths.
     words=[(-3,"chh")]
     if name=="npm-components":
         words.insert(0,(0,"ch"))
@@ -133,6 +182,32 @@ def delivery(cue, wav):
         last=cue.letters[n+len(command)-1]
         require(any(a<=start and last+.24<b and re.search(r"\b"+command+r"\b",text)
                     for a,b,text in cue.subs), "Subtitle cuts through "+command+": "+name)
+
+
+def input_contacts(cue, provider, page):
+    """Check the teaching pointer against the actual checkbox geometry.
+
+    The sound pass observes every click the camera draws. Compare these
+    contacts with the unmodified form, after the camera has settled. This
+    catches a switch on the wrong row, a missing intermediate tap and a
+    filename or content change that shifts a field away from the cursor.
+    """
+    name = cue.row["id"]
+    clicks = [cue.duration * n for n in cue.row["clicks_"+cue.lang]]
+    wanted = CATALOG[provider]["input"][1:]
+    require(len(clicks)==len(wanted) and clicks and
+            clicks[0]>.83 and clicks[-1]<cue.duration-.69 and
+            all(b-a>.44 for a,b in zip(clicks,clicks[1:])),
+            "Allow time to see each input click: "+name)
+    hits = [tap for tap in timings(cue,expose) if tap[0]=="tap"]
+    require(len(hits)==len(clicks), "Missing or extra input click: "+name)
+    cam = Camera(page,key(cue,provider,"deployed"),CAPS)
+    for item,at,mode in zip(hits,clicks,wanted,strict=True):
+        _,when,_,px,py,_ = item
+        x,y,w,h = cam.hit(f'Toggle("input", "{mode}")')
+        u,v,r,s = cam.rect
+        require(abs(when-at)<.0001 and x<px<x+w and y<py<y+h and
+                u<x<x+w<u+r and v<y<y+h<v+s, "Wrong or cropped input: "+name+" / "+mode)
 
 
 def sources(cues):
@@ -144,10 +219,15 @@ def sources(cues):
     # disappear in an end-of-shot contact sheet. A null canvas issues no
     # drawing commands to a GPU and needs no display server.
     page = sk.MakeNullCanvas()
+    seen_inputs = []
     for cue in cues:
         row = cue.row
         name = row["id"]
         keys.add(name)
+        if row["shot"].startswith("inputs:"):
+            provider = row["shot"].split(":")[1]
+            seen_inputs.append(provider)
+            input_contacts(cue,provider,page)
         item = state[name]
         require(item["signature"]==signature(row,lang), "Stale take: "+name)
         require(item["sha256"]==sha(AUDIO/lang/(name+".opus")), "Bad recording digest: "+name)
@@ -163,6 +243,8 @@ def sources(cues):
         require(not cue.at((cue.frames-1)/cue.fps).caption,"Caption leaked across a cut: "+name)
         for t in (.015,.21,.39,.55,.72,.91,.99):
             draw(page,cue.at(cue.duration*t))
+    require(len(seen_inputs)==len(CATALOG) and set(seen_inputs)==set(CATALOG),
+            "Every provider needs its own input demonstration")
     require(set(state)==keys=={p.stem for p in (AUDIO/lang).glob("*.opus")},
             "Recording manifest and script have different lines")
     print(lang,len(keys),"recordings,",sum(len(c.subs) for c in cues),"subtitles verified.",flush=True)
@@ -177,7 +259,8 @@ def materials(folder,cues):
     require(len(public["chapters"])==len(expected), "Missing chapters")
     alternate=packages["en" if lang=="zh" else "zh"]["chapters"]
     def alignment(ch):
-        return ch["id"],len(ch["cues"]),{k:len(v) for k,v in ch.get("spelling",{}).items()}
+        return ch["id"],len(ch["cues"]),{(kind,k):len(v) for kind in ("spelling","switches")
+                                        for k,v in ch.get(kind,{}).items()}
     for shot,student,other,group in zip(expected,public["chapters"],alternate,groups(cues),strict=True):
         shot.update(docs(shot["id"],lang))
         shot.update(navigation(group))
@@ -186,18 +269,45 @@ def materials(folder,cues):
         require(shot["start"]<=student["entry"]<shot["start"]+group[0].lead,
                 "Player skips first phoneme: "+shot["id"])
         require(alignment(other)==alignment(student), "Incompatible player landmarks: "+shot["id"])
-        for pos,marks in student.get("spelling",{}).items():
-            cue=group[int(pos)]
-            times=[0.,*marks,cue.duration]
-            require(all(b>a for a,b in zip(times,times[1:])),
-                    "Player spelling marks overlap: "+cue.row["id"])
+        for kind in ("spelling", "switches"):
+            for pos,marks in student.get(kind,{}).items():
+                cue=group[int(pos)]
+                times=[0.,*marks,cue.duration]
+                require(all(b>a for a,b in zip(times,times[1:])),
+                        "Player landmarks overlap: "+cue.row["id"])
         require(all(url.startswith("https://") for _,url in student["links"]), "Untrusted handout link")
+    # Check copyable JSON as the student receives it, including line
+    # breaks and nested arrays. Verify scripts against the command strings
+    # that the composited terminal wraps for readability.
+    fields = {ch["id"]:ch["fields"] for ch in public["chapters"]}
+    require([value for _,value in fields["auto"]]==[AUTO_WIN,AUTO_UNIX], "Changed script command")
+    require([value for _,value in fields["scripts"]]==[GET_WIN,WIN,GET_UNIX,UNIX],
+            "Keep download and review before execution for each OS")
+    for key in CATALOG:
+        chapter = "local" if key=="studio" else key
+        examples = [json.loads(v) for _,v in fields[chapter] if v.startswith("{")]
+        require(examples==[models(key)], "Bad provider JSON for "+key)
+    demo = [json.loads(v) for _,v in fields["files"] if v.startswith("{")]
+    require(demo==[*files().values(), models(DEMO,VARIABLE)], "Configuration chapter mismatch")
+    # A reader may jump directly from any platform to its complete
+    # profile. Check the visible file bytes for each selection, including
+    # defaults, the Go header and the absence of local credentials.
+    options=public["profiles"]
+    require(public["example"]==DEMO and set(options)=={
+        "local" if k=="studio" else k for k in CATALOG if k!=DEMO}, "Incomplete file selector")
+    for chapter,profile in options.items():
+        key="studio" if chapter=="local" else chapter
+        snippets={n:json.loads(v) for n,v in profile["fields"] if v.startswith("{")}
+        require(snippets==files(key) and profile==docs("files",lang,profile=key),
+                "Wrong configuration files for "+chapter)
     require(abs(public["duration"]-expected[-1]["end"])<.0001,"Player duration mismatch")
     for ext in (".srt",".vtt"):
         text=(folder/(prefix+ext)).read_text(encoding="utf-8")
         require(text.rstrip()==subtitles(cues,ext==".vtt").rstrip(),"Stale "+ext)
     script=(folder/(prefix+"-script.md")).read_text(encoding="utf-8")
     notes=(folder/(prefix+"-guide.md")).read_text(encoding="utf-8")
+    require(SAMPLE_VERSION in notes and "Alt + X" in notes and "Option + X" in notes,
+            "Match the example version and shortcuts to the film")
     for chapter in public["chapters"]:
         for _,value in chapter["fields"]:
             require(value in notes, "Missing copy field: "+value)
@@ -230,7 +340,8 @@ def materials(folder,cues):
     description = folder/(prefix+"-description.txt")
     if description.is_file():
         copy = description.read_text(encoding="utf-8")
-        require(timings in copy and GO_KEY in copy and PROMPTS[lang+"/hello"] in copy,
+        require(all(field in copy for field in
+                    (timings,GO_KEY,PROMPTS[lang+"/hello"],AUTO_WIN,AUTO_UNIX)),
                 "Check public description and chapter times")
     credits=(folder/"CREDITS.txt").read_text(encoding="utf-8")
     require(all(term in credits for term in ("AI 合成","AI-generated","CC BY-NC-SA 4.0","KdaiP")),
@@ -241,7 +352,8 @@ def materials(folder,cues):
         text=path.read_text(encoding="utf-8")
         require(not re.search(r"(?i)\b(?:sk|tp|ghp|sk-ant)[-_][0-9a-z_-]{18,}|[A-Z]:[\\/](?:Users|AgentProjects|TTS)[\\/]",text),
                 "Review private material in "+path.name)
-    for word in ("本机验证","示范未登录","未登录示范","Mandarin","locally verified","unverified example"):
+    for word in ("本机验证","示范未登录","未登录示范","Mandarin","locally verified","unverified example",
+                 "Wayland","X11",OBSERVED["ch --version"].split()[-1]):
         require(word.lower() not in html.lower(),"Review player copy: "+word)
     print(lang,"player, lecture notes and subtitle files verified.",flush=True)
 

@@ -2,44 +2,50 @@
 
 [English](tutorial-video.en.md) · [安装文档](install.md) · [模型配置](configuration.md) · [桌面浮窗](harness.md)
 
-第一课从安装讲到收到第一张回复卡片。中文约 14 分 06 秒，英文约 13 分 44 秒，各有 23 章。拿到 `CyberHand-01-offline.zip` 后先完整解压，打开 `index.html` 或 `index-en.html`。视频、字幕、讲稿和讲义都在包内。查看服务商网站、下载安装包和连接云端模型时才需要联网。
+第一课从安装讲到收到第一张回复卡片。中文约 18 分 26 秒，英文约 18 分 07 秒，各有 27 章。拿到 `CyberHand-01-offline.zip` 后先完整解压，打开 `index.html` 或 `index-en.html`。视频、字幕、讲稿和讲义都在包内。查看服务商网站、下载安装包和连接云端模型时才需要联网。
 
 在视频平台上跟课，可以只下载 `CyberHand-01-guides.zip`。解压后打开同名入口，用章节搜索找到自己的平台，复制命令和配置值。讲义包包含两种语言的逐句稿和字幕，适合放在另一块屏幕上对照。
 
 ## 跟着做
 
-1. **选一种安装方式。** 已有能读网页、执行本地命令的助手，就把第一章的安装提示词和链接一起发给它。安装 Skill 也可以用来学操作。请现有助手带着你装，或者继续跟着视频用 npm 或官方脚本安装。
-2. **确认安装。** 在新终端中分别运行 `ch --version` 和 `chh --version`。两个都显示版本后，运行 `chh` 打开浮窗。命令行工具是 `ch`，启动浮窗要再加一个 `h`。在浮窗输入 `/providers`，打开模型配置。
-3. **只看要用的服务商。** 先看「接入模型」和 OpenAI 的完整演示。其他平台直接点章节，复制讲义里的参数。保存渠道，再添加并保存模型，点「设为主模型」。用 OpenCode Go 时，**会话请求头必须填 `x-opencode-session`**。只填名称，CyberHand 自动为任务填写值。
-4. **发送第一条消息。** 把 `单独调用 show，正文写“已连接”。` 粘贴到浮窗，按回车。收到「已连接」卡片，就完成了第一课。接下来可以直接请 CyberHand 用内置 Skill 教你下一步。
+1. **选一种安装方式。** 把第一章的提示词和链接一起发给能读取网页、执行命令的 Agent。安装 Skill 也能用来学操作。想自己装就复制「一键安装」中对应系统的一整行。核对项目和脚本地址后运行，安装两个程序，再跳到「设置路径」。也可以用 npm，或先下载并检查脚本。
+2. **核对安装结果。** 在新终端运行 `ch --version` 和 `chh --version`。确认返回的程序名和版本，画面里的 `1.1.4514` 只是示例。命令行用 `ch`，打开桌面浮窗用 `chh`。
+3. **从托盘打开设置。** 单击图标唤出浮窗。Windows 右键点击图标，从「设置」修改快捷键或选择麦克风，从「主模型」进入「配置渠道与模型」。浮窗输入 `/providers` 可以打开同一页。
+4. **选一个模型平台。** 初次配置先看 OpenAI 完整演示，再到你使用的平台复制配置。输入类型按该渠道、地域和套餐勾选。主模型要有文本输入、文本输出和工具调用。保存渠道，添加并保存模型，点「设为主模型」。**OpenCode Go 的会话请求头要填 `x-opencode-session`**。只填名称，CyberHand 自动生成值。
+5. **也可以直接编辑文件。** 在 `~/.cyberhand/` 里备份已有文件，按讲义合并渠道和模型。凭据放在 `auth.json` 或环境变量里。用 `config.json` 配置命令行默认模型。浮窗可用 `app.json` 单独选择。保存后运行 `ch models` 核对，等浮窗空闲，从托盘重新读取配置或输入 `/reload`。
+6. **发送第一条消息。** 在浮窗发送 `单独调用 show，正文写“已连接”。`。收到「已连接」卡片就完成了第一课。接下来可以请 CyberHand 用内置 Skill 教你下一步。
 
 | 位置 | 中国话 | English |
 | --- | --- | --- |
 | 先让 Agent 帮你装 | 00:00 | 00:00 |
-| 手动安装 · npm | 00:43 | 00:46 |
-| 手动安装 · 官方脚本 | 01:35 | 01:34 |
-| 检查安装与启动 | 02:23 | 02:22 |
-| 接入模型 · 先看这里 | 03:10 | 03:13 |
-| OpenAI · 完整配置 | 03:47 | 03:50 |
-| Anthropic · Claude | 05:08 | 05:09 |
-| 第三方中转 · OpenRouter | 05:37 | 05:36 |
-| DeepSeek | 06:10 | 06:07 |
-| 阿里云百炼 · 按量计费 | 06:34 | 06:31 |
-| 千问订阅 · 先分清入口 | 07:06 | 07:01 |
-| QwenCloud · Token Plan | 07:39 | 07:34 |
-| 百炼 · Token Plan | 08:00 | 07:52 |
-| 百炼 · 旧版 Coding Plan | 08:25 | 08:16 |
-| MiniMax | 08:43 | 08:35 |
-| 智谱 · GLM | 09:06 | 09:01 |
-| Kimi · 月之暗面 | 09:32 | 09:26 |
-| 小米 · MiMo | 09:55 | 09:50 |
-| OpenCode Go · 会话请求头 | 10:20 | 10:12 |
-| Ollama 订阅 · 云端模型 | 11:06 | 10:57 |
-| Ollama · 本地模型 | 11:51 | 11:41 |
-| 发送第一条消息 | 12:43 | 12:27 |
-| 遇到报错怎么办 | 13:24 | 13:04 |
+| 一键安装 · 官方脚本 | 00:43 | 00:46 |
+| 用 npm 安装 | 01:27 | 01:28 |
+| 先检查脚本再安装 | 02:06 | 02:05 |
+| 脚本安装 · 设置路径 | 02:35 | 02:35 |
+| 检查安装与启动 | 02:57 | 02:56 |
+| 用鼠标操作 · 托盘菜单 | 03:48 | 03:48 |
+| 接入模型 · 先看这里 | 04:18 | 04:22 |
+| OpenAI · 完整配置 | 05:08 | 05:08 |
+| Anthropic · Claude | 06:39 | 06:40 |
+| 第三方中转 · OpenRouter | 07:14 | 07:12 |
+| DeepSeek | 07:55 | 07:51 |
+| 阿里云百炼 · 按量计费 | 08:24 | 08:18 |
+| 千问订阅 · 先分清入口 | 09:01 | 08:54 |
+| QwenCloud · Token Plan | 09:38 | 09:31 |
+| 百炼 · Token Plan | 10:06 | 09:56 |
+| 百炼 · 旧版 Coding Plan | 10:34 | 10:25 |
+| MiniMax | 10:59 | 10:52 |
+| 智谱 · GLM | 11:27 | 11:23 |
+| Kimi · 月之暗面 | 12:00 | 11:55 |
+| 小米 · MiMo | 12:27 | 12:24 |
+| OpenCode Go · 会话请求头 | 12:57 | 12:52 |
+| Ollama 订阅 · 云端模型 | 13:49 | 13:42 |
+| Ollama · 本地模型 | 14:43 | 14:34 |
+| 进阶 · 直接编辑配置文件 | 15:40 | 15:29 |
+| 发送第一条消息 | 16:56 | 16:43 |
+| 遇到报错怎么办 | 17:37 | 17:20 |
 
-播放器中搜索平台、模型或步骤即可跳转。字幕在画面里，暂停也能看清。展开逐句讲稿可以点选一句重听。切换语言会保留当前步骤和语速。讲到 `ch`、`chh` 时，两种语言按字母同步。视频获得焦点时，空格用来暂停或播放，左右方向键前后跳五秒，`M` 静音，`F` 切换全屏。也可在入口文件名后加 `#go`、`#local` 或 `#first`，直接进入相应章节。
+播放器中搜索平台、模型或步骤即可跳转。字幕在画面里，暂停也能看清。展开逐句讲稿可以点选一句重听。切换语言会保留当前步骤和语速。讲到 `ch`、`chh` 时，两种语言按字母同步。演示图片、音频和视频输入时，切换语言会对齐到同一个勾选动作。每个平台都附带可展开复制的 `models.json`。从平台章节点击「配置文件写法」，讲义会同时切换该平台的模型、凭据和默认模型示例。也可以在配置文件章节直接选择平台。视频和静态讲义都以 DeepSeek 为例。视频获得焦点时，空格用来暂停或播放，左右方向键前后跳五秒，`M` 静音，`F` 切换全屏。也可在入口文件名后加 `#auto`、`#tray`、`#go`、`#local`、`#files` 或 `#first`，直接进入相应章节。
 
 ## 在自己的检出目录里构建
 
@@ -49,7 +55,7 @@
 uv run --project tutorial --frozen python tutorial/build.py
 ```
 
-默认构建使用 CPU、Skia 和 PyAV，在 `tutorial/release/` 输出两版 1080p MP4、学习资料、离线包、独立讲义包和 `SHA256SUMS`。每种语言的 `-description.txt` 文件可直接用作发布简介，包含当版的章节时间、安装提示词、首条消息和配音署名。画面和逐句定稿音轨已经随工程保存。只重建成片时无需安装 CyberHand、Rust、Node.js、音色模型或系统字体，也不用打开桌面或登录模型账号。
+默认构建使用 CPU、Skia 和 PyAV，在 `tutorial/release/` 输出两版 1080p MP4、学习资料、离线包、独立讲义包和 `SHA256SUMS`。每种语言的 `-description.txt` 文件可直接用作发布简介，包含当版的章节时间、安装提示词、一键安装命令、首条消息和配音署名。画面和逐句定稿音轨已经随工程保存。只重建成片时无需安装 CyberHand、Rust、Node.js、音色模型或系统字体，也不用打开桌面或登录模型账号。
 
 有支持 NVENC 的 NVIDIA 显卡和可用的桌面 OpenGL 驱动时，可以同时输出独立的 4K 文件。压缩包只放两份 1080p 正片，目录中的播放器可在高清和 4K 之间切换。
 
@@ -65,6 +71,8 @@ uv run --project tutorial --frozen --extra gpu python tutorial/build.py --gpu --
 | 检查一个镜头 | `uv run --project tutorial --frozen python tutorial/film.py --lang en --line first-reply --width 1280 --output tutorial/release/card.mp4` |
 | 更新资料并重打包已有高清正片 | `uv run --project tutorial --frozen python tutorial/build.py --package-only` |
 | 核对素材、文稿和两部高清正片 | `uv run --project tutorial --frozen python tutorial/verify.py --movies 1080 --sheets` |
+
+从完整 Git 仓库导出可独立构建的源码包时，先提交课件，再运行 `python tutorial/source.py`。脚本以本分支的 HEAD 为准，生成 `tutorial/release/CyberHand-01-source.zip` 和同名的 `.sha256` 文件。源码包包括制作指南、字体、许可、原生画面、定稿配音、两套构建脚本和锁文件。解压后在自带 README 所在目录运行上面的构建命令。只有重新取景、重新合成配音才需要准备相应的额外素材。
 
 单独渲染时，`--clean` 去掉画面内字幕，`--voice-only` 只保留说话声。修改正文、表单、音轨或节奏后要重新渲染受影响的版本。仅更新讲义和播放器才使用 `--package-only`。该选项核对章节和媒体参数，不会识别时长不变的画面改动。
 
@@ -103,9 +111,26 @@ uv run --project tutorial --frozen python tutorial/timeline.py --lang zh --line 
 
 - [routes.json](../tutorial/lessons/routes.json) 保存模型名、协议、地址和各平台文档。[notes.py](../tutorial/notes.py) 生成可复制的讲义。平台控制台用路径图解，渠道和模型配置取自真实产品界面。示例密钥只用于产生遮罩。云端部分依据平台文档和客户端真实表单操作，未逐家调用付费接口。
 - [installation.py](../tutorial/capture/installation.py) 把指定 npm 发布版装入工作树下的临时前缀，记录两条短命令的实际版本。`check_header.py` 使用该 CLI 和隔离的回环服务，分别检查 OpenCode Go 缺失请求头、同一任务重复请求和下一次任务。它不会访问云端工作区。
-- [record.py](../tutorial/capture/record.py) 在 `tutorial/.build/product/` 解出固定产品提交，只给这份副本加测试入口。CyberHand 的表单布局、命中测试、保存和选择逻辑、WGPU 输入框、回复卡和原生光标均由产品代码执行。教学运镜和手写批注在离线合成时叠加。重拍需要包含该提交的完整 Git 历史，以及[源码构建环境](install.md#从源码构建)和可用的图形设备。依次运行 `tutorial/capture/record.py` 和 `tutorial/capture/pack.py`。后者无损保存画面并校验还原结果。
-- [reply.py](../tutorial/capture/reply.py) 只在需要重录第一条回复时使用。提供 `--ollama`、仅含课程模型的独立 `--models` 目录和 `--test` 指定的 Harness 测试程序。可另传 `--cli` 复核命令行。用随机回环端口运行 Ollama，禁用云端，限制工具为 `show` 和 `handoff`。审阅 `.build/replies.json` 的两张文字卡片，再替换 `assets/replies.json` 并重新取景。模型输出会随运行而变化。不要把原始会话、个人配置或服务日志打包。
-- 本集取景使用 [33b0146](https://github.com/MoYeRanqianzhi/CyberHand/commit/33b01465f3841929320187ddcab5b898e3cc2f79) 的界面。安装和请求头复核使用 npm `0.1.0-alpha.21`。首次回复取自 Ollama `0.40.26` 的 `qwen3:4b`，上下文为 32768。`show` 会显示卡片，`handoff` 单独结束任务。命令行展示 JSON 中的模型名和 `message` 字段。
+- [record.py](../tutorial/capture/record.py) 在 `tutorial/.build/product/` 解出固定产品提交，只给这份副本加测试入口。CyberHand 的表单布局、命中测试、保存和选择逻辑、输入框、托盘图标、弹出菜单、设置、回复卡和原生光标均由产品代码执行。教学运镜和手写批注在离线合成时叠加。重拍需要包含该提交的完整 Git 历史，以及[源码构建环境](install.md#从源码构建)和可用的图形设备。依次运行 `tutorial/capture/record.py` 和 `tutorial/capture/pack.py`。后者无损保存画面并校验还原结果。
+- [reply.py](../tutorial/capture/reply.py) 只在需要重录第一条回复时使用。提供 `--ollama`、仅含课程模型的独立 `--models` 目录和 `--test` 指定的 Harness 测试程序。传入 `--cli` 可同时录制命令行。只传 `--cli` 可以单独重录终端结果。用随机回环端口运行 Ollama，禁用云端，限制工具为 `show` 和 `handoff`。审阅 `.build/replies.json` 的两张文字卡片，再替换 `assets/replies.json` 并重新取景。模型输出会随运行而变化。不要把原始会话、个人配置或服务日志打包。
+- 本集取景使用 [33b0146](https://github.com/MoYeRanqianzhi/CyberHand/commit/33b01465f3841929320187ddcab5b898e3cc2f79) 的界面。安装收据见 [commands.json](../tutorial/assets/commands.json)。片中的示例版本独立于实际的构建记录。`show` 会显示卡片，`handoff` 单独结束任务。命令行展示 JSON 中的模型名和 `message` 字段。
+
+## 更新模型或取景
+
+渠道、模型和能力来自 [routes.json](../tutorial/lessons/routes.json)。先看厂商模型页，再核对该接口或套餐实际列出的输入。课程示例中，OpenAI 直连展示图片、音频和视频输入，OpenRouter 同名模型按网关目录只增加图片和音频。旧套餐按套餐文档选择。文件输入和实时通话分开。客户端使用的协议还决定了能发送的附件。模型变更时，更新对应镜头的 `clicks_zh`、`clicks_en`，按输入顺序填写每次点击占本句时长的比例。录音速度不同，两种语言分别标记。
+
+[examples.py](../tutorial/examples.py) 生成屏幕和讲义共用的配置。可用以下命令在临时目录分别测试 16 份配置和环境变量方案。把路径换成编译好的 CLI。第二条用回环服务复核 Go 请求头。
+
+```sh
+uv run --project tutorial --frozen python tutorial/capture/check_examples.py --cli /path/to/cyberhand
+uv run --project tutorial --frozen python tutorial/capture/check_header.py /path/to/cyberhand
+```
+
+重新录制浮窗时，先运行 `uv run --project tutorial --frozen python tutorial/capture/record.py --prepare-reply`。它只编译测试入口，输出的路径可直接传给 `reply.py --test`。模型或首条消息有变化时，请先更换两种语言的回复，再运行完整取景。取景会在保存后重新读取模型，核对输入、输出、工具和默认选择。画面验证还会将每次点击的位置与原生按钮范围比对。
+
+本集用独立的 Ollama 服务和 `qwen3.5:4b` 录制[两种语言的回复](../tutorial/assets/replies.json)。两次都是先单独调用 `show` 显示文字，再用独立的 `handoff` 结束任务。中文显示「已连接」，英文显示「Connected.」。[命令行回复](../tutorial/assets/terminal.json)只保留模型全名、命令和返回的 `message`。只要求小模型「回复 OK」时，它有时会补上问候语。这里明确要求它用 `handoff` 返回 OK。
+
+修改命令行示例后用 `reply.py --cli` 重新录制，核对 `tutorial/.build/terminal.json` 后替换 `tutorial/assets/terminal.json`。改本地模型还要重录两张浮窗卡片。取景中断、只拍了 `--test` 的两条路线，或拍完后改了表单、提示词和回复，打包程序会要求重新完整取景。
 
 ## 署名和复用
 

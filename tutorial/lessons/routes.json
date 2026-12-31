@@ -4,27 +4,45 @@
     "name": "OpenAI",
     "api": "openai-responses",
     "base": "https://api.openai.com/v1",
-    "model": "gpt-5.4-mini",
-    "auth": "key",
-    "docs": [
-      "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
-      "https://developers.openai.com/api/docs/quickstart/",
-      "https://help.openai.com/en/articles/8156019"
+    "model": "gpt-6.3-astra",
+    "input": [
+      "text",
+      "image",
+      "audio",
+      "video"
     ],
-    "detail": true
+    "output": [
+      "text"
+    ],
+    "tools": true,
+    "auth": "key",
+    "detail": true,
+    "docs": [
+      "https://developers.openai.com/api/docs/quickstart/",
+      "https://help.openai.com/en/articles/8156019",
+      "https://openai.com/index/introducing-gpt-6-3-astra/",
+      "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+    ]
   },
   {
     "id": "claude",
     "name": "Anthropic",
     "api": "anthropic-messages",
     "base": "https://api.anthropic.com",
-    "model": "claude-sonnet-4-6",
+    "model": "claude-opus-5-6",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://platform.claude.com/docs/en/about-claude/models/overview",
       "https://platform.claude.com/docs/en/api/messages/create",
-      "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/types/model_param.py",
-      "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/_client.py"
+      "https://www.anthropic.com/claude/opus"
     ]
   },
   {
@@ -32,11 +50,21 @@
     "name": "OpenRouter",
     "api": "openai-completions",
     "base": "https://openrouter.ai/api/v1",
-    "model": "openai/gpt-5.4-mini",
+    "model": "openai/gpt-6.3-astra",
+    "input": [
+      "text",
+      "image",
+      "audio"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://openrouter.ai/docs/quickstart",
-      "https://openrouter.ai/openai/gpt-5.4-mini"
+      "https://openrouter.ai/openai/gpt-6.3-astra",
+      "https://openrouter.ai/api/v1/models"
     ]
   },
   {
@@ -45,39 +73,69 @@
     "api": "openai-completions",
     "base": "https://api.deepseek.com",
     "model": "deepseek-flash",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://api-docs.deepseek.com/",
-      "https://api-docs.deepseek.com/guides/tool_calls"
+      "https://api-docs.deepseek.com/guides/tool_calls",
+      "https://api-docs.deepseek.com/guides/vision"
     ]
   },
   {
     "id": "bailian",
     "name": "阿里云百炼",
+    "en": "Alibaba Cloud Model Studio",
     "api": "openai-completions",
     "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "model": "qwen-plus",
+    "model": "qwen3.8-flash",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope",
       "https://help.aliyun.com/zh/model-studio/qwen-function-calling",
-      "https://help.aliyun.com/zh/model-studio/more-tools"
-    ],
-    "en": "Alibaba Cloud Model Studio"
+      "https://help.aliyun.com/zh/model-studio/more-tools",
+      "https://help.aliyun.com/zh/model-studio/vision",
+      "https://help.aliyun.com/zh/model-studio/models"
+    ]
   },
   {
     "id": "qwen",
     "name": "千问 Token Plan",
+    "en": "Qianwen Token Plan",
     "api": "openai-completions",
     "base": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
     "model": "qwen3.8-flash",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://platform.qianwenai.com/docs/developer-guides/clients-and-developer-tools/other-tools.md",
       "https://platform.qianwenai.com/docs/token-plan/personal/token-plan-personal-overview.md",
-      "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/"
-    ],
-    "en": "Qianwen Token Plan"
+      "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/",
+      "https://platform.qianwenai.com/docs/models/qwen3-8-flash.md"
+    ]
   },
   {
     "id": "qwencloud",
@@ -85,101 +143,176 @@
     "api": "openai-completions",
     "base": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
     "model": "qwen3.8-flash",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools.md",
       "https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview.md",
-      "https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage.md"
+      "https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage.md",
+      "https://docs.qwencloud.com/models/qwen3-8-flash.md"
     ]
   },
   {
     "id": "token",
     "name": "百炼 Token Plan",
+    "en": "Model Studio Token Plan",
     "api": "openai-completions",
     "base": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     "model": "qwen3.8-flash",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://help.aliyun.com/zh/model-studio/more-tools",
-      "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview"
-    ],
-    "en": "Model Studio Token Plan"
+      "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview",
+      "https://platform.qianwenai.com/docs/models/qwen3-8-flash.md"
+    ]
   },
   {
     "id": "coding",
     "name": "百炼 Coding Plan",
+    "en": "Model Studio Coding Plan",
     "api": "openai-completions",
     "base": "https://coding.dashscope.aliyuncs.com/v1",
     "model": "qwen3.7-plus",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://help.aliyun.com/zh/model-studio/more-tools",
       "https://help.aliyun.com/zh/model-studio/coding-plan"
-    ],
-    "en": "Model Studio Coding Plan"
+    ]
   },
   {
     "id": "minimax",
     "name": "MiniMax",
     "api": "openai-completions",
     "base": "https://api.minimax.cn/v1",
+    "other": "https://api.minimax.io/v1",
     "model": "MiniMax-M4",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://platform.minimaxi.com/docs/api-reference/text-openai-api",
       "https://platform.minimax.io/docs/api-reference/text-openai-api",
       "https://platform.minimax.cn/docs/coding-plan/intro"
-    ],
-    "other": "https://api.minimax.io/v1"
+    ]
   },
   {
     "id": "glm",
     "name": "智谱 GLM",
+    "en": "Zhipu GLM",
     "api": "openai-completions",
     "base": "https://open.bigmodel.cn/api/paas/v4",
+    "other": "https://api.z.ai/api/paas/v4",
     "model": "glm-5.4",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://docs.bigmodel.cn/cn/guide/develop/openai/introduction",
       "https://docs.z.ai/guides/overview/quick-start",
-      "https://docs.bigmodel.cn/cn/coding-plan/tool/others"
-    ],
-    "en": "Zhipu GLM",
-    "other": "https://api.z.ai/api/paas/v4"
+      "https://docs.bigmodel.cn/cn/coding-plan/tool/others",
+      "https://docs.bigmodel.cn/cn/guide/models/glm-5.4"
+    ]
   },
   {
     "id": "kimi",
     "name": "Kimi",
     "api": "openai-completions",
     "base": "https://api.moonshot.cn/v1",
-    "model": "kimi-k3.1-pro",
+    "other": "https://api.moonshot.ai/v1",
+    "model": "kimi-k3.2-flash",
+    "input": [
+      "text",
+      "image",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://platform.moonshot.cn/docs/guide/start-using-kimi-api",
-      "https://platform.moonshot.ai/docs/guide/start-using-kimi-api"
-    ],
-    "other": "https://api.moonshot.ai/v1"
+      "https://platform.moonshot.ai/docs/guide/start-using-kimi-api",
+      "https://platform.kimi.com/docs/guide/kimi-k3-2-flash-quickstart"
+    ]
   },
   {
     "id": "mimo",
     "name": "小米 MiMo",
+    "en": "Xiaomi MiMo",
     "api": "openai-completions",
     "base": "https://api.xiaomimimo.com/v1",
     "model": "mimo-v2.6-pro",
+    "input": [
+      "text",
+      "image",
+      "audio",
+      "video"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://mimo.mi.com/docs/en-US/quick-start/summary/first-api-call",
       "https://mimo.mi.com/docs/en-US/quick-start/faq/api-integration",
       "https://mimo.mi.com/docs/en-US/quick-start/summary/model"
-    ],
-    "en": "Xiaomi MiMo"
+    ]
   },
   {
     "id": "go",
     "name": "OpenCode Go",
     "api": "openai-completions",
     "base": "https://opencode.ai/inference/go/openai/v1",
-    "model": "kimi-k3",
+    "model": "deepseek-v4.1-flash",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "session_header": "x-opencode-session",
     "detail": true,
@@ -194,12 +327,43 @@
     "name": "Ollama Cloud",
     "api": "openai-completions",
     "base": "https://ollama.com/v1",
-    "model": "gemma4:31b",
+    "model": "deepseek-v4.1-flash",
+    "via_local": "deepseek-v4.1-flash:cloud",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
     "auth": "key",
     "docs": [
       "https://docs.ollama.com/cloud",
       "https://docs.ollama.com/openai",
-      "https://ollama.com/library/gemma4:31b-cloud"
+      "https://ollama.com/library/deepseek-v4.1-flash/tags",
+      "https://ollama.com/api/tags"
+    ]
+  },
+  {
+    "id": "studio",
+    "name": "Ollama",
+    "api": "openai-completions",
+    "base": "http://127.0.0.1:11434/v1",
+    "model": "qwen3.5:4b",
+    "input": [
+      "text",
+      "image"
+    ],
+    "output": [
+      "text"
+    ],
+    "tools": true,
+    "auth": "none",
+    "detail": true,
+    "docs": [
+      "https://ollama.com/library/qwen3.5:4b",
+      "https://docs.ollama.com/openai"
     ]
   }
 ]

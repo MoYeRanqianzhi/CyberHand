@@ -4,14 +4,13 @@ from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
 import itertools
-import json
 import time
 
 import av
 import numpy as np
 import skia as sk
 
-from art import paper, paint, color, step, PAPER
+from art import paper, paint, step, PAPER
 from course import LANG, RELEASE
 from timeline import RATE, cut
 from mix import mix
@@ -33,7 +32,15 @@ def expose(c,s):
         c.translate(960.,480.)
         c.scale(1.023,1.023)
         c.translate(-960.,-535.)
-        if kind=="go":
+        if kind=="inputs":
+            providers.inputs(c,s,op)
+        elif kind=="tray":
+            import tray
+            tray.draw(c,s,op)
+        elif kind=="files":
+            import files
+            files.draw(c,s,op)
+        elif kind=="go":
             providers.go(c,s,op)
         elif kind=="open" or kind=="manual":
             import opening

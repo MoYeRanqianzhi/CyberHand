@@ -5,6 +5,7 @@
 pub(crate) fn course_catalog(
     cases: &serde_json::Value,
     scale: f32,
+    saved: &mut serde_json::Map<String, serde_json::Value>,
     mut save: impl FnMut(&str, &crate::input::Line, &[u8], serde_json::Value) -> Result<()>,
 ) -> Result<()> {
     use draw::{Fonts, Painter};
@@ -35,7 +36,9 @@ pub(crate) fn course_catalog(
                 };
                 let geo = layout::paint(&mut painter, p, w, h, false);
                 if full || (id == "claude" && key == "menu")
-                    || matches!(key, "channel" | "deployed" | "added" | "active")
+                    || matches!(
+                        key, "channel" | "deployed" | "image" | "audio" | "video" | "added" | "active"
+                    )
                 {
                     let mut regions = serde_json::Map::new();
                     for hit in &geo.hits {
@@ -133,11 +136,17 @@ pub(crate) fn course_catalog(
             let g = expose(&page, "empty")?;
             field(&mut page, &g, "id", model)?;
             let mut g = expose(&page, "deployed")?;
-            if id == "openai" {
-                // Keep the captured check box, the saved model card and the
-                // selected model in sync. The default is text input only.
-                click(&mut page, &g, Action::Toggle("input", "image"))?;
-                g = expose(&page, "image")?;
+            // A model ID never conveys its input capabilities to the form.
+            // Hit each real checkbox and photograph every intermediate state.
+            // This also handles a future build that changes a default.
+            for mode in ["image", "audio", "video"] {
+                let wanted = item["input"].as_array().unwrap().iter().any(|m| m == mode);
+                if page.form.as_ref().unwrap().has_mode("input", mode) != wanted {
+                    click(&mut page, &g, Action::Toggle("input", mode))?;
+                }
+                if wanted {
+                    g = expose(&page, mode)?;
+                }
             }
             store(&mut page, &g, &mut controls)?;
             let g = expose(&page, "added")?;
@@ -154,6 +163,22 @@ pub(crate) fn course_catalog(
             let mut reread = Controls::default();
             reread.load(home)?;
             ensure!(reread.selected == selection);
+            // Check the resolved model after a fresh read. Defaults and
+            // inheritance may leave a field absent in the JSON on disk.
+            // Retain only the public properties needed to verify the film.
+            let disk = cyberhand_config::Config::read(home)?;
+            let model = &disk.models[&selection];
+            let summary = serde_json::json!({
+                "selection": reread.selected,
+                "input": model.input,
+                "output": model.output,
+                "tools": model.tools,
+                "api": model.api,
+            });
+            for field in ["input", "output", "tools", "api"] {
+                ensure!(summary[field] == item[field], "{id}/{field}: {summary}");
+            }
+            saved.insert(format!("{language}/{id}"), summary);
             let snapshot: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(home.join("models.json"))?
             )?;

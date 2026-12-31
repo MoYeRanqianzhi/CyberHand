@@ -1,0 +1,5 @@
+{
+  "model": "studio/qwen3.5:4b",
+  "command": "ch agent --model studio/qwen3.5:4b \"Call handoff with text OK\"",
+  "message": "OK"
+}

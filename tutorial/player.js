@@ -16,6 +16,7 @@ const initial = new URLSearchParams(location.search)
 let lang = (initial.get("lang") || document.documentElement.lang) === "en" ? "en" : "zh"
 let active = -1, line = -1, feedbackTimer
 let pending = 0, resume = false
+let profile = lessons[lang].example
 let nodes = [], groups = [], lines = []
 
 const tr = (zh, en) => lang === "zh" ? zh : en
@@ -198,6 +199,34 @@ function fields(ch) {
   get("tips").replaceChildren(...ch.tips.map(t => element("li", t)))
   get("links").replaceChildren(...ch.links.map(([t, url]) => link(t+" ↗", url)))
 }
+// Reuse the checked file examples exactly as exported. Keep the choice
+// across language changes, independently of the movie's playback clock.
+// No account data or secret can be entered or saved in the player.
+function setupFiles(ch) {
+  get("profiles").hidden = ch.id !== "files"
+  if (ch.id !== "files") return fields(ch)
+  const box = get("profile")
+  const data = edition()
+  title("profile-label", tr("配置文件示例", "Example files for"))
+  box.replaceChildren()
+  for (const row of chapters()) {
+    if (row.id !== data.example && !Object.hasOwn(data.profiles, row.id)) continue
+    const opt = element("option", row.title)
+    opt.value = row.id
+    opt.selected = profile === row.id
+    box.append(opt)
+  }
+  box.onchange = () => {
+    profile = box.value
+    // If the reader is comparing two files, keep the same sections
+    // open. A local model has no credentials file to carry across.
+    const opened = Array.from(get("fields").querySelectorAll("details[open] summary"), x => x.textContent)
+    fields(data.profiles[profile] ?? ch)
+    for (const item of get("fields").querySelectorAll("details"))
+      item.open = opened.includes(item.querySelector("summary").textContent)
+  }
+  fields(data.profiles[profile] ?? ch)
+}
 function shortcuts(ch) {
   const jumps = get("jumps")
   jumps.replaceChildren()
@@ -224,7 +253,12 @@ function shortcuts(ch) {
   }
   if (active >= byId("openai") && active < byId("first")) {
     add("first", tr("配好了，发送第一条消息", "Ready? Send your first message"))
-    if (ch.id !== "files") add("files", tr("配置文件写法", "See file setup"))
+    if (ch.id !== "files") {
+      jumps.append(button(tr("配置文件写法 →", "See file setup →"), () => {
+        profile = ch.id
+        jump(entrance(chapters()[byId("files")]))
+      }))
+    }
   }
   if (ch.id === "first") add("help", tr("遇到问题，查看排错", "Troubleshoot setup"))
 }
@@ -239,7 +273,7 @@ function sync(t) {
     title("caption", ch.title)
     title("now", number(index+1)+" / "+chapters().length+"    ·    "+clock(ch.start)+" – "+clock(ch.end))
     title("summary", ch.intro)
-    fields(ch)
+    setupFiles(ch)
     shortcuts(ch)
     line = -1
     lines = ch.cues.map(([at, text]) => {
@@ -284,11 +318,11 @@ function transcriptTime(next) {
   const i = Math.max(0, chapters().findLastIndex(ch => ch.start <= t + .0001))
   const old = chapters()[i], newer = lessons[next].chapters[i]
   const pos = Math.max(0, old.cues.findLastIndex(([at]) => at <= t + .0001))
-  // Keep the same letter highlighted when switching mid-command. In
-  // ordinary narration only the two ends of the sentence are needed.
+  // Pair the same pressed letter or input checkbox in the two edits.
+  // Ordinary narration uses just the two ends of the spoken sentence.
   const bounds = ch => {
     const start = ch.cues[pos][0]
-    const marks = (ch.spelling?.[pos] ?? []).map(at => start + at)
+    const marks = (ch.spelling?.[pos] ?? ch.switches?.[pos] ?? []).map(at => start + at)
     return [start, ...marks, ch.cues[pos+1]?.[0] ?? ch.end]
   }
   if (pos === 0 && t <= old.entry + .001) return newer.entry

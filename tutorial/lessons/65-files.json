@@ -1,0 +1,127 @@
+[
+  {
+    "id": "files",
+    "zh": "进阶 · 直接编辑配置文件",
+    "en": "Edit the configuration files",
+    "beats": [
+      {
+        "id": "files-home",
+        "shot": "files:home",
+        "zh": "喜欢直接改文件，就打开用户目录下的 .cyberhand 文件夹。用界面配好的，可以直接跳到下一章。",
+        "say": "喜欢直接改文件。就打开用户目录下的点赛博憨豆文件夹。用界面配好的。可以直接跳到下一章。",
+        "en": "Prefer a text editor? Open the .cyberhand folder in your home directory. If you used the setup window, skip to the next chapter.",
+        "voice_en": "Prefer a text editor? Open the dot Cyber Hand folder in your home directory.  If you used the setup window, skip to the next chapter.",
+        "rate_zh": 0.824,
+        "rate_en": 0.96,
+        "take_zh": 2102,
+        "take_en": 2101
+      },
+      {
+        "id": "files-safe",
+        "shot": "files:safe",
+        "zh": "找不到这个文件夹就新建一个。已经有配置的，先备份，合并要改的字段，保留原来的设置。",
+        "say": "找不到这个文件夹就新建一个。已经有配置的。先备份。合并要改的字段。保留原来的设置。",
+        "en": "Create the folder if needed. If you have settings already, back them up and merge just the fields you want to change.",
+        "voice_en": "Create the folder if needed. If you have settings already, back them up and merge just the fields you want to change.",
+        "rate_zh": 0.849,
+        "rate_en": 0.976,
+        "take_zh": 2000
+      },
+      {
+        "id": "files-provider",
+        "shot": "files:provider",
+        "zh": "以 DeepSeek 为例，打开 models.json。第一层是渠道列表，在这里给渠道起名，填好协议和服务地址。",
+        "say": "以 迪普西克 为例。打开 models 点 JSON。第一层是渠道列表。在这里给渠道起名。填好协议和服务地址。",
+        "en": "Let’s use DeepSeek. Open models.json. Under providers, name your provider and enter its protocol and base URL.",
+        "voice_en": "Let’s use, DeepSeek.  Open models dot J son.  Under providers, name your provider and enter its protocol and base U R L.",
+        "rate_zh": 0.824,
+        "rate_en": 0.96,
+        "take_zh": 2102,
+        "take_en": 2101
+      },
+      {
+        "id": "files-model",
+        "shot": "files:model",
+        "zh": "接着在模型列表里填 ID。这里接收文字和图片，输出文字。最后这一行打开工具调用。",
+        "say": "接着在模型列表里填 爱滴。这里接收文字和图片。输出文字。最后这一航打开工具调用。",
+        "en": "In the models list, enter the ID. This one accepts text and images and returns text. The last setting enables tools.",
+        "voice_en": "In the models list, enter the I D. This one accepts text and images and returns text. The last setting enables tools.",
+        "rate_zh": 0.849,
+        "rate_en": 0.994,
+        "take_zh": 2000,
+        "take_en": 2003
+      },
+      {
+        "id": "files-key",
+        "shot": "files:key",
+        "zh": "密钥单独放在 auth.json。最外面的渠道名要和刚才一致。只在自己电脑上替换引号里的占位符。",
+        "say": "密钥单独放在 奥思 点 杰森，最外面的渠道名，要和刚才一致，只在自己电脑上替换引号里的占位符。",
+        "en": "Keep your key in auth.json. Match the provider name exactly. Replace the placeholder inside the quotes on your own computer.",
+        "voice_en": "Keep your key in auth dot jay son. Match the provider name exactly. Replace the placeholder inside the quotes on your own computer.",
+        "rate_zh": 0.857,
+        "rate_en": 0.97,
+        "take_zh": 2101,
+        "take_en": 2104
+      },
+      {
+        "id": "files-env",
+        "shot": "files:env",
+        "zh": "也可以用环境变量。提前设好密钥，在渠道下面加这一行，只写变量名。两种方式选一种。",
+        "say": "也可以用环境变量。提前设好密钥。在渠道下面加这一航。只写变量名。两种方式选一种。",
+        "en": "You can also set an environment variable. Add this line under the provider and enter only the variable name. Pick one method.",
+        "voice_en": "You can also set an environment variable.   Add this line under the provider and enter only the variable name.   Pick one method.",
+        "rate_zh": 0.849,
+        "rate_en": 0.959,
+        "take_zh": 2000,
+        "take_en": 2001
+      },
+      {
+        "id": "files-cli",
+        "shot": "files:cli",
+        "zh": "想让命令行默认用这个模型，就在 config.json 里写上渠道名、斜杠、模型名。",
+        "say": "想让命令行默认用这个模型。  就在 config 点 杰森 里。  写上渠道名。  斜杠。  模型名。  ",
+        "en": "Set the command line default in config.json. Use the provider name, a slash, then the model ID.",
+        "voice_en": "Set the command line default in config dot Jason. Use the provider name, a slash, then the model I D.",
+        "rate_zh": 0.883,
+        "rate_en": 0.98,
+        "take_zh": 2004,
+        "take_en": 2000
+      },
+      {
+        "id": "files-app",
+        "shot": "files:app",
+        "zh": "浮窗优先用 app.json 里的模型。想跟命令行用同一个，省略这里的模型字段就行。",
+        "say": "浮窗优先用 App 点 杰森 里的模型。  想跟命令行用同一个。  省略这里的模型字段就行。  ",
+        "en": "The floating window checks app.json first. Leave out its model field to follow the command line default.",
+        "voice_en": "The floating window checks app dot JSON first.   Leave out its model field to follow the command line default.",
+        "rate_zh": 0.883,
+        "rate_en": 1.01,
+        "take_zh": 2004,
+        "take_en": 2002
+      },
+      {
+        "id": "files-check",
+        "shot": "files:check",
+        "zh": "保存后，用这条命令列出模型。核对完整的名字。这一步只读配置，不会消耗模型额度。",
+        "say": "保存后。用这条命令列出模型。核对完整的名字。这一步只读配置。不会消耗模型额度。",
+        "en": "Save your files and list the models. Check the full name. This reads the settings without sending a request.",
+        "voice_en": "Save your files and list the models.   Check the full name.   This reads the settings without sending a request.",
+        "rate_zh": 0.849,
+        "rate_en": 0.959,
+        "take_zh": 2000,
+        "take_en": 2001
+      },
+      {
+        "id": "files-reload",
+        "shot": "files:reload",
+        "zh": "浮窗正在运行的话，等任务结束，从托盘重新加载配置。也可以在浮窗里输入这条命令。",
+        "say": "浮窗正在运行的话，等任务结束，从托盘重新加载配置，也可以在浮窗里输入这条命令。  ",
+        "en": "If the app is running, wait for tasks to finish. Reload from the tray, or type this command in the floating window.",
+        "voice_en": "If the app is running, wait for tasks to finish. Reload from the tray, or type this command in the floating window.",
+        "rate_zh": 0.871,
+        "rate_en": 0.976,
+        "take_zh": 2001
+      }
+    ]
+  }
+]
