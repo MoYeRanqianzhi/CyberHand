@@ -436,6 +436,30 @@ pub(super) struct InputProfile {
     live_audio: Option<crate::audio::Route>,
 }
 
+impl InputProfile {
+    /// A compatible HTTP continuation can change the model ID without
+    /// changing the speech capability or the account. Resolve its identity
+    /// in the admitted catalog, never through a later provider edit.
+    pub(super) fn follow(
+        &self,
+        active: &cyberhand::agent::interaction::ActiveProfile,
+    ) -> Option<Self> {
+        if active.model == self.model {
+            return Some(self.clone());
+        }
+        let model = self.loaded.models.get(&active.model)?;
+        if self.live_audio.is_some() || model.supports_input(Modality::LiveAudio) {
+            return None;
+        }
+        Some(Self {
+            model: active.model.clone(),
+            effort: active.effort.clone(),
+            user_voice: crate::user_voice::Destination::for_model(model),
+            ..self.clone()
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
@@ -513,6 +537,10 @@ impl Controls {
                 },
                 model.clone(),
             );
+        } else {
+            // A model whose saved effort disappeared is still the latest
+            // selection. Never fall through to the last valid menu click.
+            control.clear_pending_profile();
         }
     }
 

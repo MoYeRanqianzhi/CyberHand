@@ -308,6 +308,10 @@ struct Host {
     inbox: Option<Rc<children::Inbox>>,
     images: bool,
     voice: bool,
+    // A recorded answer or correction, like the initial utterance, must
+    // reach its intended model once before following a new selection.
+    // A retry, a checkpoint or a tool receipt cannot confirm delivery.
+    pending_voice: bool,
     // An open microphone stream cannot accept a separate attachment
     // commit. This is independent of which modalities the model supports.
     duplex: bool,
@@ -354,6 +358,7 @@ impl Host {
             persistent: false,
             images,
             voice: false,
+            pending_voice: false,
             answers: vec![],
             pointers,
             branch: None,
@@ -515,6 +520,7 @@ impl Host {
         let tools = setup.tools();
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
+        self.pending_voice = self.voice;
         self.unconfirmed = attachments(client.input().iter().map(Arc::as_ref), self.voice);
         self.effort = client.effort().map(str::to_owned);
         self.persistent = client.persistent();
@@ -832,6 +838,7 @@ impl Runtime for Host {
         // This is the same successful response boundary at which the
         // core drops immediate parts. A retry or summary is not a receipt.
         self.unconfirmed = 0;
+        self.pending_voice = false;
         self.metrics = interaction::Metrics {
             model: self.profile.clone(),
             effort: self.effort.clone(),
@@ -857,7 +864,7 @@ impl Runtime for Host {
     }
     fn reconfigure(&mut self, current: &Client) -> Option<core::Inference> {
         let ui = self.interaction.as_ref()?;
-        let (choice, deployment) = ui.take_profile()?;
+        let (choice, deployment) = ui.take_profile(&self.profile, self.pending_voice)?;
         if choice.model == self.profile && choice.effort == self.effort {
             return None;
         }
@@ -910,7 +917,13 @@ impl Runtime for Host {
             tools,
         })
     }
-    fn reconfigured(&mut self, next: &core::Inference, usage: Usage) {
+    fn activate_inference(&mut self, next: &core::Inference, usage: Usage) -> bool {
+        let Some(ui) = &self.interaction else {
+            return false;
+        };
+        if !ui.activate_candidate(&self.profile, &next.profile, next.client.effort()) {
+            return false;
+        }
         if self.profile != next.profile {
             let previous = &self.env.config.models[&self.profile];
             self.billing.close(usage, previous.cost.as_ref());
@@ -920,9 +933,7 @@ impl Runtime for Host {
         // The live transcript retains its tools. Publishing it under the
         // original model/effort cache key would contaminate a later resume.
         self.prefix = None;
-        if let Some(ui) = &self.interaction {
-            ui.activated(&self.profile, self.effort.as_deref());
-        }
+        true
     }
     fn check(&self) -> Result<()> {
         ensure!(!self.env.user_stopped(), "user_stop");

@@ -1785,8 +1785,27 @@ impl App {
 
     // Resolve native conflicts before reporting the effective bindings.
     // A scope change is the only reason to re-register between edits.
+    fn hold_recording_profile(&self, run: &runtime::Run) {
+        // A paused take and a question are just as sensitive to an in-run
+        // model change as a live microphone. Submitted clips have their
+        // own guard in the agent, lasting through the first good response.
+        let recording = self.input().device_state() != audio::State::Off
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|q| q.recording() != audio::State::Off)
+            || self
+                .listener
+                .as_ref()
+                .is_some_and(voice::Listener::taking_input);
+        run.control.hold_recording(recording);
+    }
+
     fn sync_shortcuts(&mut self) {
         self.remember_recorder();
+        if let Some(run) = &self.engine.run {
+            self.hold_recording_profile(run);
+        }
         let scope = self.shortcut_scope();
         self.shortcuts.sync(&self.controls.app, scope, |keys| {
             Self::bind(&mut self.tray, keys)
@@ -3156,6 +3175,7 @@ impl App {
                 .as_ref()
                 .filter(|r| !r.stopping && r.duplex.is_none())
             {
+                self.hold_recording_profile(run);
                 self.controls.request_profile(&run.control);
             }
         }

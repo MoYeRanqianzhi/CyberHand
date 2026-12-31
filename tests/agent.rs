@@ -2069,6 +2069,96 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn recorded_input_reaches_its_model_before_a_queued_switch() -> Result<()> {
+    use cyberhand::agent::{
+        self, Message, Part,
+        interaction::{ActiveProfile, Answer, Event, Interaction},
+    };
+    let peer = Peer::new().await?;
+    let home = peer.root.path();
+    let mut config = cyberhand::config::Config::read(home)?;
+    let mut sibling = config.models["local/main"].clone();
+    sibling.id = "sibling".into();
+    config.models.insert("local/sibling".into(), sibling);
+    let profiles = config.models.clone();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(false, move |event| {
+        tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+    });
+    let voice = |data| Message {
+        voice: true,
+        content: vec![Part::Audio {
+            mime: "audio/wav".into(),
+            data,
+        }],
+    };
+    let run = agent::run_interactive(
+        home.into(),
+        config,
+        Default::default(),
+        voice(vec![1, 2, 3]),
+        ui,
+    );
+    let model = async {
+        let choose = |model: &str| {
+            control.select_profile(
+                ActiveProfile {
+                    model: model.into(),
+                    effort: Some("high".into()),
+                },
+                std::sync::Arc::new(profiles[model].clone()),
+            )
+        };
+        let Some(Event::Ready { accept, .. }) = events.recv().await else {
+            anyhow::bail!("missing admission")
+        };
+        choose("local/sibling");
+        accept.send(Ok(())).unwrap();
+        let first = peer.request().await?;
+        assert_eq!(first.body["model"], "main");
+        assert!(first.body.to_string().contains("AQID"));
+        first
+            .calls(&[("show", json!({"text":"Question?", "wait_for_reply":true}))])
+            .await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            anyhow::bail!("missing voice question")
+        };
+        assert!(display.reply.send(Ok(Answer::Voice(vec![4, 5, 6]))).is_ok());
+        let answer = peer.request().await?;
+        assert_eq!(answer.body["model"], "main");
+        assert!(answer.body.to_string().contains("BAUG"));
+        control.hold_recording(true);
+        answer.calls(&[("glob", json!({"pattern":"*"}))]).await?;
+        let recording = peer.request().await?;
+        assert_eq!(recording.body["model"], "main");
+        control.steer(voice(vec![7, 8, 9]))?;
+        control.hold_recording(false);
+        recording.handoff("superseded").await?;
+        let guidance = peer.request().await?;
+        assert_eq!(guidance.body["model"], "main");
+        assert!(guidance.body.to_string().contains("BwgJ"));
+        guidance.calls(&[("glob", json!({"pattern":"*"}))]).await?;
+        let switched = peer.request().await?;
+        assert_eq!(switched.body["model"], "sibling");
+        // A selection with no usable effort must supersede an older
+        // choice while preserving the actual model for this inference.
+        choose("local/main");
+        control.clear_pending_profile();
+        switched.calls(&[("glob", json!({"pattern":"*"}))]).await?;
+        let last = peer.request().await?;
+        assert_eq!(last.body["model"], "sibling");
+        last.handoff("done").await
+    };
+    let (report, ()) = timeout(Duration::from_secs(15), async {
+        tokio::try_join!(Box::pin(run), model)
+    })
+    .await??;
+    assert_eq!(report["model"], "local/sibling");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()> {
     use cyberhand::{
         agent::{

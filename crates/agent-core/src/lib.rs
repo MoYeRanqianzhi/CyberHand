@@ -272,7 +272,11 @@ pub trait Runtime {
     /// Only called after the next request, pending inputs and observation
     /// fit the new budget. A declined candidate must leave the host's
     /// current prompt, running profile and billing attribution untouched.
-    fn reconfigured(&mut self, _next: &Inference, _usage: Usage) {}
+    /// The UI can replace its selection or start recording while we
+    /// construct the next prompt. Give it one last atomic commit point.
+    fn activate_inference(&mut self, _next: &Inference, _usage: Usage) -> bool {
+        true
+    }
 
     /// An editor may request a checkpoint while inference or a tool is in
     /// flight. Consume it at a boundary before accepting the next updates.
@@ -567,15 +571,15 @@ pub async fn run<R: Runtime>(
                     .projected(fixed, measured_view)
                     .saturating_add(runtime.observation_reserve())
                     .saturating_add(next.client.live_screen_tokens());
-                if next_budget.threshold() >= budget.threshold()
-                    || projected <= next_budget.threshold()
+                if (next_budget.threshold() >= budget.threshold()
+                    || projected <= next_budget.threshold())
+                    && runtime.activate_inference(&next, stats.usage)
                 {
                     let model_changed = current.model() != next.client.model();
                     transcript.reprice(fixed, model_changed);
                     if model_changed {
                         measured_view = 0;
                     }
-                    runtime.reconfigured(&next, stats.usage);
                     budget = next_budget;
                     instructions = next.instructions;
                     tools = next.tools;

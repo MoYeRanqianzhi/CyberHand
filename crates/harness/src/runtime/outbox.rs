@@ -236,7 +236,10 @@ impl App {
         let owner = run.id;
         let voice = draft.recording.is_some();
         ensure!(
-            !voice || self.controls.same_recording_destination(&run.input),
+            !voice
+                || run
+                    .guidance_input()
+                    .is_some_and(|p| self.controls.same_recording_destination(&p)),
             "recording model changed"
         );
         let bytes = self.input().attached_bytes() + if voice { 20 << 20 } else { 0 };

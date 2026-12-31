@@ -248,6 +248,12 @@ pub struct Run {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+impl Run {
+    fn guidance_input(&self) -> Option<InputProfile> {
+        self.input.follow(&self.control.active_profile()?)
+    }
+}
+
 impl Drop for Run {
     fn drop(&mut self) {
         self.control.force_stop();
@@ -348,7 +354,10 @@ impl Engine {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
             ensure!(
-                !voice || controls.same_recording_destination(&run.input),
+                !voice
+                    || run
+                        .guidance_input()
+                        .is_some_and(|p| controls.same_recording_destination(&p)),
                 "recording model changed"
             );
             let id = run.id;
@@ -1094,8 +1103,18 @@ impl App {
         match signal {
             Signal::Activity(posted) => {
                 posted.store(false, Ordering::Release);
-                // Read the latest state rather than replaying stale titles
-                // or model choices. No editor invalidation or focus change.
+                // The admitted profile remains the grant for automatic
+                // capture. New manual guidance follows the model that
+                // actually became active, including a deferred switch.
+                if run.admitted
+                    && !run.stopping
+                    && let Some(bound) = &self.controls.bound_input
+                    && let Some(active) = run.control.active_profile()
+                    && bound.model != active.model
+                    && let Some(destination) = run.input.follow(&active)
+                {
+                    self.bind_admitted_input(destination);
+                }
                 self.sync_tray();
             }
             Signal::Duplex(state) => {

@@ -338,6 +338,11 @@ struct Selection {
     // Coalesce repeated choices. A sequence of menu changes should never
     // send a prompt to every intermediate deployment along the way.
     requested: Option<(ActiveProfile, Arc<Model>)>,
+    // Keep the in-progress choice separate from the latest menu input.
+    // Preparing headers or estimating a large history must not hold this
+    // lock or let an obsolete candidate displace a newer selection.
+    checking: Option<(ActiveProfile, Arc<Model>)>,
+    recording: bool,
 }
 
 struct Question {
@@ -419,7 +424,23 @@ impl Control {
     /// safely continue the current conversation. The host keeps its choice
     /// for the next user request regardless of the in-flight transport.
     pub fn select_profile(&self, target: ActiveProfile, deployment: Arc<Model>) {
-        self.0.selection.lock().unwrap().requested = Some((target, deployment));
+        let mut selection = self.0.selection.lock().unwrap();
+        selection.checking = None;
+        selection.requested = Some((target, deployment));
+    }
+
+    /// A selected profile may need repair (for example a deleted effort).
+    /// It still supersedes an earlier choice, even though it cannot run.
+    pub fn clear_pending_profile(&self) {
+        let mut selection = self.0.selection.lock().unwrap();
+        selection.checking = None;
+        selection.requested = None;
+    }
+
+    /// Keep a take on its model while the host is recording or paused.
+    /// Effort changes on that same deployment remain available.
+    pub fn hold_recording(&self, recording: bool) {
+        self.0.selection.lock().unwrap().recording = recording;
     }
 
     /// Read the latest display state without admitting another message.
@@ -677,8 +698,48 @@ impl Interaction {
         self.shared.activity.notify();
     }
 
-    pub(super) fn take_profile(&self) -> Option<(ActiveProfile, Arc<Model>)> {
-        self.shared.selection.lock().unwrap().requested.take()
+    pub(super) fn take_profile(
+        &self,
+        current: &str,
+        pending_voice: bool,
+    ) -> Option<(ActiveProfile, Arc<Model>)> {
+        let mut selection = self.shared.selection.lock().unwrap();
+        selection.checking = None;
+        let (target, _) = selection.requested.as_ref()?;
+        if target.model != current && (pending_voice || selection.recording) {
+            return None;
+        }
+        selection.checking = selection.requested.take();
+        selection.checking.clone()
+    }
+
+    pub(super) fn activate_candidate(
+        &self,
+        current: &str,
+        model: &str,
+        effort: Option<&str>,
+    ) -> bool {
+        let mut selection = self.shared.selection.lock().unwrap();
+        let Some(candidate) = selection.checking.take() else {
+            // A picker action arrived during prompt construction.
+            return false;
+        };
+        // A take can have just been submitted, after updates() drained
+        // but before the recorder was released. Keep the old destination
+        // through the next drain in that case. Inbox never locks selection.
+        if current != model
+            && (selection.recording || !self.shared.inbox.lock().unwrap().pending.is_empty())
+        {
+            selection.requested = Some(candidate);
+            return false;
+        }
+        selection.active = Some(ActiveProfile {
+            model: model.into(),
+            effort: effort.map(str::to_owned),
+        });
+        drop(selection);
+        self.shared.activity.notify();
+        true
     }
 
     /// Applications with a resident reactor can keep an independent
@@ -1076,6 +1137,7 @@ impl Host {
             json!({"calls":ids}),
             &part,
         )?;
+        self.pending_voice = true;
         voice::answer(&mut self.answers, &label, Arc::new(part));
         Ok(())
     }
@@ -1108,6 +1170,7 @@ impl Host {
                 json!({"voice":true}),
                 &audio,
             )?;
+            self.pending_voice = true;
             let mut record = voice::instruction(id, voice::GUIDANCE, audio);
             if parts.len() != 0 {
                 // The user's utterance is replayable. Any following audio
