@@ -24,13 +24,20 @@ struct Request {
     headers: String,
 }
 impl Request {
-    async fn read(server: &TcpListener) -> Result<Request> {
+    async fn read(server: &TcpListener) -> Result<Option<Request>> {
         let (stream, _) = server.accept().await?;
         timeout(Duration::from_secs(15), async {
             let mut stream = BufReader::new(stream);
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
-                ensure!(stream.read_line(&mut headers).await? > 0, "missing headers");
+                // An interrupted host can close its separate title socket
+                // between TCP connect and the first HTTP byte. It has no
+                // request to replay. A partial header or body is still a
+                // real transport failure and must fail the test.
+                if stream.read_line(&mut headers).await? == 0 {
+                    ensure!(headers.is_empty(), "truncated request headers");
+                    return Ok(None);
+                }
             }
             let path = headers.split_whitespace().nth(1).unwrap().to_owned();
             let headers = headers.to_ascii_lowercase();
@@ -41,12 +48,12 @@ impl Request {
                 .parse()?;
             let mut data = vec![0; size];
             stream.read_exact(&mut data).await?;
-            Ok(Request {
+            Ok(Some(Request {
                 path,
                 headers,
                 body: serde_json::from_slice(&data)?,
                 stream: stream.into_inner(),
-            })
+            }))
         })
         .await
         .context("timed out waiting for the agent request")?
@@ -267,11 +274,12 @@ impl Peer {
                     _ = tx.closed() => break,
                     result = Request::read(&server) => result,
                 };
-                match incoming {
-                    Ok(req) if auto_name && req.naming() => {
+                match incoming.transpose() {
+                    None => continue,
+                    Some(Ok(req)) if auto_name && req.naming() => {
                         let _ = req.say("Loopback task").await;
                     }
-                    item => {
+                    Some(item) => {
                         if tx.send(item).await.is_err() {
                             break;
                         }
