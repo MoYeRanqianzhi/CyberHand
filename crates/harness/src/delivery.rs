@@ -1892,6 +1892,7 @@ impl App {
     }
 
     fn pause_editor_for_answer(&mut self) {
+        self.editor_was_recording = false;
         if let Some(editor) = &mut self.preview
             && editor.input.recording() == audio::State::Listening
         {
@@ -2059,8 +2060,8 @@ impl App {
         }
     }
 
-    // A focused editor and an answer can coexist. Global recording keys
-    // belong to the outstanding question until its reply has been delivered.
+    // A focused editor and an answer can coexist. The caller has already
+    // checked which take is active before routing a gesture to the card.
     pub fn answer_shortcut(
         &mut self,
         events: &ActiveEventLoop,
@@ -2289,6 +2290,30 @@ mod tests {
                     history: None,
                 },
             )?;
+            // Set only logical states, then *pause* through the actual key
+            // dispatcher. No recorder is ever started on this desktop. The
+            // old answer and its reply channel must both survive the press.
+            use crate::{Shortcut, audio::State};
+            let question = app.delivery.as_mut().unwrap();
+            question.voice = Voice::Native;
+            question.recording = State::Paused;
+            app.input_mut().set_voice(Voice::Native);
+            assert!(app.input_mut().begin_speech());
+            app.input_mut().set_voice_seconds(7);
+            assert!(app.shortcut_scope().accepts(Shortcut::Pause));
+            app.shortcut(events, Shortcut::Pause)?;
+            assert!(app.editor_owns_recording());
+            assert!(app.shortcut_scope().accepts(Shortcut::Resume));
+            assert_eq!(app.input().recording(), State::Paused);
+            assert_eq!(app.input().voice_seconds(), Some(7));
+            assert_eq!(app.delivery.as_ref().unwrap().recording(), State::Paused);
+            app.pause_editor_for_answer();
+            assert!(!app.editor_owns_recording());
+            app.delivery.as_mut().unwrap().end_recording();
+            app.input_mut().discard_recording();
+            app.input_mut().set_voice(Voice::Unavailable);
+            assert!(!app.shortcut_scope().accepts(Shortcut::Retake));
+
             app.delivery.as_mut().unwrap().begin_paste();
             app.delivery_decision(Decision::Submit)?;
             assert!(matches!(

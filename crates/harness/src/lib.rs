@@ -1429,6 +1429,9 @@ struct App {
     // A question keeps its reply channel even while an earlier notice
     // occupies the screen. History never takes ownership of that channel.
     delivery: Option<delivery::Window>,
+    // Focus can move to another application while both takes are paused.
+    // Keep Resume and Retake on the microphone the user just controlled.
+    editor_was_recording: bool,
     shows: delivery::Stack,
     loading_messages: bool,
     shortcuts: wake::Shortcuts,
@@ -1685,12 +1688,48 @@ impl App {
         tray.as_mut().context("no desktop listener")?.bind(keys)
     }
 
+    // A question borrows the global gestures until the user explicitly
+    // starts a new take in the main editor. Re-evaluate the live state on
+    // dispatch as well as registration: an input event can arrive before
+    // the next native hotkey update. Merely focusing a window never gives
+    // it permission to submit or overwrite another surface's recording.
+    fn editor_owns_recording(&self) -> bool {
+        match self.input().recording() {
+            audio::State::Listening => true,
+            audio::State::Paused => {
+                self.editor_was_recording
+                    && !self
+                        .delivery
+                        .as_ref()
+                        .is_some_and(|q| q.recording() == audio::State::Listening)
+            }
+            audio::State::Off => false,
+        }
+    }
+
+    fn remember_recorder(&mut self) {
+        if self.input().recording() == audio::State::Listening {
+            self.editor_was_recording = true;
+        } else if self.input().recording() == audio::State::Off
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|q| q.recording() == audio::State::Listening)
+        {
+            self.editor_was_recording = false;
+        }
+    }
+
     fn shortcut_scope(&self) -> Scope {
         let (state, voice) = if let Some(editor) = &self.user_voice {
             (editor.recording().0, false)
         } else if self.engine.duplex().is_some() {
             (audio::State::Off, false)
-        } else if let Some(question) = self.delivery.as_ref().filter(|v| v.waiting()) {
+        } else if let Some(question) = self
+            .delivery
+            .as_ref()
+            .filter(|v| v.waiting() && !self.editor_owns_recording())
+        {
             (question.recording(), question.supports_voice())
         } else {
             (
@@ -1732,6 +1771,7 @@ impl App {
     // Resolve native conflicts before reporting the effective bindings.
     // A scope change is the only reason to re-register between edits.
     fn sync_shortcuts(&mut self) {
+        self.remember_recorder();
         let scope = self.shortcut_scope();
         self.shortcuts.sync(&self.controls.app, scope, |keys| {
             Self::bind(&mut self.tray, keys)
@@ -1834,9 +1874,12 @@ impl App {
             _ if self.engine.preparing || self.engine.dictation.is_some() => return Ok(()),
             _ => {}
         }
-        self.reveal_spoken_question(events)?;
-        if self.delivery.as_ref().is_some_and(|v| v.waiting()) {
-            return self.answer_shortcut(events, shortcut);
+        self.remember_recorder();
+        if !self.editor_owns_recording() {
+            self.reveal_spoken_question(events)?;
+            if self.delivery.as_ref().is_some_and(|v| v.waiting()) {
+                return self.answer_shortcut(events, shortcut);
+            }
         }
         if shortcut == Shortcut::Wake {
             if self.preview.as_ref().is_some_and(|view| {
@@ -1860,6 +1903,13 @@ impl App {
                 return Ok(());
             }
             self.show(events)?;
+        }
+        if matches!(
+            shortcut,
+            Shortcut::Resume | Shortcut::Retake | Shortcut::VoiceOnce | Shortcut::ToggleInput
+        ) && !self.editor_can_record()
+        {
+            return Ok(());
         }
         let v = self.preview.as_mut().unwrap();
         match shortcut {
@@ -2273,7 +2323,16 @@ impl App {
                     v.update();
                 }
             }
+            EditorVoiceOnce => {
+                if self.editor_can_record()
+                    && let Some(v) = &mut self.preview
+                    && v.input.voice_once()
+                {
+                    v.update();
+                }
+            }
             EditorSegment(segment) => {
+                self.remember_recorder();
                 if (segment == Segment::Pause || self.editor_can_record())
                     && let Some(v) = &mut self.preview
                 {

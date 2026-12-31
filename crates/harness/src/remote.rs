@@ -1029,7 +1029,7 @@ impl App {
             Voice::Dictation => "dictation",
         };
         // Capability and current mode differ. A native audio model also
-        // accepts typed turns. An active question owns the voice controls.
+        // accepts typed turns. Report the recorder that the shortcuts control.
         let input = self.input();
         let mode = if input.native() {
             "voice"
@@ -1042,7 +1042,11 @@ impl App {
         // draining old packets. Only accepted samples make a take usable.
         let (recorder, ready, live_audio) = if let Some(editor) = &self.user_voice {
             editor.recording()
-        } else if let Some(view) = self.delivery.as_ref().filter(|v| v.has_take()) {
+        } else if let Some(view) = self
+            .delivery
+            .as_ref()
+            .filter(|v| v.has_take() && !self.editor_owns_recording())
+        {
             (view.recording(), view.recording_ready(), view.live_audio())
         } else {
             let editor = self

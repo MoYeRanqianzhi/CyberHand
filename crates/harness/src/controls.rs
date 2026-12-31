@@ -228,6 +228,7 @@ pub enum Command {
     Voice(bool),
     // The microphone is shared with Show. Have the application arbitrate
     // recording gestures from the editor just as it does global shortcuts.
+    EditorVoiceOnce,
     EditorSegment(crate::input::Segment),
     Submit(Action),
     Hide,
@@ -1288,22 +1289,22 @@ impl Controls {
                 (
                     "voice-once",
                     self.tr("单次语音", "Voice once"),
-                    Key(Shortcut::VoiceOnce),
+                    EditorVoiceOnce,
                 ),
                 (
                     "pause",
                     self.tr("暂停录音", "Pause recording"),
-                    Key(Shortcut::Pause),
+                    EditorSegment(crate::input::Segment::Pause),
                 ),
                 (
                     "resume-recording",
                     self.tr("继续录音", "Resume recording"),
-                    Key(Shortcut::Resume),
+                    EditorSegment(crate::input::Segment::Resume),
                 ),
                 (
                     "retake",
                     self.tr("重录", "Record again"),
-                    Key(Shortcut::Retake),
+                    EditorSegment(crate::input::Segment::Retake),
                 ),
             ]);
         }
