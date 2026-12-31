@@ -348,6 +348,7 @@ impl App {
                 _cancel: cancel,
             },
         );
+        self.refresh_report();
         Ok(())
     }
 

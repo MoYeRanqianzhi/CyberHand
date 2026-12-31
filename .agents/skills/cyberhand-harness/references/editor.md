@@ -62,7 +62,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | Command | Action |
 | --- | --- |
 | `/unsent` | Restore a correction that could not load or was interrupted during loading. Return to its original conversation and recording model. Recovery copies exist in memory only until exit |
-| `/help`, `/status` | List commands or check the task, model and pin |
+| `/help`, `/status` | List commands or inspect live activity, queued changes and the pinned chat. Press Enter on the first status row to restore a pending question, including a hidden one |
 | `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select a conversation or append its full main-session UUID. A failed switch keeps the selection. Press Esc to return to the draft |
@@ -77,7 +77,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
 | `/quote`, `/selected` | Insert editable quoted text or attach files from the application active before wake. Text uses UI Automation, macOS Accessibility or X11 PRIMARY with an AT-SPI fallback. Neither action sends the draft or changes the clipboard |
 | `/snip` | Freeze the display under the pointer and drag to attach a region as an in-memory PNG. For keyboard selection, move with arrows, mark each corner with Enter, switch displays with Tab or cancel with Esc. Shift moves 10 pixels and Ctrl moves 100 |
-| `/context`, `/usage`, `/compact [focus]` | View context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
+| `/context`, `/usage`, `/compact [focus]` | View live context, usage and cache hits or request compaction. Between turns, use `/stop` to cancel a running summary |
 | `/reload` | Reload files and clear temporary overrides |
 | `/show` | Try a local result and question |
 | `/annotations` | Select a drawing and layer to delete individual marks. Undo, redo, stash or recover drawings |

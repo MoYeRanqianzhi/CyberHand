@@ -20,6 +20,7 @@ mod pointer;
 mod providers;
 mod remote;
 mod render;
+mod reports;
 mod runtime;
 mod selection;
 mod sessions;
@@ -361,7 +362,7 @@ impl Preview {
     // and the current command selection. Schedule the paint now. Winit
     // delivers it after this event, once the actions have been refreshed.
     fn invalidate_edit(&mut self) {
-        self.panel.loading_context = None;
+        self.panel.report = None;
         if let Some(paste) = &mut self.insertion {
             paste.edited();
         }
@@ -1547,6 +1548,9 @@ impl App {
     }
 
     fn sync_tray(&mut self) {
+        // The tray and an open status page describe the same request.
+        // Neither should depend on the other surface being installed.
+        self.refresh_report();
         let menu = self.tray_menu();
         if let Some(tray) = &mut self.tray {
             tray.update(&menu);
@@ -2316,7 +2320,8 @@ impl App {
             Submit(action) => self.submit(events, Some(action))?,
             Compact(focus) => self.compact(events, focus)?,
             CancelCompaction(id) => self.cancel_compaction(id),
-            Context | Usage => self.show_context(events, matches!(cmd, Usage))?,
+            Context => self.open_report(events, reports::Report::Context)?,
+            Usage => self.open_report(events, reports::Report::Usage)?,
             Show => self.wake_editor(events, false)?,
             Send => self.send_input(events)?,
             Duplex(screen) => {
@@ -2628,67 +2633,7 @@ impl App {
                 self.panel(events, Panel::notice(message))?;
             }
             Help => self.panel(events, Panel::help(c, task))?,
-            Status => {
-                let mut status = c.status(task);
-                if let Some(summary) = self.activity_summary() {
-                    status = format!("{summary}    {status}");
-                }
-                if let Some(label) = self.pending_profile_label() {
-                    status = format!("{label}    {status}");
-                }
-                if let Some(notice) = c.service_notice() {
-                    status = format!("{notice}    {status}");
-                }
-                if self.engine.sharing_desktop() && !self.pending_question() {
-                    status.push_str(c.tr("    本次任务共享主屏", "    Sharing primary screen"));
-                }
-                if !self.shortcuts.unavailable.is_empty() {
-                    let names = self
-                        .shortcuts
-                        .unavailable
-                        .iter()
-                        .filter_map(|kind| c.app.shortcut(*kind))
-                        .map(wake::Wake::label)
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    status = format!(
-                        "{} {names}    {status}",
-                        c.tr("快捷键冲突", "Shortcut conflict")
-                    );
-                }
-                if let Some((attempt, delay)) = self
-                    .engine
-                    .run
-                    .as_ref()
-                    .filter(|run| !run.stopping)
-                    .and_then(|run| run.control.retry_status())
-                {
-                    let seconds = delay.as_secs_f32().ceil();
-                    let notice = if c.chinese {
-                        format!("{seconds} 秒后第 {attempt} 次重试")
-                    } else {
-                        format!("Retry {attempt} in {seconds}s")
-                    };
-                    status = format!("{notice}    {status}");
-                }
-                if let Some(wake) = self.voice_status() {
-                    status = format!("{wake}    {status}");
-                }
-                #[cfg(target_os = "linux")]
-                if let Some(access) = &self.engine.wayland_access {
-                    use cyberhand_computer_use::desktop::WaylandStatus;
-                    let label = match access.status() {
-                        WaylandStatus::Pending => c.tr("等待桌面授权", "Awaiting desktop access"),
-                        WaylandStatus::Direct => c.tr("原生桌面控制", "Native desktop control"),
-                        WaylandStatus::Shared => c.tr("桌面已授权", "Desktop authorized"),
-                        WaylandStatus::Unavailable => {
-                            c.tr("重启可重新授权桌面", "Restart for desktop access")
-                        }
-                    };
-                    status = format!("{label}    {status}");
-                }
-                self.panel(events, Panel::notice(status))?;
-            }
+            Status => self.open_report(events, reports::Report::Status)?,
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
             Rename(title) => match self.rename_session(&title) {
@@ -3679,8 +3624,7 @@ impl ApplicationHandler<Event> for App {
                 None
             }
             Event::Context(id, summary) => {
-                let result = self.context_loaded(events, id, summary);
-                self.check(events, result);
+                self.context_loaded(id, summary);
                 None
             }
             Event::Sessions(id, recent) => {
@@ -3904,6 +3848,7 @@ impl ApplicationHandler<Event> for App {
             } else {
                 self.idle_deadline(now)
             },
+            self.report_deadline(now),
             self.admission_deadline(),
             self.selection_deadline(now),
             self.result_window_mut().and_then(|window| window.tick(now)),

@@ -980,7 +980,7 @@ impl Controls {
         Ok(())
     }
 
-    fn current(&self) -> &str {
+    pub(super) fn current(&self) -> &str {
         if self.selected.is_empty() {
             self.tr("未选择", "Not selected")
         } else {
@@ -1059,7 +1059,7 @@ impl Controls {
         })
     }
 
-    fn task(&self, task: Task) -> &str {
+    pub(super) fn task(&self, task: Task) -> &str {
         match task {
             Task::Idle => self.tr("空闲", "Idle"),
             Task::Running => self.tr("执行中", "Running"),

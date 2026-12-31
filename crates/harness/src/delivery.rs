@@ -2311,6 +2311,23 @@ mod tests {
                     history: None,
                 },
             )?;
+            // Returning just the composer after hiding a question used
+            // to leave /status saying only "running". One Enter on the
+            // first row must restore the original reply, never submit it.
+            app.hide_shows()?;
+            assert!(app.shows_hidden());
+            app.execute(events, crate::Command::Status)?;
+            let preview = app.preview.as_mut().unwrap();
+            assert_eq!(preview.panel.accept(), Some(crate::Command::Show));
+            assert!(preview.panel.expires.is_none());
+            preview.activate(true);
+            let restore = preview.request.take().unwrap();
+            app.execute(events, restore)?;
+            assert!(app.delivery.as_ref().unwrap().visible());
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
             // Set only logical states, then *pause* through the actual key
             // dispatcher. No recorder is ever started on this desktop. The
             // old answer and its reply channel must both survive the press.

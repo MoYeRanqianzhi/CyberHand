@@ -193,9 +193,10 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
-    // The visible loading panel owns the right to display a late result.
+    // Only the visible report owns the right to display a late result.
     // Replacing it, editing the draft or hiding the window revokes it.
-    pub loading_context: Option<bool>,
+    pub(super) report: Option<crate::reports::Report>,
+    pub(super) report_at: Option<Instant>,
     // A delayed journal scan may update only this exact open list.
     // A title event starts a newer scan and invalidates the older one.
     pub(super) sessions: Option<uuid::Uuid>,
@@ -870,6 +871,53 @@ impl Panel {
                 })
     }
 
+    /// Fresh metrics must not teleport the selected row, rewind a
+    /// scroll gesture or take over the editor. When the semantic rows
+    /// are unchanged, retain even the pointer press and scroll motion.
+    pub(super) fn refresh_report(&mut self, mut next: Self) -> bool {
+        if self.report.is_none() || self.report != next.report {
+            return false;
+        }
+        self.report_at = next.report_at;
+        if self.title == next.title && self.rows == next.rows {
+            return false;
+        }
+        if self.rows.len() == next.rows.len()
+            && self
+                .rows
+                .iter()
+                .zip(&next.rows)
+                .all(|(a, b)| a.command == b.command)
+        {
+            self.title = next.title;
+            self.rows = next.rows;
+            self.ink = None;
+            self.pending = self.popup.is_some();
+        } else {
+            // An answer action may appear or disappear while the user
+            // presses the mouse. Never redirect that release to a new row.
+            next.visible = self.visible;
+            if self.navigated
+                && let Some(item) = self.selected_item()
+                && let Some(index) = next.rows.iter().position(|candidate| {
+                    if item.command.is_some() {
+                        candidate.command == item.command
+                    } else {
+                        candidate.command.is_none() && item.label == candidate.label
+                    }
+                })
+            {
+                next.selected = index;
+                next.navigated = true;
+            }
+            next.offset = self.offset.min(next.limit());
+            next.popup = self.popup.take();
+            next.pending = next.popup.is_some();
+            *self = next;
+        }
+        true
+    }
+
     /// Replace a live menu page by action identity. A tooltip-only
     /// update must leave scrolling and an in-flight press untouched.
     /// When the rows really change, never transfer an old press to a
@@ -1298,8 +1346,12 @@ impl Panel {
         self.header_pressed = false;
         self.pointed = None;
         self.last_pointer = None;
-        self.pressed = None;
-        self.grab = None;
+        // Identical report actions can receive new counters while the
+        // button is held. Replacing the action list clears these earlier.
+        if self.report.is_none() {
+            self.pressed = None;
+            self.grab = None;
+        }
         // Most typed filters never scroll. Draw just the visible rows
         // directly into the first upload and allocate the larger scroll
         // mask only on demand. Gutter hit testing uses the layout above
@@ -2063,6 +2115,27 @@ mod tests {
         assert_eq!(panel.accept(), Some(Command::Microphones));
         panel.point([at[0] + 1, at[1]], 1.);
         assert_eq!(panel.accept(), Some(Command::Shortcuts));
+    }
+
+    #[test]
+    fn report_updates_preserve_scrolling_and_cannot_follow_the_user_to_another_page() {
+        use crate::reports::Report;
+        let mut page = long_picker();
+        page.report = Some(Report::Usage);
+        page.step(false);
+        let selected = page.selected;
+        let offset = page.offset;
+        assert!(offset > 0.);
+        let mut newer = long_picker();
+        newer.report = Some(Report::Usage);
+        newer.rows[selected].hint = "1234".into();
+        assert!(page.refresh_report(newer));
+        assert_eq!(page.selected, selected);
+        assert_eq!(page.offset, offset);
+        assert_eq!(page.selected_item().unwrap().hint, "1234");
+        let mut closed = Panel::notice("Another operation");
+        assert!(!closed.refresh_report(page));
+        assert_eq!(closed.title, "Another operation");
     }
 
     fn long_picker() -> Panel {

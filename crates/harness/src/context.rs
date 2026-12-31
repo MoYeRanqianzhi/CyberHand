@@ -153,6 +153,7 @@ pub struct State {
     generation: u64,
     pin: Option<String>,
     loading: bool,
+    read_failed: bool,
     pub summary: Summary,
     pub last: Option<CompactionState>,
     job: Option<Job>,
@@ -189,11 +190,21 @@ impl State {
         }
     }
 
+    // Suppress frame-by-frame retries on a broken journal. Explicitly
+    // reopening a report is a new request and can retry a repaired file.
+    pub(super) fn retry_read(&mut self) {
+        if self.read_failed {
+            self.pin = None;
+            self.read_failed = false;
+        }
+    }
+
     pub fn invalidate(&mut self) {
         self.cancel();
         self.generation += 1;
         self.pin = None;
         self.loading = false;
+        self.read_failed = false;
         self.summary = Summary::default();
         self.last = None;
     }
@@ -257,6 +268,7 @@ impl App {
             self.context.invalidate();
         }
         self.context.pin = Some(pin.clone());
+        self.context.read_failed = true;
         let pin = pin.clone();
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         let generation = self.context.generation;
@@ -267,64 +279,45 @@ impl App {
                 let _ = proxy.send_event(Event::Context(generation, summary));
             })?;
         self.context.loading = true;
+        self.context.read_failed = false;
         Ok(())
     }
 
-    pub fn context_loaded(
-        &mut self,
-        events: &ActiveEventLoop,
-        id: u64,
-        summary: Result<Summary>,
-    ) -> Result<()> {
+    pub fn context_loaded(&mut self, id: u64, summary: Result<Summary>) {
         if self.context.generation == id && self.context.pin == self.controls.app.pinned_session {
             self.context.loading = false;
+            self.context.read_failed = summary.is_err();
             self.context.summary = summary.unwrap_or_default();
-            if let Some(usage) = self
-                .preview
-                .as_mut()
-                .filter(|v| v.panel.expires.is_some_and(|end| end > Instant::now()))
-                .and_then(|v| v.panel.loading_context.take())
-            {
-                self.show_context(events, usage)?;
-            }
+            self.refresh_report();
         }
-        Ok(())
     }
 
-    pub fn show_context(&mut self, events: &ActiveEventLoop, usage: bool) -> Result<()> {
-        if self.inspect_context().is_err() {
-            return self.panel(
-                events,
-                Panel::notice(self.controls.tr("无法读取会话", "Cannot read conversation")),
-            );
-        }
+    pub(super) fn context_panel(&mut self, usage: bool) -> Panel {
+        let failed = self.inspect_context().is_err() || self.context.read_failed;
         let c = &self.controls;
-        if self.context.loading && self.engine.run.is_none() {
-            let mut panel = Panel::notice(c.tr("正在读取会话", "Reading conversation"));
-            panel.loading_context = Some(usage);
-            return self.panel(events, panel);
+        if self.engine.run.is_none() && (failed || self.context.loading) {
+            let title = if failed {
+                c.tr("无法读取会话", "Cannot read conversation")
+            } else {
+                c.tr("正在读取会话", "Reading conversation")
+            };
+            return Panel::choices(title, Vec::new());
         }
         let Some(m) = self.metrics() else {
-            return self.panel(
-                events,
-                Panel::notice(c.tr("暂无用量记录", "No usage recorded yet")),
-            );
+            return Panel::choices(c.tr("暂无用量记录", "No usage recorded yet"), Vec::new());
         };
+        let mut countdown = false;
         let number = |n: u64| n.to_string();
-        let mut lines = Vec::new();
+        let mut lines = vec![
+            crate::reports::line(crate::controls::clean(&m.model), c.tr("模型", "Model")),
+            crate::reports::line(
+                crate::controls::clean(c.describe_effort(m.effort.as_deref())),
+                c.tr("思考强度", "Effort"),
+            ),
+        ];
         let mut add = |zh, en, value: String| {
-            lines.push(crate::Item {
-                label: c.tr(zh, en).into(),
-                hint: value,
-                ..Default::default()
-            })
+            lines.push(crate::reports::line(c.tr(zh, en), value));
         };
-        add("模型", "Model", m.model.clone());
-        add(
-            "思考强度",
-            "Effort",
-            crate::controls::clean(c.describe_effort(m.effort.as_deref())),
-        );
         if usage {
             let u = m.usage;
             add("输入", "Input", number(u.input_tokens));
@@ -374,11 +367,20 @@ impl App {
                 c.tr("已排队", "Queued").into()
             } else if state == Some(CompactionState::Running) {
                 c.tr("正在压缩", "Compacting").into()
-            } else if self.engine.run.is_none() && self.context.summary.compacted {
+            } else if state == Some(CompactionState::Failed) {
+                c.tr("压缩失败", "Failed").into()
+            } else if state == Some(CompactionState::Cancelled) {
+                c.tr("已取消", "Cancelled").into()
+            } else if state == Some(CompactionState::Unchanged) {
+                c.tr("无变化", "Unchanged").into()
+            } else if state == Some(CompactionState::Completed)
+                || (self.engine.run.is_none() && self.context.summary.compacted)
+            {
                 c.tr("已压缩", "Compacted").into()
             } else if self.engine.run.is_none()
                 && let Some((_, start, _)) = self.context.summary.window(c, now)
             {
+                countdown = true;
                 format!("{} s", start.saturating_sub(now).div_ceil(1000))
             } else {
                 c.tr("未安排", "Not scheduled").into()
@@ -394,7 +396,7 @@ impl App {
                 _ => c.tr("最近完成的请求", "Last completed request"),
             }
         };
-        self.panel(events, Panel::choices(title, lines))
+        Panel::choices(title, lines).countdown(countdown)
     }
 
     pub fn idle_deadline(&mut self, now: Instant) -> Option<Instant> {
@@ -603,7 +605,6 @@ impl App {
             return Ok(());
         }
         let job = self.context.job.take().unwrap();
-        self.summary_actions();
         let cancelled = *job.cancel.borrow();
         // A committed append wins even if a cancellation raced the reply.
         // A later unchanged or cancelled request must not look successful
@@ -617,6 +618,9 @@ impl App {
             Ok(false) => CompactionState::Unchanged,
             Err(_) => CompactionState::Failed,
         });
+        // Publish the completed state and any invalidation together.
+        // An open /context can now read the committed checkpoint once.
+        self.summary_actions();
         if let Some(command) = job.pending {
             self.engine.preparing = false;
             return self.execute(events, command);

@@ -585,6 +585,8 @@ impl Control {
             focus,
             state: CompactionState::Queued,
         });
+        drop(inbox);
+        self.0.activity.notify();
         Ok(())
     }
 
@@ -687,6 +689,7 @@ impl Guidance {
         self.id = 0;
         drop(inbox);
         self.shared.ready.notify_one();
+        self.shared.activity.notify();
         Ok(())
     }
 }
@@ -932,11 +935,15 @@ impl Interaction {
 
     pub(super) fn retrying(&self, attempt: usize, delay: Duration) {
         *self.shared.retry.lock().unwrap() = Some((attempt, Instant::now() + delay));
+        self.shared.activity.notify();
     }
 
     pub(super) fn progress(&self, metrics: &Metrics) {
         *self.shared.retry.lock().unwrap() = None;
         *self.shared.metrics.lock().unwrap() = Some(metrics.clone());
+        // Consecutive inference turns can have the same activity label.
+        // Notify after unlocking so hosts can read fresh counters inline.
+        self.shared.activity.notify();
     }
 
     pub(super) fn take_compaction(&self) -> Option<super::Compact> {
@@ -946,12 +953,10 @@ impl Interaction {
             .as_mut()
             .filter(|c| c.state == CompactionState::Queued)?;
         request.state = CompactionState::Running;
-        Some(
-            request
-                .focus
-                .take()
-                .map_or(super::Compact::Default, super::Compact::Focus),
-        )
+        let focus = request.focus.take();
+        drop(inbox);
+        self.shared.activity.notify();
+        Some(focus.map_or(super::Compact::Default, super::Compact::Focus))
     }
 
     pub(super) fn compacted(&self, changed: bool) {
@@ -964,6 +969,8 @@ impl Interaction {
             } else {
                 CompactionState::Unchanged
             };
+            drop(inbox);
+            self.shared.activity.notify();
         }
     }
 
@@ -1061,7 +1068,13 @@ impl Interaction {
             {
                 let mut inbox = self.shared.inbox.lock().unwrap();
                 if inbox.loading == 0 {
-                    return inbox.drain();
+                    let changed = inbox.staged != 0 || !inbox.pending.is_empty();
+                    let messages = inbox.drain();
+                    drop(inbox);
+                    if changed {
+                        self.shared.activity.notify();
+                    }
+                    return messages;
                 }
             }
             // Only the agent consumes this notification. File workers
