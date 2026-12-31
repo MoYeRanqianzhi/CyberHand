@@ -28,6 +28,9 @@ const title = (id, text) => get(id).textContent = text
 const byId = id => chapters().findIndex(ch => ch.id === id)
 const normal = s => String(s).normalize("NFKC").toLowerCase().replace(/[\s._/:+-]+/g, "")
 const hasChapter = id => chapters().some(ch => ch.id === id)
+// After the opening title, every chapter begins with a 350 ms dissolve
+// and at least 420 ms before speech. Land on the new image when paused.
+const entrance = ch => ch && ch.start > 0 ? ch.start + .36 : 0
 function element(tag, text, cls) {
   const el = document.createElement(tag)
   if (text !== undefined) el.textContent = text
@@ -101,7 +104,10 @@ function reveal() {
 }
 function filter() {
   const word = normal(query.value)
-  for (const row of nodes) row.button.hidden = !row.text.includes(word)
+  // "Go" is a provider ID. Do not jump to a different chapter because
+  // its pricing explanation includes the words "pay as you go".
+  const exact = nodes.some(row => row.id === word)
+  for (const row of nodes) row.button.hidden = exact ? row.id !== word : !row.text.includes(word)
   for (const group of groups)
     group.label.hidden = group.entries.every(b => b.hidden)
   get("empty").hidden = nodes.some(row => !row.button.hidden)
@@ -126,7 +132,7 @@ function outlineView() {
       groups.push({label, entries: []})
       nav.append(label)
     }
-    const btn = button("", () => jump(ch.start))
+    const btn = button("", () => jump(entrance(ch)))
     btn.append(element("time", clock(ch.start)), element("span", ch.title))
     nav.append(btn)
     // Both sets of keywords are useful in either edition, e.g. searching
@@ -135,7 +141,7 @@ function outlineView() {
       const other = e.chapters[i]
       return [other.id, other.title, other.intro, ...other.fields.flat()].join(" ")
     }).join(" ")
-    nodes.push({button:btn, text:normal(text)})
+    nodes.push({button:btn, id:normal(ch.id), text:normal(text)})
     groups.at(-1).entries.push(btn)
   }
   const empty = element("div", tr("没有找到对应章节", "No matching chapters"))
@@ -164,7 +170,7 @@ function shortcuts(ch) {
   const jumps = get("jumps")
   jumps.replaceChildren()
   const add = (id, label) => {
-    if (hasChapter(id)) jumps.append(button(label+" →", () => jump(chapters()[byId(id)].start)))
+    if (hasChapter(id)) jumps.append(button(label+" →", () => jump(entrance(chapters()[byId(id)]))))
   }
   if (ch.id === "skill") add("connect", tr("已安装，去接入模型", "Installed? Connect a model"))
   if (ch.id === "npm") add("check", tr("安装完毕，去检查版本", "Check the installation"))
@@ -188,7 +194,7 @@ function sync(t) {
     shortcuts(ch)
     line = -1
     lines = ch.cues.map(([at, text]) => {
-      const btn = button("", () => jump(at))
+      const btn = button("", () => jump(at===ch.start ? entrance(ch) : at))
       btn.append(element("time", clock(at)), element("span", text))
       return btn
     })
@@ -234,7 +240,14 @@ function openPrint(t, play) {
   pending = t
   resume = play
   get("notice").style.display = "none"
-  video.poster = slug()+".jpg"
+  // At a chapter link or a paused switch, Chrome can report the requested
+  // time and still show the title poster indefinitely with metadata alone.
+  // Ask it to decode the selected frame. The initial landing page keeps
+  // its lightweight poster until the viewer starts watching.
+  const needsFrame = formats.length && t > 0
+  if (needsFrame) video.removeAttribute("poster")
+  else video.poster = slug()+".jpg"
+  video.preload = needsFrame ? "auto" : "metadata"
   video.setAttribute("aria-label", edition().title)
   if (!formats.length) {
     // The optional handout-only build has no media and no broken path.
@@ -250,7 +263,8 @@ function openPrint(t, play) {
   if (play) video.play().catch(() => {})
 }
 function language(next) {
-  const t = active < 0 ? (chapters().find(ch => ch.id === location.hash.slice(1))?.start ?? 0) : transcriptTime(next)
+  const initialChapter = active < 0 && chapters().find(ch => ch.id === location.hash.slice(1))
+  const t = active < 0 ? entrance(initialChapter) : transcriptTime(next)
   const playing = !video.paused
   lang = next
   active = line = -1
@@ -284,7 +298,7 @@ function language(next) {
   if (formats.length)
     get("downloads").prepend(...formats.map(p => link(tr("下载 ","Download ")+p+"p",slug()+"-"+p+"p.mp4",true)))
   outlineView()
-  fold(outline.classList.contains("fold"))
+  fold(Boolean(initialChapter && narrow.matches) || outline.classList.contains("fold"))
   openPrint(t,playing)
   icons()
 }
@@ -338,6 +352,10 @@ function togglePlay() {
 }
 function seekTo(t) {
   pending = Math.max(0,Math.min(t,edition().duration))
+  // Scrubbing before the first Play should reveal the command at that
+  // timestamp even when the viewer never starts the audio.
+  video.preload = "auto"
+  video.removeAttribute("poster")
   if (video.readyState >= 1) video.currentTime = pending
   sync(pending)
 }
@@ -426,6 +444,6 @@ query.addEventListener("keydown", e => {
 get("fold").addEventListener("click", () => fold(!outline.classList.contains("fold")))
 window.addEventListener("hashchange", () => {
   const ch = chapters().find(c => c.id === location.hash.slice(1))
-  if (ch) jump(ch.start)
+  if (ch) jump(entrance(ch))
 })
 language(lang)
