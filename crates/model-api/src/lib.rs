@@ -61,7 +61,7 @@ impl std::fmt::Display for OutputLimit {
 
 impl std::error::Error for OutputLimit {}
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Tool {
     pub name: String,
     pub description: String,
@@ -685,18 +685,31 @@ impl Client {
         session: &str,
         prompt: &Prompt<'_>,
     ) -> Result<impl Future<Output = Result<(String, Usage)>> + Send + use<>> {
-        let headers = self.headers(session)?;
+        let mut headers = self.headers(session)?;
+        headers
+            .entry(reqwest::header::CONTENT_TYPE)
+            .or_insert(HeaderValue::from_static("application/json"));
         let endpoint = self.endpoint.clone();
         let local = self.local;
         let api = self.api;
-        let payload = self.title_payload(prompt)?;
+        // A rush of short conversations cannot fill an unbounded blocking
+        // queue with large prompt snapshots. If both encoders are busy the
+        // caller retains the local subject. A cancelled encoder releases its
+        // slot only once its actual CPU work and buffers have gone away.
+        static ENCODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let permit = ENCODERS.try_acquire()?;
+        let encode = self.title_body(prompt)?;
         Ok(async move {
+            let body = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                encode()
+            })
+            .await??;
             let request = Self::transport(local)?
                 .post(endpoint)
                 .headers(headers)
                 .timeout(Duration::from_secs(12))
-                .json(&payload);
-            drop(payload);
+                .body(body);
             let response = retry::check_status(request.send().await?).await?;
             let mut stream = Stream::with_decoder(decode::Decoder::new(api), response).await?;
             let mut title = String::new();

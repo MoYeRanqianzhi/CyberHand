@@ -19,7 +19,85 @@ pub fn image_url(data: &[u8]) -> String {
     url
 }
 
+// Serialization has no access to credentials, live capture or a request's
+// transport. The ordinary path borrows its inputs. The metadata path can
+// rebuild these same borrows on a blocking worker from shared media.
+struct Encoder<'a> {
+    api: Api,
+    model: &'a str,
+    parts: &'a [Arc<Part>],
+    audio_output: bool,
+    effort: Option<&'a str>,
+    persistent: Option<&'a super::persistent::Budget>,
+    search: bool,
+    official_deepseek: bool,
+}
+
 impl Client {
+    pub(super) fn payload(&self, prompt: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
+        Encoder {
+            api: self.api,
+            model: &self.model,
+            parts: &self.parts,
+            audio_output: self.audio_output,
+            effort: self.effort(),
+            persistent: self.persistent.as_deref(),
+            search: self.search,
+            official_deepseek: self.endpoint.host_str() == Some("api.deepseek.com"),
+        }
+        .build(prompt, limit, false)
+    }
+
+    pub(super) fn title_body(
+        &self,
+        prompt: &Prompt<'_>,
+    ) -> Result<impl FnOnce() -> Result<Vec<u8>> + Send + use<>> {
+        ensure!(
+            self.api != Api::QwenRealtime,
+            "live sessions have no HTTP title request"
+        );
+        // Copy the stable prefix, never the screenshot or live observation.
+        // Exchange and Part own shared buffers. No Base64 or JSON encoding
+        // belongs on the action executor after its first successful turn.
+        let api = self.api;
+        let model = self.model.clone();
+        let parts = self.parts.clone();
+        let audio_output = self.audio_output;
+        let limit = self.max_tokens().unwrap_or(256).min(256);
+        let effort = self.title_effort_off.then_some(EFFORT_NONE);
+        let instructions = prompt.instructions.to_owned();
+        let user = prompt.user.to_owned();
+        let history = prompt.history.to_vec();
+        let exchanges = prompt.exchanges.clone();
+        let tools = prompt.tools.to_vec();
+        Ok(move || {
+            let prompt = Prompt {
+                instructions: &instructions,
+                user: &user,
+                history: &history,
+                exchanges: &exchanges,
+                tools: &tools,
+                observation: None,
+            };
+            // Naming never borrows the foreground reasoning budget or
+            // enables hosted tools, even if they were available to the agent.
+            let body = Encoder {
+                api,
+                model: &model,
+                parts: &parts,
+                audio_output,
+                effort,
+                persistent: None,
+                search: false,
+                official_deepseek: false,
+            }
+            .build(&prompt, Some(limit), true)?;
+            Ok(serde_json::to_vec(&body)?)
+        })
+    }
+}
+
+impl Encoder<'_> {
     // Move large encoded buffers into the array only once. The same wire
     // representation is used for a fresh message and its later replay.
     fn message(&self, parts: &[Arc<Part>]) -> Value {
@@ -146,30 +224,9 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
-        self.build_payload(p, limit, false)
-    }
-
-    pub(super) fn title_payload(&self, p: &Prompt<'_>) -> Result<Value> {
-        ensure!(
-            self.api != Api::QwenRealtime,
-            "live sessions have no HTTP title request"
-        );
-        self.build_payload(p, Some(self.max_tokens().unwrap_or(256).min(256)), true)
-    }
-
-    fn build_payload(&self, p: &Prompt<'_>, limit: Option<u32>, title: bool) -> Result<Value> {
-        let budget = self
-            .persistent
-            .as_ref()
-            .filter(|_| !title && !p.tools.is_empty());
-        // A naming request must never start the execution model's long
-        // reasoning loop. Only request 'none' from models advertising it.
-        let effort = if title {
-            self.title_effort_off.then_some(EFFORT_NONE)
-        } else {
-            self.effort()
-        };
+    fn build(&self, p: &Prompt<'_>, limit: Option<u32>, title: bool) -> Result<Value> {
+        let budget = self.persistent.filter(|_| !title && !p.tools.is_empty());
+        let effort = self.effort;
         let mut items = vec![];
         if self.api == Api::OpenaiCompletions {
             items.push(json!({"role":"system","content":p.instructions}));
@@ -182,7 +239,7 @@ impl Client {
             self.append(&mut items, exchange, false)?;
         }
         if !p.tools.is_empty() && !self.parts.is_empty() {
-            items.push(self.message(&self.parts));
+            items.push(self.message(self.parts));
         }
         for exchange in p.exchanges {
             self.append(&mut items, exchange, budget.is_some())?;
@@ -285,7 +342,7 @@ impl Client {
                 // A model name can also appear behind an OpenAI-compatible
                 // gateway. Only the actual DeepSeek endpoint opts into its
                 // server tool wire format. External fetch stays independent.
-                Api::OpenaiCompletions if self.endpoint.host_str() == Some("api.deepseek.com") => {
+                Api::OpenaiCompletions if self.official_deepseek => {
                     body["tools"]
                         .as_array_mut()
                         .unwrap()
@@ -349,9 +406,18 @@ mod tests {
                 "efforts":["none","high"]
             }))?;
             let mut client = Client::new(&model, Some("high"), None)?;
+            let file = Arc::new(Part::Image {
+                mime: "image/png".into(),
+                data: vec![1, 2, 3],
+            });
+            client.parts.push(file.clone());
             let primary = client.payload(&prompt, None)?;
             client.search = true;
-            let title = client.title_payload(&prompt)?;
+            let encode = client.title_body(&prompt)?;
+            assert_eq!(Arc::strong_count(&file), 3);
+            drop(client);
+            let title: Value = serde_json::from_slice(&encode()?)?;
+            assert_eq!(Arc::strong_count(&file), 1);
             assert_eq!(title["tools"], primary["tools"]);
             assert_eq!(title["system"], primary["system"]);
             assert_eq!(title["instructions"], primary["instructions"]);
