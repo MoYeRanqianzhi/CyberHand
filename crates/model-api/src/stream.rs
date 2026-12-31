@@ -162,6 +162,46 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_stream_reassembles_argument_only_deltas_before_handoff() -> Result<()> {
+        // Replay the same four frames with one wire variation at a time.
+        // An empty initial argument is not an empty object, and even valid
+        // JSON in the third delta must remain private until the turn ends.
+        for (typed, pending) in [(true, None), (true, Some("")), (false, None)] {
+            let mut parser = Sse::default();
+            let mut decoder = Decoder::new(Api::OpenaiCompletions);
+            let mut head = json!({"index":0,"id":"call_1",
+                "function":{"name":"handoff","arguments":""}});
+            if typed {
+                head["type"] = json!("function");
+            }
+            let args = |s: &str| json!({"tool_calls":[{"index":0,"function":{"arguments":s}}]});
+            for (delta, reason) in [
+                (json!({"tool_calls":[head]}), pending),
+                (args(r#"{"completed":true,"#), pending),
+                (args(r#""text":"OK"}"#), pending),
+                (json!({}), Some("tool_calls")),
+            ] {
+                let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+                parser.feed(format!("data: {frame}\r\n\r\n").as_bytes(), &mut decoder)?;
+                assert!(decoder.queue.is_empty());
+            }
+            parser.feed(b"data: [DONE]\r\n\r\n", &mut decoder)?;
+            let Some(Event::Done { batch, .. }) = decoder.queue.pop_front() else {
+                panic!("no completed turn")
+            };
+            let [call] = batch.calls.as_slice() else {
+                panic!("expected one handoff")
+            };
+            assert_eq!(call.id, "call_1");
+            assert_eq!(call.name, "handoff");
+            assert_eq!(call.arguments, r#"{"completed":true,"text":"OK"}"#);
+            assert!(decoder.queue.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_split_codepoint_and_multiline_event_survive_bytewise_delivery() -> Result<()> {

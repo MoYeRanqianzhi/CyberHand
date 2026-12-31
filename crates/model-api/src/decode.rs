@@ -71,9 +71,8 @@ pub(super) struct Decoder {
     uncached: u64,
     batch: ToolBatch,
     text_bytes: usize,
-    // Chat interleaves indexed fragments, Responses repeats complete output
-    // items at termination, Messages nests deltas in numbered blocks.
-    chat_types: Vec<bool>,
+    // Chat appends directly to the indexed batch. Responses repeats complete
+    // items at termination and Messages nests deltas in numbered blocks.
     items: Vec<(u64, Value)>,
     block: Option<Value>,
     block_index: u64,
@@ -102,7 +101,6 @@ impl Decoder {
             uncached: 0,
             batch: ToolBatch::default(),
             text_bytes: 0,
-            chat_types: Vec::new(),
             items: vec![],
             block: None,
             block_index: 0,
@@ -240,10 +238,8 @@ impl Decoder {
             return Err(OutputLimit(self.usage).into());
         }
         ensure!(
-            self.batch.calls.is_empty()
-                || (self.chat_types.iter().all(|seen| *seen)
-                    && self.stop.as_deref() == Some("tool_calls")),
-            "invalid tool call"
+            self.batch.calls.is_empty() || self.stop.as_deref() == Some("tool_calls"),
+            "tool batch requires finish_reason=tool_calls"
         );
         ensure!(
             self.stop.as_deref() != Some("tool_calls") || !self.batch.calls.is_empty(),
@@ -285,13 +281,28 @@ impl Decoder {
         }
         ensure!(choices.len() == 1, "expected one model choice");
         let choice = &choices[0];
-        if !choice["finish_reason"].is_null() {
-            let reason = choice["finish_reason"]
+        let after_finish = self.stop.is_some();
+        // Some gateways serialize a pending reason as "" instead of null.
+        // Treat it as absent only in SSE. It cannot authorize a batch at
+        // [DONE] or erase a length limit while waiting for usage.
+        let reason = &choice["finish_reason"];
+        if !reason.is_null() && (!stream || reason != "") {
+            // Distinguish a refusal from an incompatible endpoint without
+            // echoing arbitrary provider strings into diagnostics.
+            let reason = reason
                 .as_str()
-                .context("invalid stop reason")?;
+                .context("invalid Chat Completions finish_reason")?;
+            match reason {
+                "stop" | "tool_calls" | "length" => {}
+                "content_filter" => bail!("model response blocked by content_filter"),
+                "function_call" => bail!("legacy function_call is unsupported, use tool_calls"),
+                _ => bail!("unsupported Chat Completions finish_reason"),
+            }
+            // A later chunk must not turn a truncated batch into an
+            // executable one by overwriting the first terminal reason.
             ensure!(
-                matches!(reason, "stop" | "tool_calls" | "length"),
-                "model response interrupted"
+                self.stop.as_deref().is_none_or(|prior| prior == reason),
+                "conflicting Chat Completions finish_reason values"
             );
             self.stop = Some(reason.into());
         }
@@ -329,7 +340,28 @@ impl Decoder {
         )?;
         if !msg["tool_calls"].is_null() {
             let calls = msg["tool_calls"].as_array().context("invalid tool calls")?;
+            // The terminal frame can contain the last argument bytes.
+            // Later usage frames cannot add work to the closed batch.
+            ensure!(
+                !after_finish || calls.is_empty(),
+                "tool call after Chat Completions finish_reason"
+            );
             for (position, c) in calls.iter().enumerate() {
+                // A streaming delta may omit the discriminator entirely.
+                // Only function fields contribute to the eventual name and
+                // arguments, both required by finish() for every index.
+                // Reject any conflicting fragment before it can be folded
+                // into a valid call. Complete JSON messages still need type.
+                let function = &c["function"];
+                ensure!(
+                    c.is_object() && (function.is_null() || function.is_object()),
+                    "invalid tool call fragment"
+                );
+                ensure!(
+                    (c["type"] == "function" || (stream && c["type"].is_null()))
+                        && c["custom"].is_null(),
+                    "invalid tool call type"
+                );
                 // Non-streaming calls are ordered by array position. In SSE,
                 // index is local to the entire turn, not to this delta.
                 let index = match c.get("index") {
@@ -344,18 +376,11 @@ impl Decoder {
                 );
                 if self.batch.calls.len() <= index {
                     self.batch.calls.resize_with(index + 1, ToolCall::default);
-                    self.chat_types.resize(index + 1, false);
                 }
                 let call = &mut self.batch.calls[index];
                 append(&mut call.id, &c["id"], 512)?;
-                // Repeated discriminators are valid, but a missing type on
-                // one call cannot be supplied by a different call.
-                if !c["type"].is_null() {
-                    ensure!(c["type"] == "function", "invalid tool call type");
-                    self.chat_types[index] = true;
-                }
-                append(&mut call.name, &c["function"]["name"], 128)?;
-                append(&mut call.arguments, &c["function"]["arguments"], 256 << 10)?;
+                append(&mut call.name, &function["name"], 128)?;
+                append(&mut call.arguments, &function["arguments"], 256 << 10)?;
             }
         }
         if !stream {
@@ -905,10 +930,10 @@ mod tests {
         let mut decoder = Decoder::new(Api::OpenaiCompletions);
         for delta in [
             json!({"tool_calls":[
-                {"index":1,"type":"function","id":"b","function":{"name":"write","arguments":"{"}},
+                {"index":1,"id":"b","function":{"name":"write","arguments":"{"}},
                 {"index":0,"type":"function","id":"a","function":{"name":"r","arguments":"{"}}]}),
             json!({"tool_calls":[{"index":0,"function":{"name":"ead","arguments":r#""path":"p"}"#}}]}),
-            json!({"tool_calls":[{"index":1,"type":"function","function":{"arguments":r#""path":"q"}"#}}]}),
+            json!({"tool_calls":[{"index":1,"function":{"arguments":r#""path":"q"}"#}}]}),
         ] {
             decoder.consume(json!({"choices":[{"delta":delta}]}), true)?;
             assert!(decoder.queue.is_empty());
@@ -936,7 +961,8 @@ mod tests {
         }
         for second in [
             json!({"index":2,"id":"b","type":"function","function":{"name":"read","arguments":"{}"}}),
-            json!({"index":1,"id":"b","function":{"name":"read","arguments":"{}"}}),
+            json!({"index":1,"id":"b","function":{"arguments":"{}"}}),
+            json!({"index":1,"function":{"name":"read","arguments":"{}"}}),
             json!({"index":1,"id":"b","type":"function","function":{"name":"read","arguments":"{"}}),
             json!({"index":1,"id":"a","type":"function","function":{"name":"read","arguments":"{}"}}),
         ] {
@@ -948,6 +974,71 @@ mod tests {
             assert!(decoder.queue.is_empty());
         }
         Ok(())
+    }
+
+    #[test]
+    fn chat_pending_reason_cannot_authorize_a_tool_batch() -> Result<()> {
+        let call = json!({"index":0,"id":"a","function":{"name":"read","arguments":"{}"}});
+        let pending = json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":""}]});
+        // A pending reason must leave the real termination outcome intact.
+        for (reason, expected) in [
+            ("", "finish_reason=tool_calls"),
+            ("stop", "finish_reason=tool_calls"),
+            ("content_filter", "content_filter"),
+            ("function_call", "legacy function_call"),
+            (
+                "private-value",
+                "unsupported Chat Completions finish_reason",
+            ),
+        ] {
+            let mut decoder = Decoder::new(Api::OpenaiCompletions);
+            decoder.consume(pending.clone(), true)?;
+            let end = json!({"choices":[{"delta":{},"finish_reason":reason}]});
+            let result = decoder
+                .consume(end, true)
+                .and_then(|()| decoder.chat_done());
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(expected) && !error.contains("private-value"),
+                "{error}"
+            );
+            assert!(decoder.queue.is_empty());
+        }
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
+        decoder.consume(pending.clone(), true)?;
+        decoder.consume(
+            json!({"choices":[{"delta":{},"finish_reason":"length"}]}),
+            true,
+        )?;
+        let end = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+        assert!(decoder.consume(end.clone(), true).is_err() && decoder.queue.is_empty());
+
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
+        decoder.consume(end, true)?;
+        assert!(decoder.consume(pending, true).is_err() && decoder.queue.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn chat_infers_only_streamed_function_calls() {
+        let call = json!({"index":0,"id":"a","function":{"name":"read","arguments":"{}"}});
+        let mut decoder = Decoder::new(Api::OpenaiCompletions);
+        let mixed = json!({"tool_calls":[call,{"index":0,"custom":{"input":"data"}}]});
+        assert!(
+            decoder
+                .consume(json!({"choices":[{"delta":mixed}]}), true)
+                .is_err()
+        );
+        assert!(decoder.queue.is_empty());
+
+        // The complete message schema has a required type discriminator.
+        let message = json!({"tool_calls":[call]});
+        let reply = json!({"choices":[{"message":message,"finish_reason":"tool_calls"}]});
+        assert!(
+            Decoder::new(Api::OpenaiCompletions)
+                .consume(reply, false)
+                .is_err()
+        );
     }
 
     #[test]
