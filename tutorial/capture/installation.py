@@ -15,7 +15,7 @@ import subprocess
 from check_header import BUILD, isolated
 
 ASSETS = BUILD.parent / "assets"
-VERSION = "0.1.0-alpha.20"
+VERSION = "0.1.0-alpha.21"
 
 
 def stage(prefix, install):

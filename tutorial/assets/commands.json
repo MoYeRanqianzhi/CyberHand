@@ -1,6 +1,6 @@
 {
   "node --version": "v26.15.1",
   "npm --version": "11.21.3",
-  "ch --version": "cyberhand 0.1.0-alpha.20",
-  "chh --version": "cyberhand-harness 0.1.0-alpha.20"
+  "ch --version": "cyberhand 0.1.0-alpha.21",
+  "chh --version": "cyberhand-harness 0.1.0-alpha.21"
 }
