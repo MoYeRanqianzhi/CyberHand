@@ -1077,40 +1077,40 @@ impl Host {
                 json!({"voice":true}),
                 &audio,
             )?;
-            let mut label = voice::GUIDANCE.to_owned();
-            if parts.len() > 0 {
-                label.push_str(&format!(" See attachments for guidance {id}."));
-                self.next_media.push(Arc::new(Part::Text {
-                    text: format!("Attachments for guidance {id}, in order:"),
+            let mut record = voice::instruction(id, voice::GUIDANCE, audio);
+            if parts.len() != 0 {
+                // The user's utterance is replayable. Any following audio
+                // is an attachment, never a second spoken instruction.
+                record.immediate.push(Arc::new(Part::Text {
+                    text: voice::GUIDANCE.into(),
                 }));
-                self.next_media.extend(parts.map(Arc::new));
+                record.immediate.extend_from_slice(&record.input);
+                record.immediate.push(Arc::new(Part::Text {
+                    text: "Attachments to the preceding instruction:".into(),
+                }));
+                record.immediate.extend(parts.map(Arc::new));
             }
-            return Ok(voice::instruction(id, &label, audio));
+            return Ok(record);
         }
         self.log
             .record_event("guidance", &text, json!({"voice":false}))?;
-        let attached = message
+        let mut record = Record::new(id, format!("User guidance: {text}"));
+        if message
             .content
             .iter()
-            .any(|part| !matches!(part, Part::Text { .. }));
-        if attached {
-            // Keep the stable text and the original attachment positions in
-            // the cacheable prefix. Label each transient group by record ID:
-            // repeating an older instruction after a later correction can
-            // invert the user's intent, especially in a multi-send batch.
-            self.next_media.push(Arc::new(Part::Text {
-                text: format!("Attachments for guidance {id}, in placeholder order:"),
+            .any(|p| !matches!(p, Part::Text { .. }))
+        {
+            // Reconstruct the editor's exact order for the first successful
+            // delivery. The replayable text has placeholders in those same
+            // positions and never retains clipboard bytes or file bodies.
+            record.immediate.push(Arc::new(Part::Text {
+                text: "User guidance:".into(),
             }));
-            self.next_media.extend(
-                message
-                    .content
-                    .into_iter()
-                    .filter(|part| !matches!(part, Part::Text { .. }))
-                    .map(Arc::new),
-            );
-            return Ok(Record::new(id, format!("User guidance {id}: {text}")));
+            record
+                .immediate
+                .extend(message.content.into_iter().map(Arc::new));
         }
-        Ok(Record::new(id, format!("User guidance: {text}")))
+        Ok(record)
     }
 
     pub(super) fn pair_presentation(&self, first: &str, next: &str) -> bool {

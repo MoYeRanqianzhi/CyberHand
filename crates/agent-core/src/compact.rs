@@ -283,6 +283,12 @@ pub(super) struct Transcript {
     base: u64,
     pairs: VecDeque<Pair>,
     exchanges: VecDeque<Exchange>,
+    // A file in correction A must reach the model before a later correction
+    // B. Defer the stable representations of A and B until acknowledgement,
+    // keeping their ordered first delivery in the final observation. The
+    // corresponding pairs stay in the transcript to protect checkpoint IDs.
+    deferred: Vec<Exchange>,
+    immediate: Vec<Arc<Part>>,
     live: u64,
     measured: u64,
     one_shot: bool,
@@ -310,6 +316,8 @@ impl Transcript {
             base: 0,
             pairs: VecDeque::new(),
             exchanges: VecDeque::new(),
+            deferred: vec![],
+            immediate: vec![],
             live: 0,
             measured: 0,
             one_shot: false,
@@ -411,7 +419,29 @@ impl Transcript {
     }
 
     pub fn acknowledged(&mut self) {
+        if !self.deferred.is_empty() {
+            // Replace the one-request estimate with what the next model
+            // call will actually retain. A retry or overflow never gets
+            // here and therefore cannot drop an attachment prematurely.
+            let first = self.pairs.len() - self.deferred.len();
+            for (pair, exchange) in self
+                .pairs
+                .iter_mut()
+                .skip(first)
+                .zip(self.deferred.drain(..))
+            {
+                self.live -= pair.tokens;
+                pair.tokens = exchange.estimated_tokens();
+                self.live += pair.tokens;
+                self.exchanges.push_back(exchange);
+            }
+            self.immediate.clear();
+        }
         self.unseen = 0;
+    }
+
+    pub fn immediate(&self) -> &[Arc<Part>] {
+        &self.immediate
     }
 
     pub fn can_checkpoint(&self) -> bool {
@@ -421,8 +451,36 @@ impl Transcript {
     /// A message that arrives between turns has no preceding provider
     /// response acknowledging it. Keep the entire new suffix intact until
     /// one inference succeeds, including text-only corrections and reports.
-    pub fn push_update(&mut self, exchange: Exchange, record: Record) {
+    pub fn push_update(&mut self, exchange: Exchange, mut record: Record) {
+        let start = self.immediate.len();
+        if !record.immediate.is_empty() {
+            self.immediate.append(&mut record.immediate);
+        } else if start != 0 {
+            // Include plain text, spoken instructions and completion
+            // notices received during a retry in arrival order too.
+            self.immediate.push(Arc::new(Part::Text {
+                text: record.text.clone(),
+            }));
+            self.immediate.extend_from_slice(&record.input);
+        }
         self.push(exchange, record, Usage::default(), false);
+        if self.immediate.len() > start {
+            self.deferred
+                .push(self.exchanges.pop_back().expect("new update"));
+            let pair = self.pairs.back_mut().expect("new update");
+            let tokens = 8 + self.immediate[start..]
+                .iter()
+                .map(|p| p.estimated_tokens())
+                .sum::<u64>();
+            self.live = self.live - pair.tokens + tokens;
+            if self.measured != 0 {
+                self.measured = self
+                    .measured
+                    .saturating_sub(pair.tokens)
+                    .saturating_add(tokens);
+            }
+            pair.tokens = tokens;
+        }
         self.unseen = self.unseen.max(1);
     }
 
@@ -686,6 +744,52 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_files_delay_the_suffix_through_retries_and_expire_on_ack() -> Result<()> {
+        let mut history = Transcript::new(
+            History::default(),
+            Record::new(0, "task"),
+            String::new(),
+            0,
+            true,
+        );
+        let update = |history: &mut Transcript, record: Record| -> Result<()> {
+            let exchange =
+                Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
+            history.push_update(exchange, record);
+            Ok(())
+        };
+        update(&mut history, Record::new(1, "first"))?;
+        let file = Arc::new(Part::Document {
+            text: "private".repeat(1000),
+        });
+        let mut second = Record::new(2, "[file]");
+        second.immediate.push(file.clone());
+        update(&mut history, second)?;
+        let with_file = history.estimated();
+        // Arrival while retrying must extend the trailing observation.
+        update(&mut history, Record::new(3, "last"))?;
+        assert_eq!(history.exchanges().len(), 1);
+        assert!(Arc::ptr_eq(&history.immediate()[0], &file));
+        assert!(matches!(&*history.immediate()[1], Part::Text { text } if text == "last"));
+        assert!(!history.can_checkpoint());
+        assert_eq!(history.cut(&Budget::from_window(Some(128)), true, 0), 0);
+        history.acknowledged();
+        assert!(history.can_checkpoint() && history.immediate().is_empty());
+        assert_eq!(Arc::strong_count(&file), 1);
+        assert_eq!(history.exchanges().len(), 3);
+        assert!(history.estimated() < with_file);
+        assert_eq!(
+            history.live,
+            history
+                .exchanges()
+                .iter()
+                .map(Exchange::estimated_tokens)
+                .sum::<u64>()
+        );
+        Ok(())
+    }
 
     #[test]
     fn summaries_respect_realtime_audio_history_even_with_spare_tokens() -> Result<()> {

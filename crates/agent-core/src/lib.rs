@@ -26,6 +26,10 @@ pub struct Record {
     /// Optional, in-memory continuation from the same provider and session.
     /// The summarizer always uses the description and explicit input above.
     pub replay: Option<Exchange>,
+    /// A complete, single-delivery version of a queued user update. The
+    /// host can put file bodies at their exact positions without making
+    /// them part of history. Empty means use the durable form immediately.
+    pub immediate: Vec<Arc<Part>>,
 }
 
 impl Record {
@@ -35,6 +39,7 @@ impl Record {
             text: text.into(),
             input: vec![],
             replay: None,
+            immediate: vec![],
         }
     }
 
@@ -137,6 +142,26 @@ pub enum View {
 pub const JPEG_TOKENS: u64 = 1200;
 
 impl View {
+    // All transient updates travel in the final observation. This keeps
+    // the provider's preceding message boundaries stable when those files
+    // expire. The normal desktop path does not allocate a second image.
+    fn after(self, updates: &[Arc<Part>]) -> Self {
+        if updates.is_empty() {
+            return self;
+        }
+        let mut parts = updates.to_vec();
+        match self {
+            Self::None => {}
+            Self::Text(text) => parts.push(Arc::new(Part::Text { text })),
+            Self::Jpeg(bytes) => parts.push(Arc::new(Part::Image {
+                mime: "image/jpeg".into(),
+                data: Arc::unwrap_or_clone(bytes),
+            })),
+            Self::Parts(rest) => parts.extend(rest),
+        }
+        Self::Parts(parts)
+    }
+
     fn observation(&self) -> Option<Observation<'_>> {
         match self {
             Self::None => None,
@@ -590,7 +615,10 @@ pub async fn run<R: Runtime>(
             Err(error) => return Err(error),
         };
         runtime.check()?;
+        // Transcript already prices the pending corrections. The host
+        // observation is the only additional charge for this attempt.
         let view_tokens = view.tokens();
+        let view = view.after(transcript.immediate());
         let input = transcript
             .estimated()
             .saturating_add(view_tokens)

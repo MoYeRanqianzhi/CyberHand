@@ -2066,7 +2066,9 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         let request = peer.request().await?;
         assert_eq!(control.queued_messages(), 0);
         let input = request.body.to_string();
-        assert!(input.contains("transient attachment"));
+        assert_eq!(input.matches("transient attachment").count(), 1);
+        assert!(input.find(corrections[0]) < input.find("transient attachment"));
+        assert!(input.find("transient attachment") < input.find(corrections[1]));
         let mut remaining = input.as_str();
         for text in corrections {
             assert_eq!(input.matches(text).count(), 1);
@@ -2441,6 +2443,8 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             guided.extends(&prefix);
             assert!(guided.body.to_string().contains("follow the recording"));
             assert_eq!(guided.audio(), ["AQID", "BAUG", "BwgJ", "CgsM"]);
+            let ordered = guided.body.to_string();
+            assert!(ordered.find("CgsM") < ordered.find("follow the recording"));
             prefix = guided.prefix();
             guided.calls(&[("read", json!({"path":"."}))]).await?;
             let more = peer.request().await?;

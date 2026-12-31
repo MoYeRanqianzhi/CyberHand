@@ -1762,14 +1762,17 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         control("send", "late", "--steer", "old", error="stale_request")
         updates = ["correction-592", "add-labels-593", "keep-original-594"]
         for index, text in enumerate(updates, 1):
-            reply = control("send", text, "--steer", receipt["request_id"])
+            # An earlier attachment must not appear after the last
+            # correction, even though it expires after one inference.
+            files = ["--attach", str(draft)] if index == 2 else []
+            reply = control("send", text, *files, "--steer", receipt["request_id"])
             assert reply["queued_messages"] == index and not reply["preparing"]
         control("send", "invalid", "--attach", str(invalid),
                 "--steer", receipt["request_id"], error="input_rejected")
         turn.call("shell", command="echo ready")
         turn = next_request()
         assert all(turn.text.count(text) == 1 for text in updates)
-        positions = [turn.text.index(text) for text in updates]
+        positions = [turn.text.index(text) for text in [*updates[:2], "local-only-1732", updates[2]]]
         assert positions == sorted(positions) and control("status")["queued_messages"] == 0
         turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
                   wait_for_reply=True)
@@ -1785,6 +1788,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
                       if m["role"] == "tool")
         assert answer == {"status": "answered", "choice": 1, "answer": "second"}, answer
+        assert "local-only-1732" not in turn.text
         turn.call("show", text="Another?", wait_for_reply=True)
         until(lambda: control("status")["waiting_for_reply"], "second question missing")
         control("answer", question["id"], "late", error="stale_question")
