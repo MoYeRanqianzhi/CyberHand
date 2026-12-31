@@ -1141,9 +1141,8 @@ impl App {
                     return Ok(());
                 }
                 let destination = run.input.clone();
-                // A voice draft parked behind a text turn is still private
-                // to its original model. Check storage before admission but
-                // do not disturb the editor if the worker is cancelled.
+                // Isolate any unsubmitted recording first. Keep its samples
+                // in the editor until the worker has actually accepted the pin.
                 let parked = match self.suspended_voice_for(&destination) {
                     Ok(value) => value,
                     Err(error) => {

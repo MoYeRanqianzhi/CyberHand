@@ -525,16 +525,36 @@ impl Controls {
         // Names, prices, cache duration and effort presets do not redirect
         // audio. Compare the actual route and authentication selection so
         // a harmless catalog edit cannot strand an otherwise usable take.
-        current.model == previous.model
-            && current.voice == Voice::Native
-            && current.user_voice.is_some()
-            && current.user_voice == previous.user_voice
-            && current
+        let same_deployment = |id: &str| {
+            current
                 .loaded
                 .models
-                .get(&current.model)
-                .zip(previous.loaded.models.get(&previous.model))
+                .get(id)
+                .zip(previous.loaded.models.get(id))
                 .is_some_and(|(now, then)| now.same_destination(then))
+        };
+        if current.model != previous.model
+            || current.voice != previous.voice
+            || !same_deployment(&current.model)
+        {
+            return false;
+        }
+        match current.voice {
+            Voice::Native => {
+                current.user_voice.is_some() && current.user_voice == previous.user_voice
+            }
+            // A parked dictation has a second destination. A recognizer
+            // alias can stay unchanged across an edit to its provider URL
+            // or credential source, so also check its resolved deployment.
+            Voice::Dictation if current.transcription == previous.transcription => {
+                match &current.transcription {
+                    Some(Transcription::Endpoint { .. }) => true,
+                    Some(Transcription::Model { model }) => same_deployment(model),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn request_profile(&self, control: &cyberhand::agent::interaction::Control) {
@@ -1971,8 +1991,10 @@ mod tests {
         let mut controls = Controls::default();
         controls.load(root)?;
         let original = controls.chosen_input();
+        assert!(controls.same_recording_destination(&original));
         install(22222)?;
         controls.load(root)?;
+        assert!(!controls.same_recording_destination(&original));
         controls.bound_input = Some(original);
         let now = Config::read(root)?;
         let (Transcription::Model { model }, bound) = controls.transcription().unwrap() else {

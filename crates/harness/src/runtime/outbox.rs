@@ -69,123 +69,32 @@ impl Outbox {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::input::{Input, Task, Voice};
-    use crate::runtime::Fragment;
-
-    #[test]
-    fn a_failed_file_restores_its_original_position_without_overwriting_newer_work() {
-        let mut app = App::default();
-        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
-        let input = app.input_mut();
-        input.task = Task::Running;
-        assert!(input.insert_plain("before"));
-        assert!(input.attach_files(vec!["local.txt".into()]));
-        assert!(input.insert_plain("after"));
-        let backup = Backup {
-            pin: Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into()),
-            editor: input.unsent(),
-            bytes: 0,
-            voice: None,
-        };
-        input.activate(false);
-        assert!(input.insert_plain("newer"));
-        app.outbox.failed.insert(1, backup);
-        assert!(app.confirm_exit());
-        assert_eq!(app.restore_unsent(), Err("draft_in_use"));
-        assert_eq!(app.input().value(), "newer");
-        app.input_mut().activate(false);
-        app.controls.app.pinned_session = Some("5812db44-b2a7-4b61-90a1-20d1fe21e868".into());
-        assert_eq!(app.restore_unsent(), Err("no_unsent_draft"));
-        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
-        app.restore_unsent().unwrap();
-        assert!(matches!(app.input().fragments().as_slice(),
-            [Fragment::Text(left), Fragment::File(_), Fragment::Text(right)] if left == "before" && right == "after"
-        ));
-        assert_eq!(app.outbox.unsent(), 0);
-        assert_eq!(app.restore_unsent(), Err("no_unsent_draft"));
-    }
-
-    #[test]
-    fn another_pins_draft_and_an_incompatible_recording_do_not_block_text_recovery() {
-        let mut app = App::default();
-        let make = |pin: &str, voice| {
-            let mut input = Input::default();
-            assert!(input.insert_plain("still editable"));
-            Backup {
-                pin: Some(pin.into()),
-                editor: input.unsent(),
-                bytes: 0,
-                voice,
-            }
-        };
-        let voice = (Box::<Recorder>::default(), app.controls.chosen_input());
-        app.outbox
-            .failed
-            .insert(1, make("5812db44-b2a7-4b61-90a1-20d1fe21e868", None));
-        app.outbox
-            .failed
-            .insert(2, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", Some(voice)));
-        app.outbox
-            .failed
-            .insert(3, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", None));
-        assert_eq!(app.outbox.count_for(Some("fresh")), 0);
-        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
-        app.restore_unsent().unwrap();
-        assert_eq!(app.input().value(), "still editable");
-        assert_eq!(
-            app.outbox
-                .count_for(Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e")),
-            1
-        );
-        assert_eq!(app.outbox.unsent(), 2);
-        assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
-    }
-
-    #[test]
-    fn recovering_a_paused_take_preserves_the_current_parked_text() {
-        let mut input = Input::default();
-        input.task = Task::Running;
-        input.set_voice(Voice::Native);
-        assert!(input.insert_plain("parked"));
-        assert!(input.voice_once());
-        input.set_voice_seconds(12);
-        input.pause_recording();
-        assert!(input.attach_files(vec!["notes.txt".into()]));
-        let original = input.unsent();
-        input.activate(false);
-        assert!(input.insert_plain(" later"));
-        assert!(!original.can_auto_restore(&input));
-        assert!(!input.native());
-        assert_eq!(input.value(), "parked later");
-        assert!(original.can_restore(&input));
-        original.restore(&mut input);
-        assert_eq!(input.recording(), crate::audio::State::Paused);
-        assert_eq!(input.voice_seconds(), Some(12));
-        assert!(matches!(input.fragments().as_slice(), [Fragment::File(_)]));
-        input.activate(false);
-        assert_eq!(input.value(), "parked later");
-    }
-}
-
 impl App {
-    // A text submission may deliberately use a new model while an earlier
-    // voice take is parked behind the editor. Transfer that take to the
-    // existing recovery queue only when the new task actually owns the pin.
-    pub(crate) fn suspended_voice_for(&self, next: &InputProfile) -> Result<Option<Unsent>> {
-        let Some(take) = self.input().parked_take() else {
+    // A cross-model Continue may leave a paused or live editor take on
+    // the old service. A subsequent Show must get the admitted model's
+    // microphone and ASR policy before it can start streaming an answer.
+    pub(crate) fn suspended_voice_for(&mut self, next: &InputProfile) -> Result<Option<Unsent>> {
+        let Some(take) = self.input().retained_take() else {
             return Ok(None);
         };
         if self.controls.same_recording_destination(next) {
             return Ok(None);
         }
-        ensure!(
-            self.preview.is_some() || self.resources.is_some(),
-            "missing parked recorder"
-        );
         self.outbox.capacity(20 << 20)?;
+        // Pause before transferring ownership. A failed admission leaves
+        // the take accessible in the editor and never a live mic in storage.
+        if let Some(view) = &mut self.preview {
+            view.recorder.set(crate::audio::State::Paused)?;
+            view.input.pause_recording();
+            view.refresh_state();
+        } else {
+            self.resources
+                .as_mut()
+                .context("missing parked recorder")?
+                .recorder
+                .set(crate::audio::State::Paused)?;
+            self.parked.pause_recording();
+        }
         Ok(Some(take))
     }
 
@@ -205,7 +114,10 @@ impl App {
                     .recorder
             }
         };
-        let take = std::mem::take(recorder);
+        let mut take = std::mem::take(recorder);
+        // A recovery copy needs only its PCM. Cancel any partial ASR
+        // stream, then replay the whole take on explicit transcription.
+        take.live = None;
         recorder.configure(&self.controls, self.engine.sharing_desktop());
         self.engine.sequence += 1;
         self.outbox.failed.insert(
@@ -538,5 +450,106 @@ impl App {
             c.tr("暂无未发送的输入", "No unsent input").into()
         };
         self.panel(events, Panel::notice(hint))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::{Input, Task, Voice};
+    use crate::runtime::Fragment;
+
+    #[test]
+    fn a_failed_file_restores_its_original_position_without_overwriting_newer_work() {
+        let mut app = App::default();
+        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
+        let input = app.input_mut();
+        input.task = Task::Running;
+        assert!(input.insert_plain("before"));
+        assert!(input.attach_files(vec!["local.txt".into()]));
+        assert!(input.insert_plain("after"));
+        let backup = Backup {
+            pin: Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into()),
+            editor: input.unsent(),
+            bytes: 0,
+            voice: None,
+        };
+        input.activate(false);
+        assert!(input.insert_plain("newer"));
+        app.outbox.failed.insert(1, backup);
+        assert!(app.confirm_exit());
+        assert_eq!(app.restore_unsent(), Err("draft_in_use"));
+        assert_eq!(app.input().value(), "newer");
+        app.input_mut().activate(false);
+        app.controls.app.pinned_session = Some("5812db44-b2a7-4b61-90a1-20d1fe21e868".into());
+        assert_eq!(app.restore_unsent(), Err("no_unsent_draft"));
+        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
+        app.restore_unsent().unwrap();
+        assert!(matches!(app.input().fragments().as_slice(),
+            [Fragment::Text(left), Fragment::File(_), Fragment::Text(right)] if left == "before" && right == "after"
+        ));
+        assert_eq!(app.outbox.unsent(), 0);
+        assert_eq!(app.restore_unsent(), Err("no_unsent_draft"));
+    }
+
+    #[test]
+    fn another_pins_draft_and_an_incompatible_recording_do_not_block_text_recovery() {
+        let mut app = App::default();
+        let make = |pin: &str, voice| {
+            let mut input = Input::default();
+            assert!(input.insert_plain("still editable"));
+            Backup {
+                pin: Some(pin.into()),
+                editor: input.unsent(),
+                bytes: 0,
+                voice,
+            }
+        };
+        let voice = (Box::<Recorder>::default(), app.controls.chosen_input());
+        app.outbox
+            .failed
+            .insert(1, make("5812db44-b2a7-4b61-90a1-20d1fe21e868", None));
+        app.outbox
+            .failed
+            .insert(2, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", Some(voice)));
+        app.outbox
+            .failed
+            .insert(3, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", None));
+        assert_eq!(app.outbox.count_for(Some("fresh")), 0);
+        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
+        app.restore_unsent().unwrap();
+        assert_eq!(app.input().value(), "still editable");
+        assert_eq!(
+            app.outbox
+                .count_for(Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e")),
+            1
+        );
+        assert_eq!(app.outbox.unsent(), 2);
+        assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
+    }
+
+    #[test]
+    fn recovering_a_paused_take_preserves_the_current_parked_text() {
+        let mut input = Input::default();
+        input.task = Task::Running;
+        input.set_voice(Voice::Native);
+        assert!(input.insert_plain("parked"));
+        assert!(input.voice_once());
+        input.set_voice_seconds(12);
+        input.pause_recording();
+        assert!(input.attach_files(vec!["notes.txt".into()]));
+        let original = input.unsent();
+        input.activate(false);
+        assert!(input.insert_plain(" later"));
+        assert!(!original.can_auto_restore(&input));
+        assert!(!input.native());
+        assert_eq!(input.value(), "parked later");
+        assert!(original.can_restore(&input));
+        original.restore(&mut input);
+        assert_eq!(input.recording(), crate::audio::State::Paused);
+        assert_eq!(input.voice_seconds(), Some(12));
+        assert!(matches!(input.fragments().as_slice(), [Fragment::File(_)]));
+        input.activate(false);
+        assert_eq!(input.value(), "parked later");
     }
 }

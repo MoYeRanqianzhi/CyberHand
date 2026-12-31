@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 /// A full endpoint and a catalog model have different credential sources.
 /// Reject mixtures so a URL override cannot inherit a stored provider key.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Transcription {
     Model { model: String },

@@ -163,13 +163,21 @@ enum Mode {
     Paused(u64),
 }
 
+// Dictation returns to the text caret, while native voice owns the
+// waveform and remembers whether Alt+V should return to text after Send.
+#[derive(Clone, Copy)]
+enum RetainedTake {
+    Native { seconds: u64, once: bool },
+    Dictation,
+}
+
 /// Roll back an unaccepted editor submission without retaining the undo
 /// history, IME composition or a second copy of a clipboard image. Native
 /// speech never owns the parked text, including edits made while loading.
 pub(super) struct Unsent {
     text: Option<(String, bool, usize, usize)>,
     files: Vec<Rc<Attachment>>,
-    voice: Option<(u64, bool)>,
+    voice: Option<RetainedTake>,
     next_id: u64,
 }
 
@@ -179,7 +187,8 @@ impl Unsent {
     // after Alt+V the next Enter must still send the new text the user sees.
     pub fn can_auto_restore(&self, input: &Input) -> bool {
         input.empty()
-            && input.native() == self.voice.is_some_and(|(_, once)| !once)
+            && input.native()
+                == matches!(self.voice, Some(RetainedTake::Native { once: false, .. }))
             && self.can_restore(input)
     }
 
@@ -187,14 +196,14 @@ impl Unsent {
         input.pending.is_empty()
             && !input.hovering_files
             && !input.overflow
-            && input.files.is_empty()
+            && (input.files.is_empty() || (self.voice.is_some() && self.files.is_empty()))
             && input.device_state() == crate::audio::State::Off
             && input.duplex.is_none()
             && input.command().is_none()
-            && if self.voice.is_some() {
-                input.voice == Voice::Native
-            } else {
-                input.empty()
+            && match self.voice {
+                Some(RetainedTake::Native { .. }) => input.voice == Voice::Native,
+                Some(RetainedTake::Dictation) => input.voice == Voice::Dictation,
+                None => input.empty(),
             }
     }
 
@@ -202,12 +211,19 @@ impl Unsent {
         debug_assert!(self.can_restore(input));
         input.next_id = input.next_id.max(self.next_id);
         input.undo.clear();
-        if let Some((seconds, once)) = self.voice {
-            input.mode = Mode::Paused(seconds);
-            input.one_shot = once;
+        if let Some(take) = self.voice {
+            (input.mode, input.one_shot) = match take {
+                RetainedTake::Native { seconds, once } => (Mode::Paused(seconds), once),
+                RetainedTake::Dictation => (Mode::DictationPaused, false),
+            };
             input.voice_selection = None;
             // Use the current parked text and caret. This take's files
             // were shared with the text editor, in the same visual order.
+            // A recording isolated during Continue owns no draft files.
+            // The text editor still holds them at their original positions.
+            if self.files.is_empty() {
+                return;
+            }
             input.text.push_str(&OBJECT.repeat(self.files.len()));
         } else if let Some((text, literal, cursor, anchor)) = self.text {
             input.mode = Mode::Text;
@@ -1089,17 +1105,26 @@ impl Input {
         }
     }
 
-    // When a typed turn starts on another model, only the suspended
-    // native take belongs to the old route. Its caption and files are
-    // already part of the typed turn, so recovering it must not resend them.
-    pub(super) fn parked_take(&self) -> Option<Unsent> {
-        if self.voice != Voice::Native {
+    // A new text turn or an explicit Continue can be admitted with the
+    // editor still showing a paused take, or with that take behind text.
+    // Save just the audio. Shared files either went with the text or are
+    // still in the editor. Never duplicate them when recovering the take.
+    pub(super) fn retained_take(&self) -> Option<Unsent> {
+        if self.device_state() == crate::audio::State::Off {
             return None;
         }
+        let voice = match self.voice {
+            Voice::Native => RetainedTake::Native {
+                seconds: self.voice_seconds().or(self.parked_seconds)?,
+                once: self.one_shot,
+            },
+            Voice::Dictation => RetainedTake::Dictation,
+            Voice::Unavailable => return None,
+        };
         Some(Unsent {
             text: None,
             files: Vec::new(),
-            voice: Some((self.parked_seconds?, false)),
+            voice: Some(voice),
             next_id: self.next_id,
         })
     }
@@ -1109,7 +1134,10 @@ impl Input {
             text: (!self.native())
                 .then(|| (self.text.clone(), self.literal, self.cursor, self.anchor)),
             files: self.files.clone(),
-            voice: self.voice_seconds().map(|s| (s, self.one_shot)),
+            voice: self.voice_seconds().map(|seconds| RetainedTake::Native {
+                seconds,
+                once: self.one_shot,
+            }),
             next_id: self.next_id,
         }
     }

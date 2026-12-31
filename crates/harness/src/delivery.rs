@@ -2469,7 +2469,9 @@ mod tests {
             std::fs::write(
                 home.path().join("models.json"),
                 serde_json::json!({
-                    "providers":{"local":{"base_url":"http://127.0.0.1:9/v1","models":[
+                    "providers":{"live":{"api":"qwen-realtime","base_url":"ws://127.0.0.1:9/live",
+                    "models":[{"id":"realtime","input":["text","live_audio","live_video"]}]},
+                    "local":{"base_url":"http://127.0.0.1:9/v1","models":[
                         {"id":"a","efforts":["high"]},{"id":"b","efforts":["low"]},
                         {"id":"empty"},
                         {"id":"voice-a","input":["text","audio"]},
@@ -2599,6 +2601,52 @@ mod tests {
             }
             app.preview.as_mut().unwrap().dismiss_panel();
             app.input_mut().discard_recording();
+            // A Continue from the tray can bypass the editor. Simulate
+            // Alt+V then Pause on a live model, and parked dictation on
+            // a text model. Neither old service may receive a Show answer
+            // after the new model admits the task. No device is opened.
+            std::fs::write(
+                home.path().join("app.json"),
+                r#"{"transcription":{"url":"ws://127.0.0.1:9/asr","api_key_env":"TEST_ASR"}}"#,
+            )?;
+            app.controls.load(home.path())?;
+            for (model, native) in [("live/realtime", true), ("local/a", false)] {
+                let original = Command::Apply(Setting::Model(model.into()), false);
+                app.change_profile(original.clone())?;
+                app.input_mut().task = crate::input::Task::Stopped;
+                assert!(app.input_mut().voice_once());
+                if native {
+                    app.input_mut().set_voice_seconds(7);
+                    app.input_mut().pause_recording();
+                    assert!(app.controls.live_audio().is_some());
+                } else {
+                    assert!(app.input_mut().toggle_voice());
+                    assert!(app.controls.streaming_asr().is_some());
+                }
+                app.change_profile(select("voice-b"))?;
+                let next = app.controls.chosen_input();
+                let take = app.suspended_voice_for(&next)?.expect("old recording");
+                app.shelve_recording(take, next);
+                assert_eq!(app.controls.voice(), Voice::Native);
+                assert!(app.controls.live_audio().is_none());
+                assert!(app.controls.streaming_asr().is_none());
+                assert_eq!(app.input().device_state(), State::Off);
+                assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
+                app.release_profile();
+                app.change_profile(original)?;
+                app.preview.as_mut().unwrap().dismiss_panel();
+                assert!(app.input_mut().attach_files(vec!["notes.txt".into()]));
+                app.restore_unsent().unwrap();
+                assert_eq!(app.input().device_state(), State::Paused);
+                assert_eq!(app.input().voice_seconds(), native.then_some(7));
+                assert_eq!(app.input().fragments().len(), 1);
+                if !native {
+                    assert_eq!(app.input().action(), crate::input::Action::Transcribe);
+                }
+                app.input_mut().discard_recording();
+                assert!(!app.input().native());
+                app.input_mut().activate(false);
+            }
             app.change_profile(select("a"))?;
             crate::messages::open_test_history(&mut app, events, &home.path().join("agent"))?;
             app.execute(events, Command::Key(Shortcut::HideAll))?;
