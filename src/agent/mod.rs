@@ -123,6 +123,36 @@ pub fn read_attachment(
     })
 }
 
+/// Attached media and documents are available only in the current turn.
+/// A transport error is not proof that a provider never received a part.
+/// Expose only the count to callers, without retaining bytes or file names.
+#[derive(Debug)]
+pub struct UnconfirmedAttachments(pub usize);
+
+impl std::fmt::Display for UnconfirmedAttachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let noun = if self.0 == 1 {
+            "attachment"
+        } else {
+            "attachments"
+        };
+        write!(
+            f,
+            "Delivery of {} {noun} was not confirmed. Reattach if needed.",
+            self.0
+        )
+    }
+}
+
+fn attachments<'a>(parts: impl Iterator<Item = &'a Part>, voice: bool) -> usize {
+    // The first spoken instruction has its own journal payload and is
+    // replayable. An ordinary audio attachment in the same turn is not.
+    parts
+        .skip(usize::from(voice))
+        .filter(|part| !matches!(part, Part::Text { .. }))
+        .count()
+}
+
 impl Message {
     // CLI voice requests remain a single part. The interactive editor keeps
     // the first spoken instruction separate from the user's attached audio.
@@ -305,6 +335,7 @@ struct Host {
     turns: usize,
     missing_handoff: usize,
     metrics: interaction::Metrics,
+    unconfirmed: usize,
     billing: crate::runtime::Ledger,
 }
 
@@ -345,6 +376,7 @@ impl Host {
             turns: 0,
             missing_handoff: 0,
             metrics: interaction::Metrics::default(),
+            unconfirmed: 0,
             billing: Default::default(),
         }
     }
@@ -483,6 +515,7 @@ impl Host {
         let tools = setup.tools();
         self.resume_prefix(client, &instructions, &tools, &mut history)?;
         self.request_id = self.log.next_id();
+        self.unconfirmed = attachments(client.input().iter().map(Arc::as_ref), self.voice);
         self.effort = client.effort().map(str::to_owned);
         self.persistent = client.persistent();
         let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
@@ -510,6 +543,21 @@ impl Host {
             tools,
             history,
         })
+    }
+
+    // Keep failures and user stops on the same replay path. The next
+    // model sees why the placeholders have no content, even when the
+    // user continued from another process or accepted a closing report.
+    fn record_incomplete(&mut self, role: &str, mut text: String) -> Result<()> {
+        let mut details = json!({"run":self.metrics});
+        if self.unconfirmed > 0 {
+            details["unconfirmed_attachments"] = json!(self.unconfirmed);
+            text.push_str(&format!(
+                " {} Do not assume the attachments were inspected.",
+                UnconfirmedAttachments(self.unconfirmed)
+            ));
+        }
+        self.log.record_event(role, &text, details)
     }
 
     // The progress callback runs only for completed model responses.
@@ -585,9 +633,12 @@ impl Host {
                     let cause = cyberhand_model_api::request_diagnostic(&e)
                         .map(|reason| format!(" ({reason})"))
                         .unwrap_or_default();
-                    self.log.record_event("failed", &format!(
+                    self.record_incomplete("failed", format!(
                         "Run failed{cause}. Verify possible partial effects before repeating actions."
-                    ), json!({"run":self.metrics}))?;
+                    ))?;
+                    if self.unconfirmed > 0 {
+                        return Err(e.context(UnconfirmedAttachments(self.unconfirmed)));
+                    }
                 }
                 return Err(e);
             }
@@ -778,6 +829,9 @@ impl Runtime for Host {
         self.interaction.as_ref()?.take_compaction()
     }
     fn progress(&mut self, p: core::Progress) {
+        // This is the same successful response boundary at which the
+        // core drops immediate parts. A retry or summary is not a receipt.
+        self.unconfirmed = 0;
         self.metrics = interaction::Metrics {
             model: self.profile.clone(),
             effort: self.effort.clone(),
@@ -1432,10 +1486,12 @@ async fn run_request(
     receipt["compactions"] = json!(host.metrics.compactions);
     receipt["context_tokens"] = json!(host.metrics.context_tokens);
     receipt["context_estimated"] = json!(host.metrics.estimated);
-    if let Err(error) = host.log.record_event(
+    if host.unconfirmed > 0 {
+        receipt["unconfirmed_attachments"] = json!(host.unconfirmed);
+    }
+    if let Err(error) = host.record_incomplete(
         "interrupted",
-        "User stopped desktop control. Never retry without user authorization.",
-        json!({"run":host.metrics}),
+        "User stopped desktop control. Never retry without user authorization.".into(),
     ) {
         receipt["cleanup_errors"]["session"] = json!(error.to_string());
     }

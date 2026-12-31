@@ -40,15 +40,18 @@ impl std::error::Error for Full {}
 // selected journal on both restart and pin changes instead of attaching
 // it to a parked draft. A new turn from another client supersedes it.
 // Playback interruption inside a live call is not a stopped agent.
-pub(super) fn resting_task(pin: Option<&str>) -> Task {
+pub(super) fn restore_task(input: &mut Input, pin: Option<&str>) {
+    input.task = Task::Idle;
+    input.reattach = false;
     if let Some(id) = pin
         && let Ok(home) = cyberhand_config::home()
         && let Ok(Some(last)) = Session::last_receipt(&home.join("agent"), id)
         && resumable(&last)
     {
-        Task::Stopped
-    } else {
-        Task::Idle
+        input.task = Task::Stopped;
+        input.reattach = last.details["unconfirmed_attachments"]
+            .as_u64()
+            .is_some_and(|n| n > 0);
     }
 }
 
@@ -149,7 +152,7 @@ impl App {
             line = destination.line;
         }
         if !fresh {
-            input.task = resting_task(self.controls.app.pinned_session.as_deref());
+            restore_task(input, self.controls.app.pinned_session.as_deref());
         }
         input.set_voice(self.controls.voice());
         if let Some(view) = &mut self.preview {

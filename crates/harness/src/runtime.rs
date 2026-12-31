@@ -93,12 +93,19 @@ fn failure_report(c: &Controls, error: &anyhow::Error) -> serde_json::Value {
             ),
         ),
     };
-    let message = status.map_or_else(
+    let mut message = status.map_or_else(
         || detail.to_owned(),
         |code| format!("HTTP {code}   {detail}"),
     );
+    let media = error.downcast_ref::<agent::UnconfirmedAttachments>();
+    if media.is_some() {
+        message.push_str(c.tr("   请按需重新添加附件", "   Reattach files if needed"));
+    }
     let mut result =
         serde_json::json!({"status":"error","completed":false,"reason":reason,"message":message});
+    if let Some(media) = media {
+        result["unconfirmed_attachments"] = media.0.into();
+    }
     if let Some(code) = status {
         result["http_status"] = code.into();
     }
@@ -901,7 +908,9 @@ impl App {
                 c.tr("模型不支持此输入", "Unsupported input"),
                 e.modality
             )
-        } else if cyberhand::model_api::request_diagnostic(&error).is_some() {
+        } else if cyberhand::model_api::request_diagnostic(&error).is_some()
+            || error.is::<agent::UnconfirmedAttachments>()
+        {
             failure_report(c, &error)["message"]
                 .as_str()
                 .unwrap()
@@ -1005,6 +1014,7 @@ impl App {
         if self.engine.submitting_voice && self.controls.app.auto_record_next_turn {
             self.input_mut().arm_next_take();
         }
+        self.input_mut().reattach = false;
         self.set_task(Task::Running);
         self.acknowledge_submission(Ok(()));
         Ok(())
@@ -1239,6 +1249,12 @@ impl App {
                         }
                         self.delivery = None;
                     }
+                    self.input_mut().reattach = stopped
+                        && self.engine.last_result.as_ref().is_some_and(|(_, report)| {
+                            report["unconfirmed_attachments"]
+                                .as_u64()
+                                .is_some_and(|n| n > 0)
+                        });
                     self.set_task(if stopped && !duplex {
                         Task::Stopped
                     } else {

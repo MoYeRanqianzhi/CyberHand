@@ -47,7 +47,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 
 Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply until reload or exit. Model and effort selections work during a task. Compare `model` and `effort` with `active_model` and `active_effort`. Check `profile_pending` for changes awaiting a compatible inference or the next task. A busy instance accepts `reload` once and sets `reload_pending` until it can safely refresh. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
-If a request fails, inspect its explicit result for a safe reason, recovery hint and optional HTTP status. Resolve credential or configuration issues before continuing.
+If a request fails, inspect its explicit result for a safe reason, recovery hint and optional HTTP status. Resolve credential or configuration issues before continuing. If `result.unconfirmed_attachments` is positive, reattach needed files explicitly. Continuing does not replay ordinary media or documents. Spoken instructions have their own journal records.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 

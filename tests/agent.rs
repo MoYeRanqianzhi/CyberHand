@@ -2593,7 +2593,7 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             control.steer(correction("before the last take"))?;
             control.steer(Message {
                 voice: true,
-                content: vec![audio(vec![22, 23, 24])],
+                content: vec![audio(vec![22, 23, 24]), audio(vec![31, 32, 33])],
             })?;
             control.steer(correction("after the last take"))?;
             control.stop();
@@ -2615,7 +2615,9 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
         assert_eq!(result["reason"], "user_stop");
         let history = peer.history(&result)?;
         assert_eq!(peer.recordings()?, ["AQID", "BAUG", "BwgJ", "DQ4P", "FhcY"]);
-        for encoded in ["CgsM", "EBES"] {
+        assert_eq!(result["unconfirmed_attachments"], 1);
+        assert!(history.contains("Delivery of 1 attachment was not confirmed"));
+        for encoded in ["CgsM", "EBES", "HyAh"] {
             assert!(!history.contains(encoded));
         }
         assert_eq!(history.matches("\"speech\":").count(), 5);

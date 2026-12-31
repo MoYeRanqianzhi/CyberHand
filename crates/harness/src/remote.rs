@@ -348,6 +348,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "completed"
                     | "reason"
                     | "http_status"
+                    | "unconfirmed_attachments"
                     | "forced"
                     | "session"
                     | "message"

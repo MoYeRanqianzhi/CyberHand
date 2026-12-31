@@ -1075,6 +1075,7 @@ impl Host {
 
     pub(super) fn guidance_record(&mut self, message: Message) -> Result<Record> {
         let text = message.describe(true)?;
+        self.unconfirmed += super::attachments(message.content.iter(), message.voice);
         let id = self.log.next_id();
         if message.voice {
             // The first part is guidance for the whole conversation.

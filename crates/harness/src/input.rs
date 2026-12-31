@@ -269,6 +269,8 @@ struct Snapshot {
 #[derive(Default)]
 pub struct Input {
     pub task: Task,
+    // Only a journal hint. Never retry or store the referenced bytes.
+    pub(super) reattach: bool,
     pub live_audio: bool,
     pub duplex: Option<(crate::audio::duplex::State, bool)>,
     voice: Voice,
@@ -322,6 +324,7 @@ impl Input {
         self.live_audio = false;
         self.duplex = None;
         self.task = Task::Idle;
+        self.reattach = false;
     }
 
     /// Count shared attachment identities once across the live edit and
@@ -1243,6 +1246,10 @@ impl Input {
             (Task::Running, false) => "Working… Add guidance",
             (Task::Stopping, true) => "正在停止，等待任务收尾…",
             (Task::Stopping, false) => "Stopping… Waiting for the final report",
+            (Task::Stopped, true) if self.reattach => "附件送达未确认，继续前可重新添加",
+            (Task::Stopped, false) if self.reattach => {
+                "Delivery unconfirmed. Reattach files if needed"
+            }
             (Task::Stopped, true) => "已停止，可继续执行",
             (Task::Stopped, false) => "Stopped. Ready to resume",
         }
