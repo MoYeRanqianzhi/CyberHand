@@ -2353,7 +2353,13 @@ mod tests {
             editor.update();
             let id = editor.window.id();
             editor.insertion = Some(Pending::new(target));
-            app.pasting = Some((id, editor.changed));
+            app.pasting = Some((
+                id,
+                crate::clipboard::PasteInto::Editor(
+                    editor.insertion.as_ref().unwrap().ticket,
+                    editor.changed,
+                ),
+            ));
             editor.activate(true);
             assert!(editor.request.is_none());
             app.controls.selected = "other/model".into();
@@ -2364,7 +2370,13 @@ mod tests {
             let target = app.draft_target();
             let editor = app.preview.as_mut().unwrap();
             editor.insertion = Some(Pending::new(target));
-            app.pasting = Some((id, editor.changed));
+            app.pasting = Some((
+                id,
+                crate::clipboard::PasteInto::Editor(
+                    editor.insertion.as_ref().unwrap().ticket,
+                    editor.changed,
+                ),
+            ));
             editor.activate(false);
             editor.input.insert_plain(" edited");
             editor.update();
@@ -2376,9 +2388,22 @@ mod tests {
             // send gate. A stalled file manager must release that gate
             // without sending the caption alone or touching the desktop.
             let start = std::time::Instant::now();
+            let old = Pending::new(app.draft_target());
+            app.pasting = Some((
+                id,
+                crate::clipboard::PasteInto::Editor(
+                    old.ticket,
+                    app.preview.as_ref().unwrap().changed,
+                ),
+            ));
             app.reserve_selection(start);
             app.shortcut(events, crate::Shortcut::Wake)?;
             assert!(app.insertion_pending());
+            // A clipboard owner from a previous visit to this very editor
+            // completes between Send and the new file selection's timeout.
+            app.finish_paste(events, id, Ok(Clip::Text("wrong pin".into())))?;
+            assert!(app.preview.as_ref().unwrap().insertion.is_some());
+            assert_eq!(app.input().value(), "First part edited");
             assert!(app.engine.run.is_none());
             assert_eq!(
                 app.selection_deadline(start),

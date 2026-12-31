@@ -1440,7 +1440,7 @@ struct App {
     outbox: runtime::Outbox,
     context: context::State,
     clipboard: clipboard::Clipboard,
-    pasting: Option<(WindowId, Instant)>,
+    pasting: Option<(WindowId, clipboard::PasteInto)>,
     // A question keeps its reply channel even while an earlier notice
     // occupies the screen. History never takes ownership of that channel.
     delivery: Option<delivery::Window>,
@@ -2994,7 +2994,11 @@ impl App {
     }
 
     fn profile_in_use(&self) -> bool {
-        self.engine.run.is_some()
+        // A deferred reload can repin while the screenshot overlay is up.
+        // Keep both the selected pixels and the encoder with the old pin.
+        self.snip.is_some()
+            || self.encoding_snip
+            || self.engine.run.is_some()
             || self.engine.preparing
             || self.context.busy()
             || self.engine.dictation.is_some()
@@ -3281,32 +3285,36 @@ impl App {
         id: WindowId,
         result: Result<clipboard::Clip>,
     ) -> Result<()> {
-        use clipboard::{AfterPaste, Clip};
-        let Some((target, before)) = self.pasting.take() else {
+        use clipboard::{AfterPaste, Clip, PasteInto};
+        let Some((_, target)) = self.pasting.take_if(|(window, _)| *window == id) else {
             return Ok(());
         };
-        if target != id {
-            return Ok(());
-        }
-        if let Some(editor) = self.providers.as_mut().filter(|e| e.id() == id) {
-            if editor.changed == before
-                && let Ok(Clip::Text(text)) = result
-            {
-                editor.paste(&text);
+        let (ticket, before) = match target {
+            PasteInto::Provider(before) => {
+                if let Some(editor) = self.providers.as_mut().filter(|e| e.id() == id)
+                    && editor.changed == before
+                    && let Ok(Clip::Text(text)) = result
+                {
+                    editor.paste(&text);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if self.delivery.as_ref().is_some_and(|v| v.id() == Some(id)) {
-            return self.paste_reply(match &result {
-                Ok(Clip::Text(text)) => Some(text),
-                _ => None,
-            });
-        }
+            PasteInto::Answer => {
+                if self.delivery.as_ref().is_some_and(|v| v.id() == Some(id)) {
+                    return self.paste_reply(match &result {
+                        Ok(Clip::Text(text)) => Some(text),
+                        _ => None,
+                    });
+                }
+                return Ok(());
+            }
+            PasteInto::Editor(ticket, before) => (ticket, before),
+        };
         let destination = self.draft_target();
         let Some(v) = self.preview.as_mut().filter(|v| v.window.id() == id) else {
             return Ok(());
         };
-        let Some(pending) = v.insertion.take() else {
+        let Some(pending) = ticket.take(&mut v.insertion) else {
             return Ok(());
         };
         let after = pending.finish(destination);
@@ -3491,15 +3499,17 @@ impl App {
                     })?;
                 // Only claim the paste after worker creation succeeds.
                 // The event loop cannot drain its result until we return.
-                self.pasting = Some((id, before));
-                if reply {
+                let target = if reply {
                     self.delivery.as_mut().unwrap().begin_paste();
                     self.clear_listener();
+                    clipboard::PasteInto::Answer
                 } else {
-                    let target = self.draft_target();
-                    self.preview.as_mut().unwrap().insertion =
-                        Some(clipboard::Pending::new(target));
-                }
+                    let pending = clipboard::Pending::new(self.draft_target());
+                    let ticket = pending.ticket;
+                    self.preview.as_mut().unwrap().insertion = Some(pending);
+                    clipboard::PasteInto::Editor(ticket, before)
+                };
+                self.pasting = Some((id, target));
                 return Ok(());
             }
         }

@@ -607,7 +607,7 @@ pub(super) struct Loaded {
     changed: Instant,
     pin: Option<String>,
     play: bool,
-    attaching: bool,
+    attachment: Option<crate::clipboard::Ticket>,
     remote: Option<oneshot::Sender<Value>>,
     page: Result<Page>,
 }
@@ -701,6 +701,7 @@ impl App {
         // Ordinary browsing does not participate in Send. An explicit
         // reference, on the other hand, is a part of this exact draft.
         let intent = attaching.then(|| crate::clipboard::Pending::new(self.draft_target()));
+        let attachment = intent.as_ref().map(|p| p.ticket);
         let view = self.preview.as_mut().unwrap();
         let pin = self.controls.app.pinned_session.clone();
         let window = view.window.id();
@@ -720,7 +721,7 @@ impl App {
                     changed,
                     pin,
                     play,
-                    attaching,
+                    attachment,
                     remote,
                     page,
                 })));
@@ -741,16 +742,16 @@ impl App {
             changed,
             pin,
             play,
-            attaching,
+            attachment,
             remote,
             page,
         } = loaded;
-        let after = if attaching {
+        let after = if let Some(ticket) = attachment {
             let destination = self.draft_target();
             self.preview
                 .as_mut()
                 .filter(|v| v.window.id() == window)
-                .and_then(|v| v.insertion.take())
+                .and_then(|v| ticket.take(&mut v.insertion))
                 .map(|pending| pending.finish(destination))
                 .unwrap_or(crate::clipboard::AfterPaste::Discard)
         } else {
@@ -796,7 +797,7 @@ impl App {
                 Err(_) => Err("message_unavailable"),
             }
         };
-        let inserted = attaching && result.is_ok();
+        let inserted = attachment.is_some() && result.is_ok();
         if let Some(tx) = remote {
             let _ = tx.send(match result {
                 Ok(()) => json!({"status":"ok","replaying":self.replaying(),"attachments":self.input().files.len()}),

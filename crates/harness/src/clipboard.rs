@@ -12,12 +12,31 @@ pub enum Clip {
     Image(Arc<[u8]>),
 }
 
+// Native windows can stay mapped across A -> B -> A, and result workers
+// need not finish in submission order. Only the owner may release the
+// current editor's deferred Send, even for two reads at the same caret.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Ticket(usize);
+
+impl Ticket {
+    pub fn take<T>(self, slot: &mut Option<Pending<T>>) -> Option<Pending<T>> {
+        slot.take_if(|job| job.ticket == self)
+    }
+}
+
+pub(super) enum PasteInto {
+    Editor(Ticket, std::time::Instant),
+    Provider(std::time::Instant),
+    Answer,
+}
+
 /// Clipboard, desktop selection and history reads can all finish late.
 /// Keep one explicit send intent with the destination that started the
 /// read. Repeated Enter, mouse and hotkey events coalesce. Changing the
 /// input invalidates the insertion, while changing the recipient only
 /// cancels automatic delivery and leaves the pasted draft for inspection.
 pub(super) struct Pending<T> {
+    pub ticket: Ticket,
     destination: T,
     send: bool,
     edited: bool,
@@ -33,7 +52,10 @@ pub(super) enum AfterPaste {
 
 impl<T: PartialEq> Pending<T> {
     pub fn new(destination: T) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
         Self {
+            ticket: Ticket(NEXT.fetch_add(1, Ordering::Relaxed)),
             destination,
             send: false,
             edited: false,
@@ -645,6 +667,21 @@ fn copy(_: &winit::window::Window, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_late_read_cannot_take_a_newer_send_even_at_the_same_destination() {
+        let earlier = Pending::new(41).ticket;
+        let mut current = Pending::new(41);
+        current.defer();
+        let owner = current.ticket;
+        let mut slot = Some(current);
+        assert!(earlier.take(&mut slot).is_none());
+        assert_eq!(
+            owner.take(&mut slot).unwrap().finish(41),
+            AfterPaste::Submit
+        );
+        assert!(owner.take(&mut slot).is_none());
+    }
+
     #[test]
     fn only_the_original_unedited_paste_can_release_one_submit() {
         use super::{AfterPaste, Pending};

@@ -17,7 +17,7 @@ use winit::{event_loop::ActiveEventLoop, window::WindowId};
 /// or accessibility read. Retire the editor intent at its deadline, but
 /// keep the worker slot until it exits so repeated shortcuts stay bounded.
 pub(super) struct Read {
-    editor: Option<WindowId>,
+    editor: Option<(WindowId, crate::clipboard::Ticket)>,
     pin: Option<String>,
     until: Option<Instant>,
 }
@@ -42,9 +42,10 @@ impl App {
             return Some(until);
         }
         read.until = None;
-        if let Some(view) = &mut self.preview
-            && Some(view.window.id()) == read.editor
-            && view.insertion.take().is_some()
+        if let Some((window, ticket)) = read.editor
+            && let Some(view) = &mut self.preview
+            && view.window.id() == window
+            && ticket.take(&mut view.insertion).is_some()
         {
             view.notice("读取选区超时，未发送", "Selection timed out. Nothing sent");
         }
@@ -54,8 +55,10 @@ impl App {
     pub(super) fn reserve_selection(&mut self, start: Instant) {
         let destination = self.draft_target();
         let editor = self.preview.as_mut().map(|view| {
-            view.insertion = Some(Pending::new(destination));
-            view.window.id()
+            let pending = Pending::new(destination);
+            let key = (view.window.id(), pending.ticket);
+            view.insertion = Some(pending);
+            key
         });
         self.selecting = Some(Read {
             editor,
@@ -135,12 +138,12 @@ impl App {
         };
         // Never reopen a deliberately hidden editor or put an old
         // selection on a newly opened window, even for the same pin.
-        if self.preview.as_ref().map(|v| v.window.id()) != read.editor {
+        if self.preview.as_ref().map(|v| v.window.id()) != read.editor.map(|(id, _)| id) {
             return Ok(());
         }
         let destination = self.draft_target();
-        let after = if let Some(view) = &mut self.preview {
-            let Some(pending) = view.insertion.take() else {
+        let after = if let (Some(view), Some((_, ticket))) = (&mut self.preview, read.editor) {
+            let Some(pending) = ticket.take(&mut view.insertion) else {
                 return Ok(());
             };
             pending.finish(destination)

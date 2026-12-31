@@ -317,7 +317,13 @@ impl App {
         if view.recorder.automatic() || !view.input.pending.is_empty() {
             return Ok(());
         }
-        view.end_picker();
+        // The screenshot shortcut is independent of an in-progress
+        // Ctrl+/ command. Hide its popup during capture, then rebuild the
+        // choices from the preserved line, including on Esc or failure.
+        if view.input.editing_command() {
+            view.notice("请先完成或取消指令", "Finish or cancel the command first");
+            return Ok(());
+        }
         view.panel = Default::default();
         view.tooltip.aim(None);
         view.showcase = None;

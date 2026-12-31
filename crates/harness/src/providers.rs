@@ -138,7 +138,7 @@ impl App {
                     .spawn(move || {
                         let _ = proxy.send_event(Event::Paste(id, clipboard.read(true)));
                     })?;
-                self.pasting = Some((id, editor.changed));
+                self.pasting = Some((id, crate::clipboard::PasteInto::Provider(editor.changed)));
             }
             return Ok(());
         }
