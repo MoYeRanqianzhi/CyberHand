@@ -462,6 +462,9 @@ impl Host {
         &mut self,
         group: &[ToolCall],
     ) -> Vec<Result<Output>> {
+        // Both native calls and run scripts arrive here. A waiting
+        // question temporarily overrides this shared delivery phase.
+        let _working = self.naming.live.working(&group[0].name);
         match self.present(group).await {
             Ok(results) => results.into_iter().map(Ok).collect(),
             Err(error) => {
@@ -588,14 +591,13 @@ impl Host {
             } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()
             {
-                self.naming.live.tool(&calls[0].name);
                 let pair = calls
                     .get(1)
                     .is_some_and(|call| self.pair_presentation(&calls[0].name, &call.name));
                 self.dispatch_presentation(&calls[..if pair { 2 } else { 1 }])
                     .await
             } else {
-                self.naming.live.tool(&calls[0].name);
+                let _working = self.naming.live.working(&calls[0].name);
                 vec![self.exclusive(&calls[0]).await]
             };
             self.finish_tools(calls, &mut group).await?;

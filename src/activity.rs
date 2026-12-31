@@ -34,7 +34,9 @@ struct Display {
     // Jobs enter on dispatch, not when planned. A blocked second write
     // is not parallel work and a detached job does not own the tray.
     base: Caption,
-    foreground: BTreeMap<u64, Caption>,
+    // None represents a future actually suspended on the desktop queue.
+    // Waiters keep stale phases out of the UI but don't count as workers.
+    foreground: BTreeMap<u64, Option<Caption>>,
     serial: u64,
     activity: Activity,
     // The host bounds the number of allocated pointer IDs. Only allocate
@@ -283,6 +285,43 @@ mod tests {
         assert_eq!(live.snapshot().summary, "Reading files");
         drop(file);
         assert_eq!(live.snapshot().summary, "Running script");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_desktop_call_has_a_cancel_safe_status_without_counting_as_parallel() {
+        let live = Live::default();
+        live.phase(Phase::Thinking);
+        let command = live.working("shell");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut queued = Box::pin(live.desktop_work("computer_use", async { wait.await.unwrap() }));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert_eq!(live.snapshot().summary, "Running command");
+        drop(command);
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        let mut cancelled = Box::pin(live.desktop_work("computer_exec", std::future::pending()));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        release.send(()).unwrap();
+        let desktop = queued.await;
+        assert_eq!(live.snapshot().summary, "Using desktop");
+        drop(desktop);
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        drop(cancelled);
+        assert_eq!(live.snapshot().summary, "Thinking");
+
+        let delegation = live
+            .desktop_work("computer_exec", std::future::ready(()))
+            .await;
+        let worker = Live::default();
+        delegation.follow(&worker);
+        worker.phase(Phase::Thinking);
+        let read = worker.working("read");
+        let gesture = worker.working("computer");
+        assert_eq!(live.snapshot().summary, "Working in parallel");
+        drop(read);
+        assert_eq!(live.snapshot().summary, "Using desktop");
+        drop(gesture);
+        assert_eq!(live.snapshot().summary, "Thinking");
     }
 
     #[test]
@@ -556,11 +595,29 @@ impl Live {
     }
 
     pub fn working(&self, name: &str) -> Work {
+        self.start_work(Some(Self::tool_caption(name)))
+    }
+
+    /// Poll once before publishing a wait. Uncontested leases must not
+    /// flash a queue message. If the wait is cancelled the same guard
+    /// removes its slot, so no caller needs a separate cleanup branch.
+    pub async fn desktop_work(&self, name: &str, acquire: impl Future<Output = ()>) -> Work {
+        let mut acquire = std::pin::pin!(acquire);
+        if futures_util::poll!(&mut acquire).is_ready() {
+            return self.working(name);
+        }
+        let work = self.start_work(None);
+        acquire.await;
+        self.worker_phase(work.id, Self::tool_caption(name));
+        work
+    }
+
+    fn start_work(&self, caption: Option<Caption>) -> Work {
         let mut id = 0;
         self.update(|d| {
             d.serial += 1;
             id = d.serial;
-            d.foreground.insert(id, Self::tool_caption(name));
+            d.foreground.insert(id, caption);
         });
         Work {
             live: self.clone(),
@@ -593,7 +650,7 @@ impl Live {
     fn worker_phase(&self, id: u64, caption: Caption) {
         self.update(|state| {
             if let Some(slot) = state.foreground.get_mut(&id) {
-                *slot = caption;
+                *slot = Some(caption);
             }
         });
     }
@@ -601,9 +658,11 @@ impl Live {
     fn update(&self, edit: impl FnOnce(&mut Display)) {
         let mut display = self.0.display.lock().unwrap();
         edit(&mut display);
-        let caption = match display.foreground.len() {
-            0 => display.base,
-            1 => *display.foreground.values().next().unwrap(),
+        let mut active = display.foreground.values().flatten();
+        let caption = match (active.next(), active.next()) {
+            (None, _) if display.foreground.is_empty() => display.base,
+            (None, _) => ("等待桌面操作", "Waiting for desktop"),
+            (Some(only), None) => *only,
             _ => ("正在并行处理", "Working in parallel"),
         };
         let text = if display.chinese {

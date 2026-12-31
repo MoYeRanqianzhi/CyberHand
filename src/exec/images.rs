@@ -725,9 +725,6 @@ impl Runtime for Driver<'_, '_> {
         let mut reply = std::mem::take(&mut self.reply);
         let start = self.first_event;
         reply.finish(turn).await?;
-        if let Some(call) = calls.first() {
-            turn.naming.live.tool(&call.name);
-        }
         let mut outputs;
         if calls.is_empty() {
             if let Some(done) = reply.outcome()? {

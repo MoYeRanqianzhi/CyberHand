@@ -202,6 +202,10 @@ pub(super) async fn dispatch(
     let run = async |i: usize, job: Job| {
         let (id, name) = ids[i];
         stop.check()?;
+        // A note lookup may finish long before another desktop gesture
+        // in the same response. Publish only dispatched jobs and retire
+        // each phase on its own completion, including cancellation.
+        let _working = (!matches!(job, Job::Reject(_))).then(|| turn.naming.live.working(name));
         let desktop_call = matches!(job, Job::Desktop(_));
         let mut value = match job {
             Job::Memory(operation) => memory.apply(operation).await,

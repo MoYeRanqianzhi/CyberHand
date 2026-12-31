@@ -576,13 +576,19 @@ impl Host {
         let activity = self.naming.live.clone();
         let label_id = pointer.clone();
         let work = async move {
-            if let Some(reservation) = &reservation {
-                reservation.acquire().await;
-            }
+            // An occupied pointer may be held by a long background
+            // delegation. Track the wait without claiming a second active
+            // gesture. Detached jobs own their badge, never the tray.
+            let working = match (&reservation, background) {
+                (Some(slot), false) => Some(activity.desktop_work(kind, slot.acquire()).await),
+                (None, false) => Some(activity.working(kind)),
+                (Some(slot), true) => {
+                    slot.acquire().await;
+                    None
+                }
+                (None, true) => None,
+            };
             ensure!(!env.user_stopped(), "user_stop");
-            // Show real concurrency. Jobs waiting for a physical lease
-            // have not started, and background tasks own only their badge.
-            let working = (!background).then(|| activity.working(kind));
             // Check only after acquiring the reservation. A previous
             // gesture may still be in flight when this job is created.
             // Leave observations and independent semantic actions usable.

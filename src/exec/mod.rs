@@ -451,6 +451,9 @@ impl Turn<'_> {
     // has a native tool call ID. Only a confirmed release makes it safe to
     // let the remote model inspect a pointer conflict and choose again.
     async fn act(&mut self, value: Value) -> Result<Option<Value>> {
+        // Line protocols have no function batch to supply the activity
+        // guard. Let the caller see the gesture until its receipt arrives.
+        let _working = self.naming.live.working("computer");
         let _step = self.naming.live.step("main", None, None);
         let result = deliver(self.operator, value, self.gesture).await;
         let notice = self.operator.take_pointer_notice();
