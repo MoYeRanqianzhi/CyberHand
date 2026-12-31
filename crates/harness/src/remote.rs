@@ -836,6 +836,23 @@ impl Drop for Server {
 }
 
 impl App {
+    // A remote caller can disconnect while the first attachment is
+    // hydrating. Schedule one wake at the existing pipe deadline even
+    // with no visible windows. Never interrupt an admitted model turn or
+    // a previous worker that is retiring for a queued Continue.
+    pub(super) fn admission_deadline(&mut self) -> Option<Instant> {
+        let receipt = self.engine.remote_submission.as_ref()?;
+        let run = self.engine.run.as_ref()?;
+        if run.admitted || run.stopping {
+            return None;
+        }
+        if receipt.expired() {
+            self.stop_request();
+            return None;
+        }
+        Some(receipt.expires)
+    }
+
     // An external message with its own text and paths does not borrow
     // the editor. Give each pipe its own receipt and reserve its position
     // before starting I/O. The user can keep typing or answering a card.

@@ -3842,6 +3842,7 @@ impl ApplicationHandler<Event> for App {
             } else {
                 self.idle_deadline(now)
             },
+            self.admission_deadline(),
             self.selection_deadline(now),
             self.result_window_mut().and_then(|window| window.tick(now)),
             self.user_voice.as_ref().and_then(|editor| editor.tick(now)),

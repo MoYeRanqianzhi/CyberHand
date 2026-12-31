@@ -47,6 +47,11 @@ impl Draft {
     // Read only after an explicit submission. A missing attachment must
     // fail the whole request, never silently turn into text-only input.
     pub(super) fn load(self) -> Result<Message> {
+        self.load_while(|| true)
+    }
+
+    fn load_while(self, active: impl Fn() -> bool) -> Result<Message> {
+        ensure!(active(), "input cancelled");
         let mut content = Vec::new();
         let mut remaining = 32usize << 20;
         let voice = self.recording.is_some();
@@ -62,6 +67,9 @@ impl Draft {
             "expected 1 to 64 parts"
         );
         for item in self.parts {
+            // A blocked OS read may finish after cancellation. Do not open
+            // any of the remaining paths in this abandoned snapshot.
+            ensure!(active(), "input cancelled");
             let part = match item {
                 Fragment::Text(text) => Part::Text { text },
                 Fragment::Document(text) => Part::Document {
@@ -88,6 +96,37 @@ impl Draft {
             content.push(part);
         }
         Ok(Message { content, voice })
+    }
+}
+
+// First turns can block on an offline share before the agent starts
+// listening for cancellation. Only a bounded reader owns the draft. It has
+// no model, journal, desktop lease or admission channel. Dropping the wait
+// can therefore release the UI immediately, including during app shutdown.
+async fn read_initial<T: Send + 'static>(
+    cancelled: oneshot::Receiver<()>,
+    read: impl FnOnce(&oneshot::Sender<Result<T>>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let load = async move {
+        let permit = READERS.acquire().await?;
+        let (tx, rx) = oneshot::channel();
+        thread::Builder::new()
+            .name("initial-attachments".into())
+            .spawn(move || {
+                // Hold capacity until the actual I/O returns, even if the UI
+                // has already moved on to another task or retried this one.
+                let _permit = permit;
+                let result = read(&tx);
+                let _ = tx.send(result);
+            })?;
+        rx.await.context("attachment reader closed")?
+    };
+    tokio::select! {
+        biased;
+        _ = cancelled => Err(anyhow!("input cancelled")),
+        result = tokio::time::timeout(std::time::Duration::from_secs(60), load) =>
+            result.context("attachment read timed out")?,
     }
 }
 
@@ -120,12 +159,14 @@ pub struct Run {
     pub control: Control,
     pub admitted: bool,
     pub stopping: bool,
+    cancel_read: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         self.control.force_stop();
+        self.cancel_read.take();
         // Native input and shell guards must finish dropping before the
         // desktop process exits. The UI does not join during normal work.
         if let Some(worker) = self.worker.take() {
@@ -326,6 +367,7 @@ impl Engine {
             } else {
                 ui
             };
+            let (cancel_read, cancelled) = oneshot::channel();
             let worker = thread::Builder::new()
                 .name("cyberhand-agent".into())
                 .stack_size(8 << 20)
@@ -383,9 +425,15 @@ impl Engine {
                                 ))
                                 .map(super::remote::public_result);
                         }
-                        let input = draft.load()?;
-                        runtime()?
-                            .block_on(agent::run_interactive(home, config, options, input, ui))
+                        let rt = runtime()?;
+                        let input = if draft.requires_reader() {
+                            rt.block_on(read_initial(cancelled, move |tx| {
+                                draft.load_while(|| !tx.is_closed())
+                            }))?
+                        } else {
+                            draft.load()?
+                        };
+                        rt.block_on(agent::run_interactive(home, config, options, input, ui))
                             .map(super::remote::public_result)
                     };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start))
@@ -403,6 +451,7 @@ impl Engine {
                 control,
                 admitted: false,
                 stopping: false,
+                cancel_read: Some(cancel_read),
                 worker: Some(worker),
             });
         }
@@ -418,6 +467,7 @@ impl Engine {
         if let Some(run) = &mut self.run {
             run.stopping = true;
             run.control.stop();
+            run.cancel_read.take();
         }
         self.playback = None;
         self.dictation = None;
@@ -780,7 +830,13 @@ impl App {
             // Model endpoints and authentication errors may include
             // private URLs. Show only a short local diagnostic.
             let detail = error.to_string();
-            if detail.starts_with("cannot attach ") {
+            if detail == "attachment read timed out" {
+                c.tr(
+                    "附件读取超时，草稿已保留",
+                    "File read timed out. Draft kept",
+                )
+                .to_owned()
+            } else if detail.starts_with("cannot attach ") {
                 format!(
                     "{}  {}",
                     c.tr("无法添加附件", "Cannot attach"),
@@ -1021,6 +1077,7 @@ impl App {
             Signal::Finished(result) => {
                 let admitted = run.admitted;
                 let duplex = run.duplex.is_some();
+                let cancelled_input = !run.admitted && run.stopping;
                 if duplex {
                     self.parked.duplex = None;
                     if let Some(v) = &mut self.preview {
@@ -1081,13 +1138,13 @@ impl App {
                 // A queued Continue belongs to the replacement request,
                 // never to the closing report that just released the pin.
                 if self.engine.resume_after_stop.is_none() || result.is_err() {
-                    self.acknowledge_submission(Err(
-                        if result.as_ref().is_err_and(|e| e.is::<ReloadRequired>()) {
-                            "reload_required"
-                        } else {
-                            "input_rejected"
-                        },
-                    ));
+                    self.acknowledge_submission(Err(if cancelled_input {
+                        "cancelled"
+                    } else if result.as_ref().is_err_and(|e| e.is::<ReloadRequired>()) {
+                        "reload_required"
+                    } else {
+                        "input_rejected"
+                    }));
                 }
                 if admitted {
                     let stopped = !matches!(result, Ok(false));
@@ -1109,7 +1166,7 @@ impl App {
                 }
                 if let Err(error) = result {
                     self.engine.resume_after_stop = None;
-                    if !rejected_remote {
+                    if !rejected_remote && !cancelled_input {
                         self.request_problem(events, error)?;
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
@@ -1174,6 +1231,33 @@ mod tests {
         app.controls.load(home.path())?;
         app.controls.app.pinned_session = Some(pin.into());
         assert!(!app.may_rearm(Some(pin), &grant));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_admission_releases_the_turn_before_a_native_read_returns() -> Result<()> {
+        use std::time::Duration;
+        let (cancel, cancelled) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let (late, dropped) = oneshot::channel();
+        let job = tokio::spawn(read_initial(cancelled, move |tx| {
+            let _ = started.send(());
+            let _ = resume.blocking_recv();
+            let _ = late.send(tx.is_closed());
+            Ok("late content")
+        }));
+        ready.await?;
+        drop(cancel);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), job)
+                .await??
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(dropped.await?);
+        let (_keep, pending) = oneshot::channel();
+        assert_eq!(read_initial(pending, |_| Ok("next")).await?, "next");
         Ok(())
     }
 
