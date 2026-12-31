@@ -16,6 +16,9 @@ ROUTES = {r["id"]: r for r in json.loads((LESSONS / "routes.json").read_text(enc
 
 def chapters(select=()):
     """Give each beat a stable global name so a new take only moves its tail."""
+    # argparse passes None when no chapter filter was supplied. Treat
+    # a full build like the default empty tuple used by the Python API.
+    select = select or ()
     found = set()
     result = []
     for file in sorted(LESSONS.glob("[0-9]*.json")):

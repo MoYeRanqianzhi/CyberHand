@@ -5,6 +5,7 @@ radius and speed respond to direction, pressure and turn angle. The timing
 map and width envelope are deterministic, so reversing a cut or requesting
 an isolated frame cannot introduce the vibration of per-frame random noise.
 """
+from contextvars import ContextVar
 from functools import lru_cache
 from math import pi, sin, cos
 import numpy as np
@@ -14,8 +15,39 @@ import skia as sk
 from art import BLUE, PAPER, R, box, clamp, ease, grad, lerp, paint, pointer, step
 
 
+# The sound edit samples live camera cues on a null canvas. The sample
+# rate is for discovering visible gestures only. A contact time is obtained
+# from the animation's own offset, never quantized to the probe interval.
+# Context-local collection cannot leak into previews or subsequent renders.
+_record = ContextVar("ink_record", default=None)
+
+
+def timings(cue, draw):
+    page = sk.MakeNullCanvas()
+    contacts = {}
+    for t in np.arange(.0, cue.duration, .26):
+        token = _record.set((float(t), contacts))
+        try:
+            draw(page, cue.at(float(t)))
+        finally:
+            _record.reset(token)
+    return [value for key, value in sorted(contacts.items()) if 0 <= key[0] < cue.duration]
+
+
+def note(name, offset, duration, x, y):
+    current = _record.get()
+    if not current or not -.71 <= offset <= duration:
+        return
+    clock, entries = current
+    onset = round(clock - offset, 5)
+    key = (onset, name)
+    if key not in entries or abs(offset) < entries[key][-1]:
+        entries[key] = (name, onset, duration, x, y, abs(offset))
+
+
 def click(c, x, y, t):
     """Give the instant of contact one small, expanding chromatic rim."""
+    note("tap", t, .12, x, y)
     if 0. <= t < .55:
         k = t / .55
         r = 9 + 36 * (1 - (1-k)**2)
@@ -196,6 +228,8 @@ def mark(c, name, rect, progress, sec, variant=0, size=5., opacity=1.):
 def guide(c, kind, rect, sec, start=.35, duration=1.05, variant=0, tip=True,
           opacity=1., size=5.6, cursor=1.75, incoming=None, lift=1.):
     """Bring the pointer in along a separate arc, track the nib, then lift."""
+    if opacity > .33 and tip:
+        note("ink", sec-start, duration, rect[0]+.5*rect[2], rect[1]+.5*rect[3])
     fraction = step(start,start+duration,sec)
     pos = mark(c,kind,rect,fraction,sec,variant,size,opacity)
     if not tip:

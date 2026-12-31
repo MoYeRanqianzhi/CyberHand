@@ -70,8 +70,14 @@ def video_settings(out,width,fps,encoder):
     stream.codec_context.color_primaries=1
     stream.codec_context.color_range=1
     if encoder=="h264_nvenc":
-        stream.codec_context.options={"preset":"p5","tune":"hq","rc":"vbr","cq":"17","b":"0",
-                        "spatial-aq":"1","aq-strength":"7","bf":"3"}
+        # Keep the selectable text, fine outlines and moving refracted
+        # highlights sharp without spending most of the bit budget on
+        # the large, softly animated backdrop. Use the same AVC profile
+        # and BT.709 signalling in both prints for offline browser use.
+        stream.codec_context.options={"preset":"p7","tune":"hq","rc":"vbr",
+                        "cq":"19" if width>=3840 else "18","b":"0",
+                        "rc-lookahead":"32","spatial-aq":"1","aq-strength":"5",
+                        "bf":"3","b_ref_mode":"middle","multipass":"qres"}
     else:
         stream.codec_context.options={"crf":"16","preset":"veryfast","bf":"3","threads":"8"}
     return stream
@@ -149,7 +155,7 @@ def render(cues,dest,width,encoder="libx264",music=True,subtitles=True,gpu=False
                                "metadata":{"title":v["title"]}} for i,v in enumerate(table)])
         previous=None
         for group in groups(cues):
-            music_track=mix(group,music=music)
+            music_track=mix(group,music=music,draw=expose)
             audio_start=group[0].first
             for cue in group:
                 for j in range(cue.frames):

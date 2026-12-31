@@ -10,6 +10,7 @@ import numpy as np
 import pyloudnorm as pyln
 from scipy import signal, ndimage
 
+from ink import timings
 from timeline import RATE as SR, voice
 
 METER=pyln.Meter(SR)
@@ -100,34 +101,40 @@ def bed(y,start_sec):
                     strength*(.014 if opening else .009),-.56+.49*j)
 
 
-def foley(y,cue,origin):
+def foley(y,cue,origin,draw):
     start=cue.start-origin
     dur=cue.duration
     if abs(cue.start-cue.section_start)<.001:
         put(y,start+.045,crystal(74,"drop"),.044,-.31)
         put(y,start+.142,crystal(81,"bell"),.021,.44)
-    # The scratch tracks the ink, not an imaginary physical keyboard. It is
-    # spatially close to the glass lens and kept below the center voice.
-    key=cue.row["shot"].rsplit(":",1)[-1]
+    # Keep the same small click when the viewer switches between languages.
+    # The camera uses independent shot lengths, so cueing by absolute time
+    # from the other cut would put some taps over completely different words.
+    if draw is None:
+        return
     rng=np.random.default_rng(cue.seed)
-    if key in {"card","header","line","path","title","check","active","skill","home","verify"}:
-        start_ink={"title":.93,"header":.5,"path":1.16,"card":.81}.get(key,.65)
-        n=round(SR*.76)
-        t=np.arange(n)/SR
-        w=signal.sosfilt(signal.butter(2,[890.,5280.],btype="bandpass",fs=SR,output="sos"),rng.normal(size=n))
-        w*=np.sin(pi*t/.76)**2*(.55+.25*np.sin(19*t)+.2*np.sin(36*t))
-        put(y,start+start_ink,w,.0063,.44)
-    if key in {"header","deployed","address","use","active","paste","send","pin","submit","run","add"}:
-        point={"header":dur*.54-.18,"active":dur*.59-.14,"deployed":1.39,"address":.86}.get(key,.85)
-        n=round(SR*.078)
-        t=np.arange(n)/SR
-        sound=(rng.normal(size=n)*.44+np.sin(TAU*669*t)+.31*np.sin(TAU*1190*t))*np.exp(-99*t)
-        put(y,start+point,sound,.034,.35)
-        put(y,start+point+.039,crystal(83,"drop"),.009,.42)
+    for name,at,length,x,ypos,offset in timings(cue,draw):
+        if not (0 < x < 1920 and 0 < ypos < 940):
+            continue
+        pan=float(np.clip((x-960.)/1450.,-.56,.56))
+        if name=="tap":
+            n=round(SR*.078)
+            t=np.arange(n)/SR
+            sound=(rng.normal(size=n)*.44+np.sin(TAU*669*t)+.31*np.sin(TAU*1190*t))*np.exp(-99*t)
+            put(y,start+at,sound,.033,pan)
+            put(y,start+at+.039,crystal(83,"drop"),.009,pan)
+        elif offset<.34:
+            # A faint drag follows the pressure and duration of the nib.
+            # Skip stationary marks that only come into view after a pan.
+            n=round(SR*length)
+            t=np.arange(n)/SR
+            w=signal.sosfilt(signal.butter(2,[890.,5280.],btype="bandpass",fs=SR,output="sos"),rng.normal(size=n))
+            w*=np.sin(pi*t/length)**2*(.55+.25*np.sin(19*t)+.2*np.sin(36*t))
+            put(y,start+at,w,.0057,pan)
 
 
-def mix(cues,music=True):
-    """Use a disk-backed audience master for long episodes in the encoder."""
+def mix(cues,music=True,draw=None):
+    """Hold only the current chapter and its voice envelope in memory."""
     count=sum(s.frames for s in cues)*(SR//cues[0].fps)
     out=np.zeros((count,2),np.float32)
     mono=np.zeros(count,np.float32)
@@ -139,7 +146,7 @@ def mix(cues,music=True):
         i=round((cue.start-origin+cue.lead)*SR)
         mono[i:i+len(pcm)]=pcm
         if music:
-            foley(out,cue,origin)
+            foley(out,cue,origin,draw)
     if music:
         amp,stride=envelope(mono)
         gate=ndimage.maximum_filter1d(np.clip(amp*26.,0.,1.),33)

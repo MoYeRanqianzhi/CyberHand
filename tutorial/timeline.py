@@ -4,7 +4,9 @@ The display strings are editorial copy. Only the recording step ever sees
 the pronunciation spelling. The speech detector searches near a clause
 break for a natural pause so captions don't change mid-syllable.
 """
+from argparse import ArgumentParser
 from dataclasses import dataclass, replace
+from pathlib import Path
 from functools import lru_cache
 from math import ceil
 import hashlib
@@ -28,9 +30,12 @@ def manifest(lang):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
-def raw_take(b, lang):
+def raw_take(b, lang, recording=None):
     """Read a newly recorded line, leaving a small consonant-safe margin."""
-    samples,hz=sf.read(take(b,lang),dtype="float32")
+    path=recording or take(b,lang)
+    samples,hz=sf.read(path,dtype="float32")
+    if samples.ndim!=1 or len(samples)<hz*.25 or not np.isfinite(samples).all():
+        raise ValueError(f"Expected a clean mono narration recording for {path.name}")
     x=resample_poly(samples, RATE, hz)
     n=RATE//200
     cells=x[:len(x)//n*n].reshape(-1,n)
@@ -41,7 +46,7 @@ def raw_take(b, lang):
     return x[max(0,(hits[0]-16)*n):(hits[-1]+21)*n]
 
 
-def archive_takes(selection,lang):
+def archive_takes(selection,lang,lines=(),recordings=None,force=False):
     """Make the classroom edit reproducible without Python ML packages.
 
     One short Opus stream per cue makes corrections small. Decode the exact
@@ -51,24 +56,38 @@ def archive_takes(selection,lang):
     folder=AUDIO/lang
     folder.mkdir(exist_ok=True,parents=True)
     index=manifest(lang).copy()
-    for c in chapters(selection):
+    groups=chapters(selection)
+    keys={b["id"] for c in groups for b in c["beats"]}
+    if set(lines)-keys:
+        raise ValueError(f"Unknown cue selection {sorted(set(lines)-keys)}")
+    changed=0
+    for c in groups:
         for b in c["beats"]:
             key=b["id"]
+            if lines and key not in lines:
+                continue
             path=folder/(key+".opus")
             sig=signature(b,lang)
-            if index.get(key,{}).get("signature")==sig and path.is_file():
+            if (not force and not recordings and index.get(key,{}).get("signature")==sig
+                    and path.is_file() and index[key]["sha256"]==hashlib.sha256(path.read_bytes()).hexdigest()):
                 continue
-            wave=raw_take(b,lang)
+            # Custom recordings need no Torch checkout or randomized take
+            # filename. They intentionally replace the selected lines.
+            new=recordings/lang/(key+".wav") if recordings else None
+            wave=raw_take(b,lang,new)
             tmp=path.with_suffix(".part")
             sf.write(tmp,wave,RATE,format="OGG",subtype="OPUS",compression_level=.22)
             data,hz=sf.read(tmp,dtype="float32")
             assert hz==RATE and abs(len(wave)-len(data)) < RATE*.03
             assert np.std(data)>.002 and np.isfinite(data).all()
             tmp.replace(path)
+            changed+=1
             index[key]={"signature":sig,"samples":len(data),
                         "sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
     (folder/"cues.json").write_text(json.dumps(index,indent=2,sort_keys=True)+"\n",encoding="utf-8")
     manifest.cache_clear()
+    speech.cache_clear()
+    print(lang,changed,"recordings packed",flush=True)
 
 
 @lru_cache(12)
@@ -227,6 +246,19 @@ def cut(lang,fps,selection=(),isolated=(),raw=False):
             cue.section_start=begin
             cue.section_length=first/fps-begin
             result.append(cue)
-    if not result:
-        raise ValueError("No matching cuts")
+    missing = set(isolated or ()) - {c.row["id"] for c in result}
+    if not result or missing:
+        raise ValueError(f"No matching cuts for {sorted(missing)}")
     return result
+
+
+if __name__=="__main__":
+    parser=ArgumentParser(description="Pack reviewed speech. No model is loaded here.")
+    parser.add_argument("--lang",nargs="+",choices=LANG,default=list(LANG))
+    parser.add_argument("--chapter",nargs="+")
+    parser.add_argument("--line",nargs="+",default=[])
+    parser.add_argument("--recordings",type=Path,help="Import <dir>/<lang>/<cue>.wav instead of a model take")
+    parser.add_argument("--force",action="store_true",help="Repack even if the input signature is unchanged")
+    options=parser.parse_args()
+    for lang in options.lang:
+        archive_takes(options.chapter,lang,options.line,options.recordings,options.force)
