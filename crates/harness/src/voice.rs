@@ -669,7 +669,7 @@ impl App {
             && view.recorder.automatic()
         {
             view.input.cancel_voice();
-            view.update();
+            view.refresh_state();
         }
         if let Some(view) = &mut self.delivery {
             view.end_automatic();
@@ -894,10 +894,9 @@ impl App {
                 let stale = target.is_some_and(|t| !self.still_listening(t));
                 if !stale
                     && matches!(&result, Ok(Some(_)))
-                    && self.controls.voice() == Voice::Dictation
                     && let Some(target) = target
                 {
-                    self.retain_dictation(target);
+                    self.retain_accepted_turn(target);
                 }
                 self.clear_listener();
                 if stale {
@@ -925,10 +924,16 @@ impl App {
     // Transfer only an accepted take to the regular paused recorder.
     // A rejected turn, stale target, timeout or explicit cancellation
     // still goes directly through clear_listener and retains no samples.
-    fn retain_dictation(&mut self, target: Target) {
+    fn retain_accepted_turn(&mut self, target: Target) {
         match target {
             Target::Instruction(_) | Target::Guidance(_) => {
                 if let Some(editor) = &mut self.preview {
+                    // The turn service trims silence recorded during its
+                    // decision. Restore its actual duration, even if the
+                    // last painted timer tick still includes that silence.
+                    editor
+                        .input
+                        .set_voice_seconds(editor.recorder.snapshot().seconds);
                     editor.input.pause_recording();
                     editor.refresh_state();
                 }
@@ -939,6 +944,18 @@ impl App {
                     card.pause_reply();
                 }
             }
+        }
+    }
+
+    // New instructions release their microphone only on admission.
+    // For a correction the queue already owns its recorder, so this
+    // retires the waveform while leaving the parked editor untouched.
+    pub(super) fn finish_keyword_take(&mut self) {
+        self.input_mut().discard_recording();
+        if let Some(view) = &mut self.preview {
+            view.refresh_state();
+        } else if let Some(resources) = &mut self.resources {
+            resources.recorder.discard();
         }
     }
 
@@ -975,29 +992,73 @@ impl App {
                 // The speech is independent of any open or parked draft.
                 // An admitted request takes it as guidance, never as a
                 // second competing worker in the pinned conversation.
-                self.engine.submit(
-                    &self.controls,
-                    Draft {
-                        parts: vec![],
-                        recording: Some(spoken),
-                    },
-                    if matches!(target, Target::Guidance(_)) {
-                        crate::runtime::Submission::Steer
-                    } else {
-                        crate::runtime::Submission::Start
-                    },
-                )?;
-                self.engine.preserve_draft = true;
+                let draft = Draft {
+                    parts: vec![],
+                    recording: Some(spoken),
+                };
+                if matches!(target, Target::Guidance(_)) {
+                    self.stage_keyword_guidance(draft)?;
+                } else {
+                    self.engine
+                        .submit(&self.controls, draft, crate::runtime::Submission::Start)?;
+                    self.engine.preserve_draft = true;
+                }
             }
             Target::Card(_) => {
+                let answer = spoken.answer()?;
                 if let Some(mut view) = self.delivery.take() {
-                    view.answer_voice(spoken.answer()?);
+                    view.answer_voice(answer);
                 }
             }
         }
         self.sync_tray();
         Ok(())
     }
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn check_keyword_admission(app: &mut App, events: &ActiveEventLoop) -> Result<()> {
+    // Inject the detector's deterministic completion into the real native
+    // event path. The missing worker proxy rejects submission before any
+    // network access, exposing what remains for the user's next gesture.
+    assert!(app.engine.proxy.is_none());
+    let saved = app.controls.app.voice_wake.replace(Service {
+        enabled: true,
+        url: "ws://127.0.0.1:9/wake".into(),
+        turn_url: Some("http://127.0.0.1:9/turn".into()),
+        api_key_env: None,
+        keywords: vec!["Example".into()],
+    });
+    for accepted in [false, true] {
+        let take = WakeTake::new();
+        assert!(take.append(&[31; PACKET]));
+        let wav = take.accepted(PACKET).unwrap();
+        app.reveal(events, crate::Activation::Keyword(Some(take)))?;
+        let target = app.listen_target().expect("eligible instruction");
+        assert!(matches!(target, Target::Instruction(_)));
+        app.listener = Some(Listener {
+            id: 9,
+            target: Some(target),
+            cancel: None,
+            status: Status::Listening,
+        });
+        app.voice_event(
+            events,
+            9,
+            Signal::End(Ok(accepted.then(|| Zeroizing::new(wav.clone())))),
+        )?;
+        let view = app.preview.as_mut().unwrap();
+        assert_eq!(view.recorder.snapshot().ready, accepted);
+        assert!(!view.recorder.automatic());
+        if accepted {
+            assert_eq!(view.input.device_state(), audio::State::Paused);
+            assert_eq!(view.recorder.export()?.blocking_recv()?, wav);
+            app.finish_keyword_take();
+        }
+        assert_eq!(app.input().device_state(), audio::State::Off);
+    }
+    app.controls.app.voice_wake = saved;
+    Ok(())
 }
 
 #[cfg(test)]

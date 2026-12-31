@@ -129,6 +129,6 @@ A matching phrase opens the editor or the pending reply. With native audio, even
 
 Omit `turn_url` for manual submission.
 
-With `turn_url`, a completed native take goes to the current question, running task or new request. It never includes a text draft or attachments. Dictation always inserts editable text for the user to send.
+With `turn_url`, a completed native take goes to the current question, running task or new request. It never includes a text draft or attachments. If a new request cannot accept the take, it stays paused. Recover interrupted spoken corrections with `/unsent` in the same chat. Rejected or outdated automatic turns are discarded. Dictation always inserts editable text for the user to send.
 
 The detector accepts a JSON text message containing a `keywords` array, then 40 ms binary frames of mono 16 kHz PCM16LE. It signals a hit with `{"event":"wake","keyword":"Hey Computer"}`. The optional turn API accepts a WAV by POST and returns HTTP 200 with a JSON boolean. Return `true` to accept or `false` to keep listening. A service that can distinguish the addressee may instead return two booleans, `finished` and `directed_to_agent`. Completed speech directed elsewhere is discarded. Use `voice_wake.api_key_env` for a Bearer key. Endpoints sharing the key must share a hostname.

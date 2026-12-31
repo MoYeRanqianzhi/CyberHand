@@ -150,6 +150,34 @@ impl App {
         draft: Draft,
         reply: &mut Option<Receipt>,
     ) -> Result<()> {
+        self.stage_snapshot(
+            draft,
+            reply,
+            self.input().unsent(),
+            self.input().attached_bytes(),
+        )
+    }
+
+    // Voice wake submits a standalone message even above a typed caption.
+    // Attach only the admitted utterance to the ordinary ordered queue,
+    // so cancellation never replays or clears the user's other work.
+    pub(crate) fn stage_keyword_guidance(&mut self, draft: Draft) -> Result<()> {
+        let editor = self
+            .input()
+            .retained_take()
+            .context("missing accepted recording")?;
+        self.stage_snapshot(draft, &mut None, editor, 0)?;
+        self.finish_keyword_take();
+        Ok(())
+    }
+
+    fn stage_snapshot(
+        &mut self,
+        draft: Draft,
+        reply: &mut Option<Receipt>,
+        editor: Unsent,
+        attached_bytes: usize,
+    ) -> Result<()> {
         let run = self.engine.run.as_ref().context("request ended")?;
         ensure!(
             run.admitted && !run.stopping && run.duplex.is_none(),
@@ -164,11 +192,10 @@ impl App {
                     .is_some_and(|p| self.controls.same_recording_destination(&p)),
             "recording model changed"
         );
-        let bytes = self.input().attached_bytes() + if voice { 20 << 20 } else { 0 };
+        let bytes = attached_bytes + if voice { 20 << 20 } else { 0 };
         self.outbox.capacity(bytes)?;
         let ticket = run.control.prepare_guidance()?;
         let proxy = self.engine.proxy()?;
-        let editor = self.input().unsent();
         let input = voice.then(|| {
             self.controls
                 .bound_input

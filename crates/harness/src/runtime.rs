@@ -219,7 +219,6 @@ pub enum Signal {
     Activity(Arc<AtomicBool>),
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
-    SpokenGuidance(interaction::Guidance, Result<Message>),
     // A local draft has a recovery snapshot on the UI thread. Its
     // receipt must not clear the next draft or hide the editor again.
     EditorLoaded(u64, Result<Message>, Option<crate::remote::Receipt>),
@@ -362,36 +361,12 @@ impl Engine {
         if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
-            ensure!(
-                !voice
-                    || run
-                        .guidance_input()
-                        .is_some_and(|p| controls.same_recording_destination(&p)),
-                "recording model changed"
-            );
-            let id = run.id;
-            let ticket = run.control.prepare_guidance()?;
-            // Text is already resident and bounded by the editor. Commit
-            // before returning to winit so even the very next keystroke
-            // belongs to a fresh draft. Files and audio still load off UI.
-            if !draft.requires_reader() {
-                ticket.submit(draft.load()?)?;
-                self.submitting_voice = false;
-                return Ok(());
-            }
-            // Editor and IPC attachments own snapshots in Outbox. Only
-            // an independent keyword-triggered recording reaches here.
-            // It must never freeze, clear or acknowledge an editor draft.
-            ensure!(voice, "missing guidance snapshot");
-            let proxy = self.proxy()?;
-            thread::Builder::new()
-                .name("spoken-guidance".into())
-                .spawn(move || {
-                    let _ = proxy.send_event(Event::Agent(
-                        id,
-                        Signal::SpokenGuidance(ticket, draft.load()),
-                    ));
-                })?;
+            // Only bounded text can bypass the recovery queue. Every
+            // attachment and recording, including a keyword correction,
+            // must first own a recoverable snapshot on the event thread.
+            ensure!(!draft.requires_reader(), "missing guidance snapshot");
+            run.control.prepare_guidance()?.submit(draft.load()?)?;
+            self.submitting_voice = false;
             return Ok(());
         } else {
             let proxy = self.proxy()?;
@@ -1015,7 +990,13 @@ impl App {
         let keep_open = self.engine.duplex().is_some()
             || self.controls.app.keep_open_after_send
             || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
-        if !self.engine.preserve_draft {
+        if self.engine.preserve_draft && self.engine.submitting_voice {
+            // Only an automatic instruction owns a recording without
+            // owning the editor. Keep it paused until Ready, so closing
+            // the model or losing a pin leaves a retryable take. Consume
+            // the accepted audio alone, including after a manual hide.
+            self.finish_keyword_take();
+        } else if !self.engine.preserve_draft {
             self.input_mut().activate(false);
             if let Some(v) = &mut self.preview {
                 v.invalidate_edit();
@@ -1212,13 +1193,6 @@ impl App {
                 }
             }
             Signal::EditorLoaded(key, message, reply) => self.editor_loaded(key, message, reply),
-            Signal::SpokenGuidance(ticket, message) => {
-                if !run.stopping
-                    && let Err(error) = message.and_then(|m| ticket.submit(m))
-                {
-                    self.request_problem(error);
-                }
-            }
             Signal::Finished(result) => {
                 let admitted = run.admitted;
                 let duplex = run.duplex.is_some();

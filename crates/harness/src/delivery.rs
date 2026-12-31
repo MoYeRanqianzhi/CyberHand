@@ -2689,6 +2689,14 @@ mod tests {
                 assert!(!app.input().native());
                 app.input_mut().activate(false);
             }
+            app.change_profile(select("voice-b"))?;
+            app.input_mut().task = crate::input::Task::Idle;
+            assert!(app.input_mut().insert_plain("private draft"));
+            assert!(app.input_mut().attach_files(vec!["unsent.png".into()]));
+            crate::voice::check_keyword_admission(&mut app, events)?;
+            assert!(app.input_mut().toggle_voice());
+            assert_eq!(app.input().fragments().len(), 2);
+            app.input_mut().activate(false);
             app.change_profile(select("a"))?;
             crate::messages::open_test_history(&mut app, events, &home.path().join("agent"))?;
             app.execute(events, Command::Key(Shortcut::HideAll))?;
