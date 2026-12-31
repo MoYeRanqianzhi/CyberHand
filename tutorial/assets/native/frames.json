@@ -1,0 +1,4887 @@
+{
+  "cursor": "a37ac96acf18acc687bf12a89a6940ab51f2abfe1abb488857dac11a8db898fd",
+  "frames": {
+    "en/bailian-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "7bda7621f275e2426cfc831ace17427cbd682957c4856a56ec1d999264ea223f"
+    },
+    "en/bailian-deployed": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "en/studio-deployed",
+      "sha256": "b01b8284ed2458523588f3b0fa9811db83bc27c4c63941bff1f69ea797734bb1"
+    },
+    "en/claude-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "671dcf26d6ba9a2648bdacf5a7879f8281a0f11aadaeb6336a57e7c8dcb7e99f"
+    },
+    "en/claude-deployed": {
+      "kind": "page",
+      "map": "09d53a5044",
+      "parent": "en/studio-deployed",
+      "sha256": "5b20fbf512d1008394617b912550c1586c5818dac140522575bddd2611191802"
+    },
+    "en/cloud-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "4290ec293255a07f7d31e2f4d5d1131a8c88e401a9e15dfe9a125c2623ae2c38"
+    },
+    "en/cloud-deployed": {
+      "kind": "page",
+      "map": "f0f1876102",
+      "parent": "en/studio-deployed",
+      "sha256": "f7dedeb903ca8cb823dabcc7e048a950e4426293c1fca3c5f27c3ef84dad102d"
+    },
+    "en/coding-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "e0d85d1f6a02209058785052b36e939ef1786aa621f574f44acc06d0db58a6a5"
+    },
+    "en/coding-deployed": {
+      "kind": "page",
+      "map": "9fd7db8630",
+      "parent": "en/studio-deployed",
+      "sha256": "40ac17f71aa04272c3d2bba75f8a6b1f5025cb5222a9cee425afebef89d4f359"
+    },
+    "en/deepseek-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "d6be36816036829a343ff9d62fca64a695bdc4274c666d885afd66e286383a37"
+    },
+    "en/deepseek-deployed": {
+      "kind": "page",
+      "map": "57d48ff8ec",
+      "parent": "en/studio-deployed",
+      "sha256": "08fb2da2b3f081bb4838d9fd9f2ebff05a004ad37a4cefb6dcb2a02b1f460d20"
+    },
+    "en/glm-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "7a2dfef0147c9cf1c49e2e73ca1add58e2528491a8dea425c34a6e7e339ef628"
+    },
+    "en/glm-deployed": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "en/studio-deployed",
+      "sha256": "0e2d2ee59104f1fe3e190b770a410d1e33db656fb0d0dc6b310b81f0878a6a01"
+    },
+    "en/go-active": {
+      "kind": "page",
+      "map": "74f4785ed7",
+      "parent": "en/studio-active",
+      "sha256": "0f2cd5df043c725640ce2d7ae62d1aab8b43a9b98beb71880b24c04c3ec60a46"
+    },
+    "en/go-added": {
+      "kind": "page",
+      "map": "b208fbe528",
+      "parent": "en/studio-added",
+      "sha256": "16ecb55bf2983596d21800d02e13a9c4c5ffa0589d18fada11dd42a48832ae91"
+    },
+    "en/go-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "35a72a443c1139cc0a00c0bd48e801ed2650c7a11971c53e6cb46a80b924476a"
+    },
+    "en/go-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "3d8bd0e3460ff4321d6de94b160326edfc13e2fb9b547da423360fec117678f6"
+    },
+    "en/go-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "29a62922105d7e7d15d5bfe2578c5cbe7c99323b00fdddc33928f4015407d5a3"
+    },
+    "en/go-deployed": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "en/studio-deployed",
+      "sha256": "d2c47811be73344fc55a54eedefa800333ac7847bbca6b815c4f66e214dbcc39"
+    },
+    "en/go-empty": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "en/studio-deployed",
+      "sha256": "3a2f778fd26850e14800c7190b93ea46b6c6857a9c4a1a299eac2b3f8e5c94d1"
+    },
+    "en/go-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "en/studio-menu",
+      "sha256": "b3fecb2b6f3bdfeb7ddf74bc0f261c1fd40b79742bbf85f3bf5db904649a017d"
+    },
+    "en/go-missing": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "02e5bd29f32f474c73fa79d6f26f74bd9e07f8693891f95db60dbe324767304e"
+    },
+    "en/go-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "3cdacf2e64648acdaab242960e6eb2b7ec624b5a5882013229e665b127573a34"
+    },
+    "en/go-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "f0121a90eb8206f8e7279b881c8ff9035138934167f0962f745769d35759fe39"
+    },
+    "en/go-saved": {
+      "kind": "page",
+      "map": "c14eb8eaa1",
+      "parent": "en/studio-saved",
+      "sha256": "01496b24f9faa5b30e1dd79df693de4a87045aa05c1d553d67e13ab0b745a5bc"
+    },
+    "en/go-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "en/studio-start",
+      "sha256": "e08b6ce20edf7e32f127874396e25786432f7a2b9fde085940c79ec27a7373e3"
+    },
+    "en/hello": {
+      "kind": "line",
+      "map": "",
+      "parent": "en/welcome",
+      "sha256": "d5604fbafcc26cc8f5294b940e5ec30ccebb4dc8a0dfef2c21526b7f88ca5fbe"
+    },
+    "en/kimi-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "4ad47f37356b5345c9e1db87409fafa231490e97b227462a4eaa08d4350bae50"
+    },
+    "en/kimi-deployed": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "en/studio-deployed",
+      "sha256": "61799d7fea8a58dbb4ce5ff4a6f259f7619a7feb845ccb7e13ccd7091be56d64"
+    },
+    "en/learn": {
+      "kind": "line",
+      "map": "",
+      "parent": "en/welcome",
+      "sha256": "26b1b3f9d0cffa26be915bc7d4047981a3ad734607cc7f715db68a62ba041ffd"
+    },
+    "en/mimo-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "1cf07b268f87abed359bb48f0d63035ff97021b6f0f5f8d5fe7add8f09d11701"
+    },
+    "en/mimo-deployed": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "en/studio-deployed",
+      "sha256": "ecd7d99b9d850bdbe89738876925ba10ec30719e246468ba78936d9c54dd3449"
+    },
+    "en/minimax-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "dee3e904a75d4673b61da55df990ef4b1ae2f060190f7ff0c939aefd57f221e1"
+    },
+    "en/minimax-deployed": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "en/studio-deployed",
+      "sha256": "2d6f967d174c43bd90a55c35ee617bdd06414729cd86bf51000cfb7fbe828c0c"
+    },
+    "en/openai-active": {
+      "kind": "page",
+      "map": "fff6e29488",
+      "parent": "en/studio-active",
+      "sha256": "57430180be268e693dd39f5435dd264d63149d50fa7d351dcc97a9333568cd72"
+    },
+    "en/openai-added": {
+      "kind": "page",
+      "map": "68cb5652e9",
+      "parent": "en/studio-added",
+      "sha256": "eb8a943f0b0656c3dbc2314b6f0b800db7ce44c9df7430c1a07e4d6606d1781a"
+    },
+    "en/openai-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "d04916d5cf1f0f058b868d4e7ceec37bf231e2fd28c0862728cc33bbb2dbeba1"
+    },
+    "en/openai-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "3d8bd0e3460ff4321d6de94b160326edfc13e2fb9b547da423360fec117678f6"
+    },
+    "en/openai-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "50dc2e07f7c5df67d3c52757df844371d4c29aa86350d78050340fa5853595d0"
+    },
+    "en/openai-deployed": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "en/studio-deployed",
+      "sha256": "0550723b81b15f377e085f7ac4328c765e273c4e15442df9717c4dbc0cd6816a"
+    },
+    "en/openai-empty": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "en/studio-deployed",
+      "sha256": "f5a4f335af334942e03726030d8ffb0565bf1763e6327383cd7c844776978640"
+    },
+    "en/openai-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "en/studio-menu",
+      "sha256": "3b42d89ef14e3991b82b684e552d9d73308cc601117d04d9e3c5295120575f2b"
+    },
+    "en/openai-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "2f4a4660849705d416970c7635ee37fa72f4d79119607800ce9c32327b66068d"
+    },
+    "en/openai-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "8c52b0cb77b0ad3445213f11bb83cad19649ec8df86415b69cb53ea4134edeb7"
+    },
+    "en/openai-saved": {
+      "kind": "page",
+      "map": "490094d8dc",
+      "parent": "en/studio-saved",
+      "sha256": "3fb4312cf1bbef947a302eb72127fe51cd5967e1f23aad5b92077f30e7912d40"
+    },
+    "en/openai-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "en/studio-start",
+      "sha256": "e08b6ce20edf7e32f127874396e25786432f7a2b9fde085940c79ec27a7373e3"
+    },
+    "en/pick": {
+      "kind": "line",
+      "map": "",
+      "parent": "en/welcome",
+      "sha256": "847a2fe687143d7f557fe6c988190885a4cfa862a5e4f08bdfd2a99980aa6213"
+    },
+    "en/qwen-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "b01ec9e64701d72054f5d7e5985bac8a998fb1332138cf5db03b577341a7354b"
+    },
+    "en/qwen-deployed": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "en/studio-deployed",
+      "sha256": "20acd7c16e8748960748b47bd9a85b65282b9ac0cc149566d975a40d2f4f6e96"
+    },
+    "en/qwencloud-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "afbe8a3a71cd5788d3421673b62aecdc066ef4e0484f73f52fd7eb44bef81a24"
+    },
+    "en/qwencloud-deployed": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "en/studio-deployed",
+      "sha256": "591f4a92cf15af8c7b7b5a0496081121339560aaa28447be3c5573f1c3ec0e81"
+    },
+    "en/relay-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "583c1f6777b61e8080decdc0b50deebdc4721c781f672aa3e3551e69275d2fbe"
+    },
+    "en/relay-deployed": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "en/studio-deployed",
+      "sha256": "082195188aa51225ac6a2efed2de14aea8e670c85f7c79b35285993df06fbf92"
+    },
+    "en/settings": {
+      "kind": "line",
+      "map": "",
+      "parent": "en/welcome",
+      "sha256": "b7a77e9cbdbf3eb9df368e284472d2d1ccc84162dbd5dc1fa8cfb0cab25efc8e"
+    },
+    "en/studio-active": {
+      "kind": "page",
+      "map": "a0e37616f3",
+      "parent": "zh/studio-active",
+      "sha256": "a530525c4d5cca9f511733c3e0e470ee131939de6c5bc9412e8048034c1d1d97"
+    },
+    "en/studio-added": {
+      "kind": "page",
+      "map": "0aa7b43f24",
+      "parent": "zh/studio-added",
+      "sha256": "4406ea3bc2bce4fb539a90b67f7f31cf56a99b48d345e1dff411d53632fb8ccd"
+    },
+    "en/studio-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "524b66ffb6435b1eea603bf14e05718e97eb37d909b2d03baa2926e3bc96d243"
+    },
+    "en/studio-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "3d8bd0e3460ff4321d6de94b160326edfc13e2fb9b547da423360fec117678f6"
+    },
+    "en/studio-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "524b66ffb6435b1eea603bf14e05718e97eb37d909b2d03baa2926e3bc96d243"
+    },
+    "en/studio-deployed": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "zh/studio-deployed",
+      "sha256": "28b292c09cc989c250b9b77382a803ded5709c05eb8143b178ebece4645f4a71"
+    },
+    "en/studio-empty": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "en/studio-deployed",
+      "sha256": "fb6e21c968e3005c0624506dec784a250e6778c744ab4e699e708abb1f18e07f"
+    },
+    "en/studio-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "zh/studio-menu",
+      "sha256": "339315d1eae3e03c67b4058e7b90f59fc086d1be1e1d27fc6673833f7434fadd"
+    },
+    "en/studio-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "1fd7f0929d3c76285ce8c3778f836772e2b5af9665f1f7e971336b356b534295"
+    },
+    "en/studio-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-blank",
+      "sha256": "e7ac3d3213aeeaed61b083f688562be7771a3024a4db9acfab705f1d676e5cc2"
+    },
+    "en/studio-saved": {
+      "kind": "page",
+      "map": "0ec8b19d80",
+      "parent": "zh/studio-saved",
+      "sha256": "7a246c2676614a77802712a6dea5e05b1bc8e71cf370400636c89770e85c9425"
+    },
+    "en/studio-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "zh/studio-start",
+      "sha256": "e08b6ce20edf7e32f127874396e25786432f7a2b9fde085940c79ec27a7373e3"
+    },
+    "en/token-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "40d565a3ce6f3df1f2c6a55f7904b2c37879c2ab6c5ebc8ce0ba5a2360d32054"
+    },
+    "en/token-deployed": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "en/studio-deployed",
+      "sha256": "bde454142870960d0520e045b3d4ed60edc320f29db1975bb77be772f97a1bda"
+    },
+    "en/welcome": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "fc66529ad2bca24879e2423a7bf3adb8d138325b0d2181a246890b282461a69b"
+    },
+    "zh/bailian-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "1803f01cc80eec41fa41f547e90a4336afd8f4d749b169b2b0ad29b82a7a6b61"
+    },
+    "zh/bailian-deployed": {
+      "kind": "page",
+      "map": "273d997765",
+      "parent": "zh/studio-deployed",
+      "sha256": "049f3f9258136b85e2108098e1b1866d7deedda59d395407745fd8bf12cdd494"
+    },
+    "zh/claude-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "c15b70eeda57a7b7fc5080d0c507938001c907e6a350fd83ee08ad5050cc9394"
+    },
+    "zh/claude-deployed": {
+      "kind": "page",
+      "map": "09d53a5044",
+      "parent": "zh/studio-deployed",
+      "sha256": "29a033a348d1f1239c44bf9f0cc3e566bd17c47dee21ee4e04204bfe3086e737"
+    },
+    "zh/cloud-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "1d6fdaade0713885fbbb0e6e0d587d213185f1243983585270e80c9a64b409db"
+    },
+    "zh/cloud-deployed": {
+      "kind": "page",
+      "map": "f0f1876102",
+      "parent": "zh/studio-deployed",
+      "sha256": "61b6663ceb9ed6dcb8558dc0de88ea9142dca5e57c670f6c8d1541759c27d287"
+    },
+    "zh/coding-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "891723570163a0cf931c2e7cfb5360a21faf22a6ab8b290bab160058ad6185ae"
+    },
+    "zh/coding-deployed": {
+      "kind": "page",
+      "map": "9fd7db8630",
+      "parent": "zh/studio-deployed",
+      "sha256": "ccc02022516282e177111ece35e520d3a7bb6568c46db871167997bd34d56336"
+    },
+    "zh/deepseek-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "d6dbf2b0458f041a7f8e333a9e31e089a8b8ada1f880bfe96100bebc669f8a8c"
+    },
+    "zh/deepseek-deployed": {
+      "kind": "page",
+      "map": "57d48ff8ec",
+      "parent": "zh/studio-deployed",
+      "sha256": "57cf38f746bd83a2f0b378c91ae555f004a4034dac581b62ccec4d1de9e3cf11"
+    },
+    "zh/glm-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "c58bac223a1c7c8498b6bf440054ab757d72521a913ffbc9090c847239493c70"
+    },
+    "zh/glm-deployed": {
+      "kind": "page",
+      "map": "3c4d066ee7",
+      "parent": "zh/studio-deployed",
+      "sha256": "679122bf9898786a7e2e417fb6659a6d0eaf6a477b16863e61e6488eac02d3ce"
+    },
+    "zh/go-active": {
+      "kind": "page",
+      "map": "74f4785ed7",
+      "parent": "zh/studio-active",
+      "sha256": "d93eea7d543e910a3b1b2dca4da48e649c9becae756cfed14094fa0fbf324ac6"
+    },
+    "zh/go-added": {
+      "kind": "page",
+      "map": "b208fbe528",
+      "parent": "zh/studio-added",
+      "sha256": "20e1721fb38eb7b3d56f5997f07ac192e0f59ea87d3dfe66d4e95c2ad58dafbf"
+    },
+    "zh/go-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "4b5e65fac402353daac73e9e9e370755fcaca57d23d6d3141565119065321822"
+    },
+    "zh/go-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "e02638a77f558feb775de1c7f537778938e9c4ee8372a194ad748025b6e44790"
+    },
+    "zh/go-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "f2b3ead4bd4656faa8e0965c491174d6954674c39d94c00b0500eccc7dd1d660"
+    },
+    "zh/go-deployed": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "zh/studio-deployed",
+      "sha256": "d9978cd3112feb49a5d54f1a726b62cdc3e4db3c835e6f5bcd3a6ee6ffe5e040"
+    },
+    "zh/go-empty": {
+      "kind": "page",
+      "map": "58f14732ea",
+      "parent": "zh/studio-deployed",
+      "sha256": "309ce385195a68837d588c34f8ed81b6758564adb491095c901fc502bc621a38"
+    },
+    "zh/go-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "zh/studio-menu",
+      "sha256": "dd4643938fad9813655e86240d6e6c057386ccb863b80ee8ae0adb0bc0377564"
+    },
+    "zh/go-missing": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "da8c002ba939042d62d0a7338958b9a9824a3112b3c90d793464c44d919fbc59"
+    },
+    "zh/go-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "e050ddba29ee7874b2586c21b8f9fb166185a8f65bd1c6820f22634ce66af930"
+    },
+    "zh/go-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "435a778f6e6d05748992777c462d1241253162c655803d9b0cb3b029079287ca"
+    },
+    "zh/go-saved": {
+      "kind": "page",
+      "map": "c14eb8eaa1",
+      "parent": "zh/studio-saved",
+      "sha256": "3a5bfe65dc92f6b094516226f821d077d50c451e2c2ead107e17d6b992498ebf"
+    },
+    "zh/go-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "zh/studio-start",
+      "sha256": "41f157ea5c245bf528ad1e15a35888858e2f1f8765eef46a906f8afa4ac2c992"
+    },
+    "zh/hello": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "f385042c3c57d9ee8389ec02e063c1a699337f2358ef8730c977f74e5532b7de"
+    },
+    "zh/kimi-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "b490f385778f2c087ca2cbf1faec42e4bfbb7522388d74b6ec1035f4c83b34e4"
+    },
+    "zh/kimi-deployed": {
+      "kind": "page",
+      "map": "4b040c8589",
+      "parent": "zh/studio-deployed",
+      "sha256": "065468ea2953aa2330e3d7f39a501a373f39acef0ac006f133eeeccd8518e110"
+    },
+    "zh/learn": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "2ade88964ec5ff98878063eaddcd21c3b27e482605c3eeedef34923734d34aec"
+    },
+    "zh/mimo-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "f0ac28f5e484b3081d1103e757a85b801b25282ffc3a54e186b8695622328ff4"
+    },
+    "zh/mimo-deployed": {
+      "kind": "page",
+      "map": "036ff245ac",
+      "parent": "zh/studio-deployed",
+      "sha256": "816082402e77fb70775840c472f84e4d9ee1d1c9dcd989c193811c8e9f2d24d7"
+    },
+    "zh/minimax-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "2f7827f8090044971f1d344dbac10182a0c77ad3af5c2c15801e470b0efca8be"
+    },
+    "zh/minimax-deployed": {
+      "kind": "page",
+      "map": "f310710bd4",
+      "parent": "zh/studio-deployed",
+      "sha256": "a0e6ee9cf8a4ab366d561d83f5edefc48b2644bf51a7f38c199cfdae0cfc9319"
+    },
+    "zh/openai-active": {
+      "kind": "page",
+      "map": "fff6e29488",
+      "parent": "zh/studio-active",
+      "sha256": "e7d4da7d6e4b25fbe79f498813baf28d5203c3873e21b0f25b43d3cb14e8ac78"
+    },
+    "zh/openai-added": {
+      "kind": "page",
+      "map": "68cb5652e9",
+      "parent": "zh/studio-added",
+      "sha256": "852a403f538d22e4f12f783efda0ef1a5265cafcd402eeb555e00d1b5b7b7481"
+    },
+    "zh/openai-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "0d34b1038bc897f3e5c9232467b082fea6c4243a7a7c34f19e99b183a7055729"
+    },
+    "zh/openai-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "e02638a77f558feb775de1c7f537778938e9c4ee8372a194ad748025b6e44790"
+    },
+    "zh/openai-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "72e24921dd4e7a0fecf1cdf12523fadf98b2663365ab35092be0d95e3c3ea36c"
+    },
+    "zh/openai-deployed": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "zh/studio-deployed",
+      "sha256": "016518321f86fdb57067eddd3a26ae920e35f1ab9923aaa2632206e20c4dad38"
+    },
+    "zh/openai-empty": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "zh/studio-deployed",
+      "sha256": "f8185d3781a023ef20f88bf7d351aecb47c126986fa886778c728fd13fb685af"
+    },
+    "zh/openai-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "zh/studio-menu",
+      "sha256": "c2468b66c8fc44402d7d205854218b678fc3b6cd1362d263c13f233aadfd1149"
+    },
+    "zh/openai-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "fb906ef7e8982b049b191475b8898d378780b81721a723bd0815637dcf8e2686"
+    },
+    "zh/openai-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "beae4a3d6469f5f84823f966448a793b5ddb0ef29472e464cb38823e161b51d7"
+    },
+    "zh/openai-saved": {
+      "kind": "page",
+      "map": "490094d8dc",
+      "parent": "zh/studio-saved",
+      "sha256": "46bc6d551adcbf1f229ce6bb70b8f6274b44d8144aced7d996bc12f4cf6a2e34"
+    },
+    "zh/openai-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "zh/studio-start",
+      "sha256": "41f157ea5c245bf528ad1e15a35888858e2f1f8765eef46a906f8afa4ac2c992"
+    },
+    "zh/pick": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "847a2fe687143d7f557fe6c988190885a4cfa862a5e4f08bdfd2a99980aa6213"
+    },
+    "zh/qwen-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "b202d69702045035baaab573c0bf82f42088897c5857e0de65b34c46e1d40a2c"
+    },
+    "zh/qwen-deployed": {
+      "kind": "page",
+      "map": "45f3b8410f",
+      "parent": "zh/studio-deployed",
+      "sha256": "b74bd87f0e4c86fbb15070cf81824571c29df13355c46fe1c287474f5b0cab67"
+    },
+    "zh/qwencloud-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "49129bd6cbb4f7e0ae58357d07489279770ae7c8995f8aca12c0a7294bbe2e59"
+    },
+    "zh/qwencloud-deployed": {
+      "kind": "page",
+      "map": "7e0edba6c5",
+      "parent": "zh/studio-deployed",
+      "sha256": "479c000419101182a641d1690bf7e51f06ae817bfc84c09fe010fff0ded3da3d"
+    },
+    "zh/relay-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "3b934d015c7e56815d0c4f18dae75e375673f0f3071904f499ecdc3c0b7068d2"
+    },
+    "zh/relay-deployed": {
+      "kind": "page",
+      "map": "7dbd37657f",
+      "parent": "zh/studio-deployed",
+      "sha256": "6fdb2d3aff0fd05ba86f1467ba42605e0db118216ff6d85a1131dbadd8bfea0c"
+    },
+    "zh/settings": {
+      "kind": "line",
+      "map": "",
+      "parent": "zh/welcome",
+      "sha256": "b7a77e9cbdbf3eb9df368e284472d2d1ccc84162dbd5dc1fa8cfb0cab25efc8e"
+    },
+    "zh/studio-active": {
+      "kind": "page",
+      "map": "a0e37616f3",
+      "parent": "",
+      "sha256": "59c4625337edad310c1cce99a6cf9249717b13645319b1a3321b82b0db8bbac1"
+    },
+    "zh/studio-added": {
+      "kind": "page",
+      "map": "0aa7b43f24",
+      "parent": "",
+      "sha256": "942c4e173a240584bf8b6bcdba2ae8e06b1f04524f60204237f4733748cf2c1d"
+    },
+    "zh/studio-address": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "0d1ae175a92e7fe725a8b11d360761394d3ab203382dab5927dbe5f06d32d5b3"
+    },
+    "zh/studio-blank": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "",
+      "sha256": "e02638a77f558feb775de1c7f537778938e9c4ee8372a194ad748025b6e44790"
+    },
+    "zh/studio-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "",
+      "sha256": "0d1ae175a92e7fe725a8b11d360761394d3ab203382dab5927dbe5f06d32d5b3"
+    },
+    "zh/studio-deployed": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "",
+      "sha256": "d2d1bcfed349485b5603212123f32033660de97feda93a0e5c099eea9a8560f1"
+    },
+    "zh/studio-empty": {
+      "kind": "page",
+      "map": "b42ca06d5d",
+      "parent": "zh/studio-deployed",
+      "sha256": "85668fb48c0d21b819e6f894e6d9e41a0910881a546dbd09c7d588517f949151"
+    },
+    "zh/studio-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "",
+      "sha256": "59723c3eec1d926b556624dfdd5a33d746e213ce0d3596bd8b6b7c9b123c03fd"
+    },
+    "zh/studio-name": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "49766b512fc6cf03296bc9e2f38b6da9db06824e7dddcb88d1ea62cc0c806e97"
+    },
+    "zh/studio-protocol": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-blank",
+      "sha256": "db1afadf22704be088a5dfe03d28867c1b74303f202e1e6b5d2f4cff56451953"
+    },
+    "zh/studio-saved": {
+      "kind": "page",
+      "map": "0ec8b19d80",
+      "parent": "",
+      "sha256": "65f26c301c50086d05ccf3358f408e0cfa8a95a8ac70310f4a7560a3f918b6d7"
+    },
+    "zh/studio-start": {
+      "kind": "page",
+      "map": "85d3177eca",
+      "parent": "",
+      "sha256": "41f157ea5c245bf528ad1e15a35888858e2f1f8765eef46a906f8afa4ac2c992"
+    },
+    "zh/token-channel": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "af544b964877f87a69ee07aea573a5fb23f47d7cc88464a35a91195d1e5d3a88"
+    },
+    "zh/token-deployed": {
+      "kind": "page",
+      "map": "66a13c76b4",
+      "parent": "zh/studio-deployed",
+      "sha256": "edd944110050eece72e840477bd0ed57f36bcb8890a1ed155f4a9fd89ccb56e6"
+    },
+    "zh/welcome": {
+      "kind": "line",
+      "map": "",
+      "parent": "",
+      "sha256": "ef0f4ea687d273d5fe380cb1e2721e884a0b49862d7c74750a7eb4daf9f2edb7"
+    }
+  },
+  "geometry": {
+    "036ff245ac": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"mimo\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "09d53a5044": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"claude\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "0aa7b43f24": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"studio/qwen3:4b\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"studio/qwen3:4b\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "0ec8b19d80": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "273d997765": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"bailian\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "3c4d066ee7": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"glm\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "45f3b8410f": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwen\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "490094d8dc": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"openai\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "4b040c8589": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"kimi\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "57d48ff8ec": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"deepseek\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "58f14732ea": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "66a13c76b4": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"token\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "68cb5652e9": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"openai/gpt-5.4-mini\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"openai\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"openai/gpt-5.4-mini\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "74f4785ed7": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"go/kimi-k3\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "7dbd37657f": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"relay\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "7e0edba6c5": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwencloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "85d3177eca": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        577.0,
+        389.0,
+        166.0,
+        41.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "9c748a2966": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"openai\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"supports_persistent\", \"\")": [
+        794.0,
+        356.0,
+        236.0,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        236.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        542.0,
+        356.0,
+        236.0,
+        32.0
+      ]
+    },
+    "9fd7db8630": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"coding\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "a0e37616f3": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"studio/qwen3:4b\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "b208fbe528": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"go/kimi-k3\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"go/kimi-k3\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "b37b817308": {
+      "Pick(0)": [
+        675.0,
+        180.0,
+        349.0,
+        33.0
+      ],
+      "Pick(1)": [
+        675.0,
+        213.0,
+        349.0,
+        33.0
+      ],
+      "Pick(2)": [
+        675.0,
+        246.0,
+        349.0,
+        33.0
+      ],
+      "Pick(3)": [
+        675.0,
+        279.0,
+        349.0,
+        33.0
+      ],
+      "Pick(4)": [
+        675.0,
+        312.0,
+        349.0,
+        33.0
+      ],
+      "Pick(5)": [
+        675.0,
+        345.0,
+        349.0,
+        33.0
+      ],
+      "Pick(6)": [
+        675.0,
+        378.0,
+        349.0,
+        33.0
+      ],
+      "Pick(7)": [
+        675.0,
+        411.0,
+        349.0,
+        33.0
+      ],
+      "Pick(8)": [
+        675.0,
+        444.0,
+        349.0,
+        33.0
+      ],
+      "Pick(9)": [
+        675.0,
+        477.0,
+        349.0,
+        33.0
+      ]
+    },
+    "b42ca06d5d": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "c14eb8eaa1": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "c6481a9a5f": {
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"api_key_env\")": [
+        290.0,
+        378.0,
+        740.0,
+        38.0
+      ],
+      "Field(\"base_url\")": [
+        290.0,
+        209.0,
+        740.0,
+        38.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        38.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Field(\"secret\")": [
+        290.0,
+        301.0,
+        740.0,
+        38.0
+      ],
+      "Field(\"session_header\")": [
+        290.0,
+        481.0,
+        740.0,
+        38.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        130.0,
+        361.0,
+        38.0
+      ]
+    },
+    "f0f1876102": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"cloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "f310710bd4": {
+      "Advanced": [
+        290.0,
+        574.0,
+        740.0,
+        39.0
+      ],
+      "Back": [
+        841.0,
+        670.0,
+        78.0,
+        38.0
+      ],
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Field(\"cache_ttl_minutes\")": [
+        794.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"context_window\")": [
+        290.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"id\")": [
+        290.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"max_tokens\")": [
+        542.0,
+        519.0,
+        236.0,
+        37.0
+      ],
+      "Field(\"name\")": [
+        669.0,
+        130.0,
+        361.0,
+        37.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"minimax\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Save": [
+        926.0,
+        670.0,
+        104.0,
+        38.0
+      ],
+      "Select(\"api\")": [
+        669.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"default_effort\")": [
+        669.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"efforts\")": [
+        290.0,
+        445.0,
+        361.0,
+        37.0
+      ],
+      "Select(\"type\")": [
+        290.0,
+        203.0,
+        361.0,
+        37.0
+      ],
+      "Toggle(\"input\", \"audio\")": [
+        554.6268920898438,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"image\")": [
+        451.3134460449219,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_audio\")": [
+        761.2537231445312,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"live_video\")": [
+        898.6268310546875,
+        263.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"input\", \"text\")": [
+        348.0,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"input\", \"video\")": [
+        657.9403076171875,
+        263.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"audio\")": [
+        554.6268920898438,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"image\")": [
+        451.3134460449219,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_audio\")": [
+        761.2537231445312,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"live_video\")": [
+        898.6268310546875,
+        308.0,
+        131.37313842773438,
+        32.0
+      ],
+      "Toggle(\"output\", \"text\")": [
+        348.0,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"output\", \"video\")": [
+        657.9403076171875,
+        308.0,
+        97.31343841552734,
+        32.0
+      ],
+      "Toggle(\"tools\", \"\")": [
+        290.0,
+        356.0,
+        361.0,
+        32.0
+      ],
+      "Toggle(\"web_search\", \"\")": [
+        667.0,
+        356.0,
+        361.0,
+        32.0
+      ]
+    },
+    "fff6e29488": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"openai/gpt-5.4-mini\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"openai\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    }
+  },
+  "routes": [
+    {
+      "api": "openai-completions",
+      "base": "http://127.0.0.1:11434/v1",
+      "detail": true,
+      "id": "studio",
+      "model": "qwen3:4b"
+    },
+    {
+      "api": "openai-responses",
+      "auth": "key",
+      "base": "https://api.openai.com/v1",
+      "detail": true,
+      "docs": [
+        "https://developers.openai.com/api/docs/models/gpt-5.4-mini",
+        "https://developers.openai.com/api/docs/quickstart/",
+        "https://help.openai.com/en/articles/8156019"
+      ],
+      "id": "openai",
+      "model": "gpt-5.4-mini",
+      "name": "OpenAI"
+    },
+    {
+      "api": "anthropic-messages",
+      "auth": "key",
+      "base": "https://api.anthropic.com",
+      "docs": [
+        "https://platform.claude.com/docs/en/about-claude/models/overview",
+        "https://platform.claude.com/docs/en/api/messages/create",
+        "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/types/model_param.py",
+        "https://raw.githubusercontent.com/anthropics/anthropic-sdk-python/main/src/anthropic/_client.py"
+      ],
+      "id": "claude",
+      "model": "claude-sonnet-4-6",
+      "name": "Anthropic"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://openrouter.ai/api/v1",
+      "docs": [
+        "https://openrouter.ai/docs/quickstart",
+        "https://openrouter.ai/openai/gpt-5.4-mini"
+      ],
+      "id": "relay",
+      "model": "openai/gpt-5.4-mini",
+      "name": "OpenRouter"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://api.deepseek.com",
+      "docs": [
+        "https://api-docs.deepseek.com/",
+        "https://api-docs.deepseek.com/guides/tool_calls"
+      ],
+      "id": "deepseek",
+      "model": "deepseek-flash",
+      "name": "DeepSeek"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "docs": [
+        "https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope",
+        "https://help.aliyun.com/zh/model-studio/qwen-function-calling",
+        "https://help.aliyun.com/zh/model-studio/more-tools"
+      ],
+      "en": "Alibaba Cloud Model Studio",
+      "id": "bailian",
+      "model": "qwen-plus",
+      "name": "阿里云百炼"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1",
+      "docs": [
+        "https://platform.qianwenai.com/docs/developer-guides/clients-and-developer-tools/other-tools.md",
+        "https://platform.qianwenai.com/docs/token-plan/personal/token-plan-personal-overview.md",
+        "https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/"
+      ],
+      "en": "Qianwen Token Plan",
+      "id": "qwen",
+      "model": "qwen3.8-flash",
+      "name": "千问 Token Plan"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+      "docs": [
+        "https://docs.qwencloud.com/developer-guides/clients-and-developer-tools/other-tools.md",
+        "https://docs.qwencloud.com/token-plan/personal/token-plan-personal-overview.md",
+        "https://docs.qwencloud.com/token-plan/token-plan-permissions-and-usage.md"
+      ],
+      "id": "qwencloud",
+      "model": "qwen3.8-flash",
+      "name": "QwenCloud Token Plan"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "docs": [
+        "https://help.aliyun.com/zh/model-studio/more-tools",
+        "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview"
+      ],
+      "en": "Model Studio Token Plan",
+      "id": "token",
+      "model": "qwen3.8-flash",
+      "name": "百炼 Token Plan"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://coding.dashscope.aliyuncs.com/v1",
+      "docs": [
+        "https://help.aliyun.com/zh/model-studio/more-tools",
+        "https://help.aliyun.com/zh/model-studio/coding-plan"
+      ],
+      "en": "Model Studio Coding Plan",
+      "id": "coding",
+      "model": "qwen3.7-plus",
+      "name": "百炼 Coding Plan"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://api.minimax.cn/v1",
+      "docs": [
+        "https://platform.minimaxi.com/docs/api-reference/text-openai-api",
+        "https://platform.minimax.io/docs/api-reference/text-openai-api",
+        "https://platform.minimax.cn/docs/coding-plan/intro"
+      ],
+      "id": "minimax",
+      "model": "MiniMax-M4",
+      "name": "MiniMax",
+      "other": "https://api.minimax.io/v1"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://open.bigmodel.cn/api/paas/v4",
+      "docs": [
+        "https://docs.bigmodel.cn/cn/guide/develop/openai/introduction",
+        "https://docs.z.ai/guides/overview/quick-start",
+        "https://docs.bigmodel.cn/cn/coding-plan/tool/others"
+      ],
+      "en": "Zhipu GLM",
+      "id": "glm",
+      "model": "glm-5.4",
+      "name": "智谱 GLM",
+      "other": "https://api.z.ai/api/paas/v4"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://api.moonshot.cn/v1",
+      "docs": [
+        "https://platform.moonshot.cn/docs/guide/start-using-kimi-api",
+        "https://platform.moonshot.ai/docs/guide/start-using-kimi-api"
+      ],
+      "id": "kimi",
+      "model": "kimi-k3.1-pro",
+      "name": "Kimi",
+      "other": "https://api.moonshot.ai/v1"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://api.xiaomimimo.com/v1",
+      "docs": [
+        "https://mimo.mi.com/",
+        "https://github.com/XiaomiMiMo/MiMo-Code",
+        "https://mimo.mi.com/platform/docs"
+      ],
+      "en": "Xiaomi MiMo",
+      "id": "mimo",
+      "model": "mimo-v2.6-pro",
+      "name": "小米 MiMo"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://opencode.ai/inference/go/openai/v1",
+      "detail": true,
+      "docs": [
+        "https://opencode.ai/docs/console/harnesses",
+        "https://opencode.ai/docs/console/go/",
+        "https://opencode.ai/inference/go/v1/models"
+      ],
+      "id": "go",
+      "model": "kimi-k3",
+      "name": "OpenCode Go",
+      "session_header": "x-opencode-session"
+    },
+    {
+      "api": "openai-completions",
+      "auth": "key",
+      "base": "https://ollama.com/v1",
+      "docs": [
+        "https://docs.ollama.com/cloud",
+        "https://docs.ollama.com/openai",
+        "https://ollama.com/library/gemma4:31b-cloud"
+      ],
+      "id": "cloud",
+      "model": "gemma4:31b",
+      "name": "Ollama Cloud"
+    }
+  ],
+  "shapes": {
+    "line": [
+      3120,
+      640
+    ],
+    "page": [
+      3180,
+      2172
+    ]
+  }
+}
