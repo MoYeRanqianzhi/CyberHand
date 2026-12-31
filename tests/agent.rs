@@ -5484,6 +5484,14 @@ async fn failed_worker_reports_the_model_error_and_can_resume_without_provider_t
         json!({"action":"start","task":"check progress"}),
     )
     .await?;
+    parent
+        .calls(&[(
+            "subagent",
+            json!({"action":"send","id":start["id"],"task":"verify queued work"}),
+        )])
+        .await?;
+    let parent = p.request().await?;
+    assert_eq!(parent.last()?["status"], "queued");
     parent.calls(&[("wait", json!({}))]).await?;
     // An HTTP success may still carry a rejection. No part of the
     // provider message should enter either side of the conversation.
@@ -5508,6 +5516,7 @@ async fn failed_worker_reports_the_model_error_and_can_resume_without_provider_t
     assert_eq!(resumed["session"], start["session"]);
     let body = child.body.to_string();
     assert!(body.contains("model rejected request"));
+    assert_eq!(body.matches("verify queued work").count(), 1);
     assert!(!body.contains("private-provider-text"));
     parent.calls(&[("wait", json!({}))]).await?;
     child.handoff("verified").await?;
@@ -5528,9 +5537,18 @@ async fn subagent_stop_allows_resume_but_another_parent_cannot_adopt_it() -> Res
     )
     .await?;
     let session = &receipt["session"];
-    parent
-        .calls(&[("stop", json!({"id":receipt["id"]}))])
-        .await?;
+    // Keep the child blocked in its first inference. All corrections
+    // were accepted before stop and must survive in exactly this order.
+    let mut calls: Vec<_> = (0..12)
+        .map(|i| {
+            (
+                "subagent",
+                json!({"action":"send","id":receipt["id"],"task":format!("unread-{i:02}")}),
+            )
+        })
+        .collect();
+    calls.push(("stop", json!({"id":receipt["id"]})));
+    parent.calls(&calls).await?;
     let parent = p.request().await?;
     assert_eq!(parent.last()?["session"], *session);
     assert_eq!(parent.last()?["status"], "cancelled");
@@ -5546,6 +5564,16 @@ async fn subagent_stop_allows_resume_but_another_parent_cannot_adopt_it() -> Res
             .contains("Previous run has no final handoff")
     );
     assert_eq!(old.journal(), child.journal());
+    let body = child.body.to_string();
+    let mut rest = body.as_str();
+    for i in 0..12 {
+        let marker = format!("unread-{i:02}");
+        assert_eq!(body.matches(&marker).count(), 1);
+        rest = rest
+            .split_once(&marker)
+            .context("reordered parent guidance")?
+            .1;
+    }
     parent.calls(&[("wait", json!({}))]).await?;
     child.handoff("private-result").await?;
     p.request().await?.handoff("finished").await?;

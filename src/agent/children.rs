@@ -7,9 +7,14 @@ use cyberhand_agent_core::Record;
 use cyberhand_model_api::Part;
 use futures_util::future::select_all;
 use serde_json::{Value, json};
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    path::PathBuf,
+    rc::Rc,
+};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, oneshot},
     task::{JoinError, JoinHandle},
 };
 use uuid::Uuid;
@@ -61,10 +66,88 @@ impl Drop for Branch {
     }
 }
 
+/// Parents, scripts and their workers all run on the same LocalSet. Leave
+/// the guidance in one place until the child's exclusive journal writer
+/// commits it. In particular, wait() only observes readiness; cancellation
+/// must not lose an item held by a partially polled tool future.
+#[derive(Default)]
+pub(super) struct Inbox {
+    pending: RefCell<VecDeque<String>>,
+    used: Cell<usize>,
+    ready: Notify,
+}
+
+impl Inbox {
+    // A burst of short corrections is common. Charge an envelope as well
+    // as the text so even one-byte messages cannot exhaust the task heap.
+    const LIMIT: usize = 1 << 20;
+    const ENVELOPE: usize = 64;
+
+    fn push(&self, text: &str) -> Result<()> {
+        let used = self.used.get() + Self::ENVELOPE + text.len();
+        ensure!(
+            used <= Self::LIMIT,
+            "Pending guidance exceeds 1 MiB. Shorten the message or let the child read the queue."
+        );
+        self.pending.borrow_mut().push_back(text.to_owned());
+        self.used.set(used);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.borrow().is_empty()
+    }
+
+    async fn guided(&self) {
+        // A notification can outlive an already consumed batch.
+        while !self.pending() {
+            self.ready.notified().await;
+        }
+    }
+
+    pub(super) fn record(
+        &self,
+        log: &mut Session,
+        mut live: Option<&mut Vec<Record>>,
+    ) -> Result<()> {
+        let mut pending = self.pending.borrow_mut();
+        while let Some(text) = pending.front() {
+            let id = log.next_id();
+            if let Some(records) = live.as_mut() {
+                log.record("guidance", text)?;
+                records.push(Record::new(id, format!("Parent guidance: {text}")));
+            } else {
+                // A resumed child must see accepted instructions even when
+                // stop or a failed inference won the delivery race.
+                log.record_event("guidance", text, json!({"unread":true}))?;
+            }
+            self.used.set(self.used.get() - text.len() - Self::ENVELOPE);
+            pending.pop_front();
+        }
+        Ok(())
+    }
+}
+
+/// Construct this outside the spawned future. An abort before its first
+/// poll, or dropping the parent's LocalSet, still runs the guard while
+/// the session lock and the branch reservation belong to this child.
+struct ChildRun(Host);
+
+impl Drop for ChildRun {
+    fn drop(&mut self) {
+        if let Some(inbox) = &self.0.inbox {
+            // On a storage error, retain uncommitted entries in the shared
+            // queue so the parent can flag them on the cancellation receipt.
+            let _ = inbox.record(&mut self.0.log, None);
+        }
+    }
+}
+
 struct Worker {
     session: String,
     log: PathBuf,
-    input: mpsc::Sender<String>,
+    input: Rc<Inbox>,
     drained: Option<oneshot::Receiver<()>>,
 }
 
@@ -139,17 +222,11 @@ impl Job {
             .worker
             .as_ref()
             .context("Use a running subagent task id.")?;
-        worker
-            .input
-            .try_send(task.to_owned())
-            .map_err(|e| match e {
-                mpsc::error::TrySendError::Full(_) => {
-                    anyhow::anyhow!("Guidance queue full. Wait before sending more.")
-                }
-                mpsc::error::TrySendError::Closed(_) => anyhow::anyhow!(
-                    "Subagent finished. Use start with resume set to its session ID."
-                ),
-            })?;
+        ensure!(
+            !self.handle.is_finished(),
+            "Subagent finished. Use start with resume set to its session ID."
+        );
+        worker.input.push(task)?;
         Ok(Output::data(
             json!({"id":id,"session":worker.session,"status":"queued"}),
         ))
@@ -177,6 +254,11 @@ impl Job {
         if let Some(worker) = &self.worker {
             output.data["session"] = json!(worker.session);
             output.data["session_log"] = json!(worker.log);
+            if worker.input.pending() {
+                output.data["guidance_error"] = json!(
+                    "Could not save all pending guidance. Check the child journal before resuming."
+                );
+            }
             if output.data["status"] == "error" {
                 output.data["hint"] =
                     json!("Use read with session to check partial effects before resuming.");
@@ -347,19 +429,13 @@ impl Host {
         if self.jobs.is_empty() {
             return Ok(Output::data(json!({"status":"idle"})));
         }
-        // Another wait in this same batch must not sleep on a message
-        // the first wait already reserved for the next model turn.
-        if self.guidance.is_some() {
-            return Ok(Output::data(json!({"status":"guidance"})));
-        }
         let ready = select_all(self.jobs.values_mut().map(|j| &mut j.handle));
         let (result, index, _) = tokio::select! {
             result = ready => result,
             _ = async { self.interaction.as_ref().unwrap().guided().await }, if self.interaction.is_some() => {
                 return Ok(Output::data(json!({"status":"guidance"})));
             }
-            Some(text) = async { self.inbox.as_mut()?.recv().await } => {
-                self.guidance = Some(text);
+            _ = async { self.inbox.as_ref().unwrap().guided().await }, if self.inbox.is_some() => {
                 return Ok(Output::data(json!({"status":"guidance"})));
             }
         };
@@ -534,16 +610,16 @@ impl Host {
             None => Session::open(&store, None, false, self.log.id.clone(), String::new())?,
         };
         let id = branch.task_id.clone();
-        let (tx, rx) = mpsc::channel(8);
+        let input = Rc::<Inbox>::default();
         let worker = Worker {
             session: log.id.clone(),
             log: log.log_path().to_owned(),
-            input: tx,
+            input: input.clone(),
             drained: Some(drained),
         };
         let mut host = Host::new(self.env.clone(), log, model, images);
         host.branch = Some(branch);
-        host.inbox = Some(rx);
+        host.inbox = Some(input);
         if resume.is_some() {
             host.recover()?;
         }
@@ -564,8 +640,10 @@ impl Host {
         };
         self.log
             .record_event("child_start", &description, details)?;
+        let run = ChildRun(host);
         let handle = tokio::task::spawn_local(async move {
-            Box::pin(host.drive(client, context, None))
+            let mut run = run;
+            Box::pin(run.0.drive(client, context, None))
                 .await
                 .map(Output::data)
         });

@@ -41,7 +41,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, watch};
 pub use voice::SpeechHistoryError;
 
 /// Runtime options for embedding. Executables and service addresses must come
@@ -275,8 +275,7 @@ struct Host {
     // Tasks launched during a foreground script are nested under its
     // control handle. A child host uses its own branch as usual.
     script_context: Option<run::Foreground>,
-    guidance: Option<String>,
-    inbox: Option<mpsc::Receiver<String>>,
+    inbox: Option<Rc<children::Inbox>>,
     images: bool,
     voice: bool,
     // An open microphone stream cannot accept a separate attachment
@@ -331,7 +330,6 @@ impl Host {
             output: None,
             jobs: BTreeMap::new(),
             script_context: None,
-            guidance: None,
             inbox: None,
             mcp: BTreeMap::new(),
             pages: Rc::default(),
@@ -564,6 +562,9 @@ impl Host {
                     for message in pending {
                         self.guidance_record(message)?;
                     }
+                    if let Some(inbox) = &self.inbox {
+                        inbox.record(&mut self.log, None)?;
+                    }
                     // A resumed worker needs the same cause its parent saw,
                     // without replaying a provider's untrusted response.
                     let cause = cyberhand_model_api::request_diagnostic(&e)
@@ -629,8 +630,7 @@ impl Host {
             Ok(value) => value,
             Err(error) => return self.reject(std::slice::from_ref(call), &tools::problem(&error)),
         };
-        let pending = self.inbox.as_ref().is_some_and(|rx| !rx.is_empty());
-        if self.guidance.is_some() || pending {
+        if self.inbox.as_ref().is_some_and(|inbox| inbox.pending()) {
             return self.reject(
                 std::slice::from_ref(call),
                 "Read the pending guidance before handoff.",
@@ -851,12 +851,8 @@ impl Runtime for Host {
     async fn updates(&mut self) -> Result<Vec<Record>> {
         let mut records = self.collect().await?;
         self.user_updates(&mut records).await?;
-        if let Some(rx) = &mut self.inbox {
-            while let Some(text) = self.guidance.take().or_else(|| rx.try_recv().ok()) {
-                let id = self.log.next_id();
-                self.log.record("guidance", &text)?;
-                records.push(Record::new(id, format!("Parent guidance: {text}")));
-            }
+        if let Some(inbox) = &self.inbox {
+            inbox.record(&mut self.log, Some(&mut records))?;
         }
         Ok(records)
     }
