@@ -40,6 +40,10 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub(super) fn requires_reader(&self) -> bool {
+        self.recording.is_some() || self.parts.iter().any(|p| !matches!(p, Fragment::Text(_)))
+    }
+
     // Read only after an explicit submission. A missing attachment must
     // fail the whole request, never silently turn into text-only input.
     pub(super) fn load(self) -> Result<Message> {
@@ -91,10 +95,10 @@ pub enum Signal {
     Activity(Arc<AtomicBool>),
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
-    Guidance(interaction::Guidance, Result<Message>),
+    SpokenGuidance(interaction::Guidance, Result<Message>),
     // A local draft has a recovery snapshot on the UI thread. Its
     // receipt must not clear the next draft or hide the editor again.
-    EditorLoaded(u64, Result<Message>),
+    EditorLoaded(u64, Result<Message>, Option<crate::remote::Receipt>),
     Finished(Result<serde_json::Value>),
 }
 
@@ -219,18 +223,25 @@ impl Engine {
             // Text is already resident and bounded by the editor. Commit
             // before returning to winit so even the very next keystroke
             // belongs to a fresh draft. Files and audio still load off UI.
-            if !voice && draft.parts.iter().all(|p| matches!(p, Fragment::Text(_))) {
+            if !draft.requires_reader() {
                 ticket.submit(draft.load()?)?;
                 self.submitting_voice = false;
                 return Ok(());
             }
+            // Editor and IPC attachments own snapshots in Outbox. Only
+            // an independent keyword-triggered recording reaches here.
+            // It must never freeze, clear or acknowledge an editor draft.
+            ensure!(voice, "missing guidance snapshot");
             let proxy = self.proxy()?;
             thread::Builder::new()
-                .name("guidance".into())
+                .name("spoken-guidance".into())
                 .spawn(move || {
-                    let _ =
-                        proxy.send_event(Event::Agent(id, Signal::Guidance(ticket, draft.load())));
+                    let _ = proxy.send_event(Event::Agent(
+                        id,
+                        Signal::SpokenGuidance(ticket, draft.load()),
+                    ));
                 })?;
+            return Ok(());
         } else {
             let proxy = self.proxy()?;
             ensure!(self.run.is_none(), "wait for the current request to finish");
@@ -588,14 +599,13 @@ impl App {
             ensure!(self.input().task == Task::Stopped, "nothing to send");
             parts.push(Fragment::Text(CONTINUE.into()));
         }
-        if action == Some(Action::Steer)
-            && (recording.is_some() || parts.iter().any(|p| !matches!(p, Fragment::Text(_))))
-        {
-            return self.stage_guidance(Draft { parts, recording });
+        let draft = Draft { parts, recording };
+        if action == Some(Action::Steer) && draft.requires_reader() {
+            return self.stage_guidance(draft, &mut None);
         }
         self.engine.submit(
             &self.controls,
-            Draft { parts, recording },
+            draft,
             if action == Some(Action::Steer) {
                 Submission::Steer
             } else {
@@ -663,6 +673,9 @@ impl App {
         }
         self.listener = None;
         self.engine.stop();
+        // A slow read cannot enter the stopped inbox. Retire its editor
+        // snapshot and receipt now, before the closing report or Continue.
+        self.retire_guidance();
         self.delivery = None;
         if let Some(view) = &mut self.preview {
             view.input.pause_recording();
@@ -875,6 +888,9 @@ impl App {
 
     pub fn agent_event(&mut self, events: &ActiveEventLoop, id: u64, signal: Signal) -> Result<()> {
         let Some(run) = self.engine.run.as_mut().filter(|r| r.id == id) else {
+            if let Signal::EditorLoaded(_, _, Some(reply)) = signal {
+                reply.reject("cancelled");
+            }
             return Ok(());
         };
         match signal {
@@ -957,29 +973,14 @@ impl App {
                     self.show(events)?;
                 }
             }
-            Signal::EditorLoaded(key, message) => self.editor_loaded(events, key, message)?,
-            Signal::Guidance(ticket, message) => {
-                // A late file read from the cancelled turn must not unlock
-                // an editor already committed to the next submission.
-                if self.engine.resume_after_stop.is_none() {
-                    self.engine.preparing = false;
-                }
+            Signal::EditorLoaded(key, message, reply) => {
+                self.editor_loaded(events, key, message, reply)?
+            }
+            Signal::SpokenGuidance(ticket, message) => {
                 if !run.stopping
-                    && !self
-                        .engine
-                        .remote_submission
-                        .as_ref()
-                        .is_some_and(crate::remote::Receipt::expired)
+                    && let Err(error) = message.and_then(|m| ticket.submit(m))
                 {
-                    match message.and_then(|m| ticket.submit(m)) {
-                        Ok(()) => self.admitted(events)?,
-                        Err(_) if self.engine.remote_submission.is_some() => {
-                            self.acknowledge_submission(Err("input_rejected"))
-                        }
-                        Err(error) => self.request_problem(events, error)?,
-                    }
-                } else {
-                    self.acknowledge_submission(Err("input_rejected"));
+                    self.request_problem(events, error)?;
                 }
             }
             Signal::Finished(result) => {

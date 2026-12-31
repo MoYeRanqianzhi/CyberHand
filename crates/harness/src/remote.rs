@@ -557,6 +557,26 @@ impl Receipt {
     pub(super) fn expired(&self) -> bool {
         self.answer.is_closed() || Instant::now() >= self.expires
     }
+
+    pub(super) fn reject(self, issue: &'static str) {
+        let _ = self.answer.send(error(issue));
+    }
+
+    // Never hand an admission ticket or response channel to the blocking
+    // reader. A cloud drive can hang long after the client disconnects.
+    // Cancelling this wait frees the queue position even when the OS
+    // cannot cancel the underlying read. The result is then discarded.
+    pub(super) async fn while_connected<T>(
+        &mut self,
+        load: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.answer.closed() => anyhow::bail!("submission cancelled"),
+            _ = tokio::time::sleep_until(self.expires.into()) => anyhow::bail!("submission expired"),
+            result = load => result,
+        }
+    }
 }
 
 // History traversal never blocks the winit event loop. Resolve the pin
@@ -824,7 +844,7 @@ impl App {
         id: &str,
         text: Option<String>,
         files: Vec<PathBuf>,
-        receipt: Receipt,
+        mut receipt: Receipt,
     ) {
         use runtime::{Draft, Fragment};
         let Some(run) = self
@@ -854,17 +874,17 @@ impl App {
             return;
         }
         let mut status = self.remote_status();
-        let deliver = move || {
-            let draft = Draft {
-                recording: None,
-                parts: text
-                    .into_iter()
-                    .map(Fragment::Text)
-                    .chain(files.into_iter().map(Fragment::File))
-                    .collect(),
-            };
-            let message = draft.load();
+        let draft = Draft {
+            recording: None,
+            parts: text
+                .into_iter()
+                .map(Fragment::Text)
+                .chain(files.into_iter().map(Fragment::File))
+                .collect(),
+        };
+        let deliver = move |message: Result<cyberhand::agent::Message>, receipt: Receipt| {
             if receipt.expired() {
+                receipt.reject("timeout");
                 return;
             }
             let result = message.and_then(|message| ticket.submit(message));
@@ -877,11 +897,24 @@ impl App {
             });
         };
         if io {
-            // The local IPC server bounds concurrent clients. Its shared
-            // blocking pool avoids a fresh OS thread per attached file.
-            worker.expect("checked file worker").spawn_blocking(deliver);
+            worker.expect("checked file worker").spawn(async move {
+                // Detached reads still consume capacity after a timeout.
+                // Bound those too, independently of the eight active pipes.
+                static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+                let message = receipt
+                    .while_connected(async move {
+                        let permit = READERS.acquire().await?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            draft.load()
+                        })
+                        .await?
+                    })
+                    .await;
+                deliver(message, receipt);
+            });
         } else {
-            deliver();
+            deliver(draft.load(), receipt);
         }
     }
 
@@ -892,6 +925,7 @@ impl App {
         draft: bool,
         steer: Option<String>,
         live_screen: bool,
+        receipt: &mut Option<Receipt>,
     ) -> Result<(), &'static str> {
         use runtime::{Draft, Fragment, Submission};
         let mode = match (steer.is_some(), live_screen) {
@@ -952,25 +986,33 @@ impl App {
         if !(1..=64).contains(&parts.len()) {
             return Err("invalid_input");
         }
+        let message = Draft {
+            parts,
+            recording: None,
+        };
+        if mode == Submission::Steer && message.requires_reader() {
+            // --draft --steer owns the same editing snapshot as Enter.
+            // Its later receipt must not claim another request's Continue.
+            return self
+                .stage_guidance(message, receipt)
+                .map_err(|_| "cannot_submit");
+        }
         self.engine
-            .submit(
-                &self.controls,
-                Draft {
-                    parts,
-                    recording: None,
-                },
-                mode,
-            )
+            .submit(&self.controls, message, mode)
             .map_err(|_| "cannot_submit")?;
         self.engine.preserve_draft = !draft;
         Ok(())
     }
 
+    pub(super) fn answer_submission(&self, reply: Receipt, result: Result<(), &'static str>) {
+        let _ = reply
+            .answer
+            .send(result.map_or_else(error, |_| self.remote_status()));
+    }
+
     pub(super) fn acknowledge_submission(&mut self, result: Result<(), &'static str>) {
         if let Some(reply) = self.engine.remote_submission.take() {
-            let _ = reply
-                .answer
-                .send(result.map_or_else(error, |_| self.remote_status()));
+            self.answer_submission(reply, result);
         }
     }
 
@@ -1289,18 +1331,21 @@ impl App {
                 steer,
                 live_screen,
             } => {
-                match self.submit_message(text, attach, draft, steer, live_screen) {
+                let mut reply = Some(Receipt { expires, answer });
+                match self.submit_message(text, attach, draft, steer, live_screen, &mut reply) {
                     // A successful spawn does not prove that attachments
                     // or model modalities passed validation. Acknowledge
                     // only when the agent has actually accepted the turn.
                     Ok(()) => {
-                        self.engine.remote_submission = Some(Receipt { expires, answer });
+                        self.engine.remote_submission = reply;
                         if !self.engine.preparing && self.admitted(events).is_err() {
                             self.acknowledge_submission(Err("window_unavailable"));
                         }
                     }
                     Err(reason) => {
-                        let _ = answer.send(error(reason));
+                        if let Some(reply) = reply {
+                            reply.reject(reason);
+                        }
                     }
                 }
                 return;
@@ -2102,6 +2147,48 @@ mod tests {
         );
         let large = public_result(json!({"message":"b".repeat(MAX_REPLY)}));
         assert_eq!(large["error"], "response_too_large");
+    }
+
+    #[tokio::test]
+    async fn abandoning_an_ipc_reader_drops_its_queue_slot_before_the_file_returns() {
+        for disconnect in [false, true] {
+            let (answer, client) = oneshot::channel();
+            let mut receipt = Receipt {
+                answer,
+                expires: Instant::now()
+                    + if disconnect {
+                        DEADLINE
+                    } else {
+                        Duration::from_millis(20)
+                    },
+            };
+            let (slot, released) = oneshot::channel::<()>();
+            let (allow_read, file) = oneshot::channel::<()>();
+            let (started, reading) = oneshot::channel();
+            let worker = tokio::spawn(async move {
+                // The detached reader outlives the expired request. A
+                // queued follow-up can run without releasing allow_read.
+                let read = tokio::spawn(async move {
+                    let _ = started.send(());
+                    file.await
+                });
+                let result = receipt.while_connected(async { Ok(read.await??) }).await;
+                drop(slot);
+                result
+            });
+            reading.await.unwrap();
+            if disconnect {
+                drop(client);
+            }
+            assert!(
+                timeout(Duration::from_secs(1), released)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(worker.await.unwrap().is_err());
+            allow_read.send(()).unwrap();
+        }
     }
 
     #[tokio::test]

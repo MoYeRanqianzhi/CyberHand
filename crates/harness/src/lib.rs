@@ -2182,7 +2182,7 @@ impl App {
             }
             Live(text) => {
                 if self
-                    .submit_message(Some(text), vec![], false, None, true)
+                    .submit_message(Some(text), vec![], false, None, true, &mut None)
                     .is_ok()
                 {
                     // A slash command can also live above an unrelated

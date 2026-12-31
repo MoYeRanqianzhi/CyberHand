@@ -2,9 +2,11 @@
 //! needs its final audio packet. Reserve their order before starting I/O.
 //! Keep an editable copy until admission, without freezing later input.
 use super::{Draft, Event, Message, Signal, interaction};
+use crate::remote::Receipt;
 use crate::{App, audio::Recorder, controls::InputProfile, input::Unsent, palette::Panel};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
+use tokio::sync::oneshot;
 use winit::event_loop::ActiveEventLoop;
 
 struct Backup {
@@ -14,11 +16,19 @@ struct Backup {
     bytes: usize,
 }
 
+struct Pending {
+    ticket: interaction::Guidance,
+    backup: Backup,
+    // Closing the request drops this sender. Do not keep a command-line
+    // caller waiting for a cancelled background read to return from the OS.
+    _cancel: oneshot::Sender<()>,
+}
+
 #[derive(Default)]
 pub(crate) struct Outbox {
     // IDs increase across turns. An old worker can finish long after a
     // forced stop or a change of pin. Neither can revive its reservation.
-    pending: BTreeMap<u64, (interaction::Guidance, Backup)>,
+    pending: BTreeMap<u64, Pending>,
     failed: BTreeMap<u64, Backup>,
     readers: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -48,7 +58,7 @@ impl Outbox {
         let held = self
             .pending
             .values()
-            .map(|(_, b)| b)
+            .map(|entry| &entry.backup)
             .chain(self.failed.values());
         ensure!(
             self.pending.len() + self.failed.len() < 32
@@ -161,7 +171,11 @@ mod tests {
 }
 
 impl App {
-    pub(super) fn stage_guidance(&mut self, draft: Draft) -> Result<()> {
+    pub(crate) fn stage_guidance(
+        &mut self,
+        draft: Draft,
+        reply: &mut Option<Receipt>,
+    ) -> Result<()> {
         let run = self.engine.run.as_ref().context("request ended")?;
         ensure!(
             run.admitted && !run.stopping && run.duplex.is_none(),
@@ -185,32 +199,62 @@ impl App {
         // Keep the reservation and recovery data on the event thread.
         // Losing the reader must resolve it just like a failed file open.
         // A single turn can accept further text while the reader waits.
-        let load = move || {
-            let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draft.load()))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("input reader stopped unexpectedly")));
-            let _ = proxy.send_event(Event::Agent(owner, Signal::EditorLoaded(key, message)));
-        };
+        let (cancel, cancelled) = oneshot::channel();
         if let Some(handle) = &self.engine.background {
-            // Reserve ordering independently of CPU and I/O concurrency.
-            // A burst of large files should not allocate 32 file buffers
-            // or compete with every model transport on the shared reactor.
+            // Keep the permit on the actual OS read. Dropping a caller's
+            // timeout detaches spawn_blocking but cannot interrupt its I/O.
             let readers = self
                 .outbox
                 .readers
                 .get_or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(2)))
                 .clone();
+            let mut reply = reply.take();
             handle.spawn(async move {
-                if let Ok(permit) = readers.acquire_owned().await {
+                let read = async move {
+                    let permit = readers.acquire_owned().await?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        load();
-                    });
-                }
+                        draft.load()
+                    })
+                    .await?
+                };
+                let message = tokio::select! {
+                    biased;
+                    _ = cancelled => {
+                        if let Some(reply) = reply { reply.reject("cancelled"); }
+                        return;
+                    }
+                    result = async {
+                        match &mut reply {
+                            Some(receipt) => receipt.while_connected(read).await,
+                            // A local file has no pipe deadline. Give slow
+                            // providers time to hydrate it, then free the
+                            // queue and keep the draft for manual recovery.
+                            None => tokio::time::timeout(Duration::from_secs(60), read)
+                                .await.context("attachment read timed out")?,
+                        }
+                    } => result,
+                };
+                let _ = proxy.send_event(Event::Agent(
+                    owner,
+                    Signal::EditorLoaded(key, message, reply),
+                ));
             });
         } else {
+            ensure!(reply.is_none(), "missing IPC runtime");
             thread::Builder::new()
                 .name("editor-guidance".into())
-                .spawn(load)?;
+                .spawn(move || {
+                    let message =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draft.load()))
+                            .unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("input reader stopped unexpectedly"))
+                            });
+                    let _ = proxy.send_event(Event::Agent(
+                        owner,
+                        Signal::EditorLoaded(key, message, None),
+                    ));
+                })?;
         }
         let voice = input.map(|profile| {
             // submit() has already paused the device. Keep the original
@@ -237,7 +281,14 @@ impl App {
             bytes,
             pin: self.controls.app.pinned_session.clone(),
         };
-        self.outbox.pending.insert(key, (ticket, backup));
+        self.outbox.pending.insert(
+            key,
+            Pending {
+                ticket,
+                backup,
+                _cancel: cancel,
+            },
+        );
         Ok(())
     }
 
@@ -246,26 +297,45 @@ impl App {
         events: &ActiveEventLoop,
         key: u64,
         message: Result<Message>,
+        reply: Option<Receipt>,
     ) -> Result<()> {
-        let Some((ticket, backup)) = self.outbox.pending.remove(&key) else {
+        let Some(Pending { ticket, backup, .. }) = self.outbox.pending.remove(&key) else {
+            if let Some(reply) = reply {
+                reply.reject("cancelled");
+            }
             return Ok(());
         };
-        if let Err(error) = message.and_then(|message| ticket.submit(message)) {
+        let expired = reply.as_ref().is_some_and(Receipt::expired);
+        let accepted = if expired {
+            drop(ticket);
+            Err(anyhow::anyhow!("submission expired"))
+        } else {
+            message.and_then(|message| ticket.submit(message))
+        };
+        if let Err(error) = accepted {
             self.outbox.failed.insert(key, backup);
             self.input_mut().disarm_next_take();
             // An editor the user has already moved on from must never
             // lose focus or be replaced by this older submission's error.
+            let remote = reply.is_some();
             if self.preview.is_some()
                 && self.outbox.failed[&key]
                     .editor
                     .can_auto_restore(self.input())
                 && self.try_restore(key)
             {
-                self.request_problem(events, error)?;
+                if !remote {
+                    self.request_problem(events, error)?;
+                }
             } else {
                 self.hint_unsent();
             }
             self.sync_tray();
+            if let Some(reply) = reply {
+                reply.reject(if expired { "timeout" } else { "input_rejected" });
+            }
+        } else if let Some(reply) = reply {
+            self.answer_submission(reply, Ok(()));
         }
         Ok(())
     }
@@ -280,7 +350,7 @@ impl App {
         }
         self.outbox
             .failed
-            .extend(pending.into_iter().map(|(key, (_, draft))| (key, draft)));
+            .extend(pending.into_iter().map(|(key, entry)| (key, entry.backup)));
         // Never overwrite a queued Continue. A cancelled file must not
         // hitch a ride on that new submission, even if the line is empty.
         self.hint_unsent();
