@@ -208,6 +208,8 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `deepseek-tts` | `tts` | 官方根地址追加 `/v1/tools/tts`，兼容网关追加 `/tools/tts` | 发送 `text`、`voice_id`，请求 PCM |
 | `elevenlabs-tts` | `tts` | `/v1/text-to-speech/{voice}/stream` | 音色用 ID，发送 `text`、`model_id`，请求 `pcm_24000` |
 
+`openai-completions` 按 `delta.tool_calls[].index` 合并流式工具调用。首帧的 `arguments` 可以为空字符串，后续帧只需发送索引和参数片段。中间帧的 `finish_reason` 可以是 `null`、空字符串或省略。流中省略 `type` 时，仍须提供完整的调用 ID、函数名和 JSON 对象参数。只有收到 `finish_reason: "tool_calls"` 和 `[DONE]`，并通过整批校验后，CyberHand 才会执行工具。
+
 `base_url` 的填法因协议而异：
 
 - **OpenAI 兼容协议**　保留服务要求的版本前缀，例如 `http://127.0.0.1:8000/v1`。
