@@ -3,7 +3,7 @@
 //! carries a monotonically increasing request number.
 use crate::{
     audio::{Recording, Spoken},
-    controls::{AppSettings, Controls, ReloadRequired},
+    controls::{AppSettings, Controls, InputProfile, ReloadRequired},
     tray::Event,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -104,6 +104,9 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
+    // The picker can change during file admission. Never infer the route
+    // that received the request from the selected model at reply time.
+    input: InputProfile,
     // These switches determine the task deadline and prompt. Unlike the
     // ordinary effort, changing them halfway through one run would reset
     // its budget or silently change instructions for existing children.
@@ -218,6 +221,10 @@ impl Engine {
         if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
+            ensure!(
+                !voice || controls.same_recording_destination(&run.input),
+                "recording model changed"
+            );
             let id = run.id;
             let ticket = run.control.prepare_guidance()?;
             // Text is already resident and bounded by the editor. Commit
@@ -256,6 +263,7 @@ impl Engine {
                 None
             }
             .unwrap_or_else(|| controls.chosen_input());
+            let input = profile.clone();
             let model = profile.model;
             let loaded = profile.loaded;
             let user_voice_destination = profile.user_voice;
@@ -386,6 +394,7 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                input,
                 ultrahand,
                 persistent,
                 live_screen,
@@ -803,6 +812,12 @@ impl App {
             } else if detail.contains("32 MiB") || detail.contains("64 parts") {
                 c.tr("输入上限为 64 段、32 MiB", "Limit of 64 parts and 32 MiB")
                     .to_owned()
+            } else if detail == "recording model changed" {
+                c.tr(
+                    "录音已保留，请切回原录音模型",
+                    "Recording kept. Return to the original model",
+                )
+                .to_owned()
             } else if detail == "too many pending drafts" {
                 c.tr(
                     "待发内容较多，草稿已保留。用 /unsent 取回未发输入",
@@ -854,6 +869,12 @@ impl App {
         self.set_task(Task::Running);
         self.acknowledge_submission(Ok(()));
         Ok(())
+    }
+
+    fn may_rearm(&self, pin: Option<&str>, origin: &InputProfile) -> bool {
+        pin.is_some()
+            && self.controls.app.pinned_session.as_deref() == pin
+            && self.controls.same_recording_destination(origin)
     }
 
     // Use ordinary recording controls, including explicit submission.
@@ -923,6 +944,17 @@ impl App {
                     let _ = accept.send(Err(anyhow!("submission expired")));
                     return Ok(());
                 }
+                let destination = run.input.clone();
+                // A voice draft parked behind a text turn is still private
+                // to its original model. Check storage before admission but
+                // do not disturb the editor if the worker is cancelled.
+                let parked = match self.suspended_voice_for(&destination) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = accept.send(Err(error));
+                        return Ok(());
+                    }
+                };
                 let current = &self.controls.app.pinned_session;
                 if current.is_none() {
                     let save = cyberhand_config::home().and_then(|home| {
@@ -947,8 +979,11 @@ impl App {
                     return Ok(());
                 }
                 self.delivery = None;
-                run.admitted = true;
+                self.engine.run.as_mut().unwrap().admitted = true;
                 self.engine.last_result = None;
+                if let Some(parked) = parked {
+                    self.shelve_recording(parked, destination);
+                }
                 self.admitted(events)?;
             }
             Signal::Interaction(interaction::Event::Present(presentation)) => {
@@ -1021,6 +1056,8 @@ impl App {
                         serde_json::json!({"status":"error","completed":false}),
                     ));
                 }
+                let recording_grant = can_record
+                    .then(|| (self.controls.app.pinned_session.clone(), run.input.clone()));
                 self.engine.run = None;
                 // Stopping does not wait for cloud files. Detach all
                 // unaccepted snapshots now so late jobs cannot send to
@@ -1090,9 +1127,14 @@ impl App {
                         self.context.last = Some(CompactionState::Failed);
                     }
                 }
-                if next_take {
+                if next_take && let Some((pin, origin)) = recording_grant {
                     self.release_profile();
-                    self.record_next_turn(events)?;
+                    // A deferred reload may have repinned or replaced a
+                    // deployment. The old turn cannot authorize capture in
+                    // that conversation or a live upload to the new service.
+                    if self.may_rearm(pin.as_deref(), &origin) {
+                        self.record_next_turn(events)?;
+                    }
                 }
             }
         }
@@ -1103,6 +1145,37 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_capture_expires_on_pin_or_destination_change_but_not_effort() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let pin = "6b3ebc54-6a91-4d28-98df-ee938d3d122e";
+        let install = |port| {
+            std::fs::write(home.path().join("models.json"), serde_json::json!({
+            "providers":{"local":{"base_url":format!("http://127.0.0.1:{port}/v1"), "models":[
+                {"id":"voice","input":["text","audio"],"efforts":["low","high"]}
+            ]}}
+        }).to_string())
+        };
+        install(11111)?;
+        std::fs::write(home.path().join("app.json"), r#"{"model":"local/voice"}"#)?;
+        let mut app = App::default();
+        app.controls.load(home.path())?;
+        app.controls.app.pinned_session = Some(pin.into());
+        let grant = app.controls.chosen_input();
+        app.controls.select(
+            &Setting::Effort("local/voice".into(), Some("high".into())),
+            None,
+        )?;
+        assert!(app.may_rearm(Some(pin), &grant));
+        assert!(!app.may_rearm(None, &grant));
+        assert!(!app.may_rearm(Some("another"), &grant));
+        install(22222)?;
+        app.controls.load(home.path())?;
+        app.controls.app.pinned_session = Some(pin.into());
+        assert!(!app.may_rearm(Some(pin), &grant));
+        Ok(())
+    }
 
     #[test]
     fn spoken_instruction_and_attachments_keep_distinct_roles() -> Result<()> {

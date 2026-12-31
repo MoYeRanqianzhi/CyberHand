@@ -1082,6 +1082,21 @@ impl Input {
         }
     }
 
+    // When a typed turn starts on another model, only the suspended
+    // native take belongs to the old route. Its caption and files are
+    // already part of the typed turn, so recovering it must not resend them.
+    pub(super) fn parked_take(&self) -> Option<Unsent> {
+        if self.voice != Voice::Native {
+            return None;
+        }
+        Some(Unsent {
+            text: None,
+            files: Vec::new(),
+            voice: Some((self.parked_seconds?, false)),
+            next_id: self.next_id,
+        })
+    }
+
     pub(super) fn unsent(&self) -> Unsent {
         Unsent {
             text: (!self.native())

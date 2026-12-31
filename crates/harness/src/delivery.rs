@@ -2402,7 +2402,9 @@ mod tests {
                 serde_json::json!({
                     "providers":{"local":{"base_url":"http://127.0.0.1:9/v1","models":[
                         {"id":"a","efforts":["high"]},{"id":"b","efforts":["low"]},
-                        {"id":"empty"}
+                        {"id":"empty"},
+                        {"id":"voice-a","input":["text","audio"]},
+                        {"id":"voice-b","input":["text","audio"]}
                     ]}}
                 })
                 .to_string(),
@@ -2447,6 +2449,34 @@ mod tests {
             assert_eq!(app.input().value(), "/effort low");
             assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
 
+            // Restore a suspended take on its own profile without sending
+            // it through a later typed request or duplicating its caption.
+            app.change_profile(select("voice-a"))?;
+            let v = app.preview.as_mut().unwrap();
+            v.input.place(0, false);
+            v.input.place(v.input.value().len(), true);
+            v.input.replace("typed turn");
+            assert!(v.input.begin_speech());
+            v.input.set_voice_seconds(13);
+            assert!(v.input.toggle_voice());
+            app.change_profile(select("voice-b"))?;
+            let next = app.controls.chosen_input();
+            let take = app.suspended_voice_for(&next)?.expect("suspended take");
+            app.shelve_recording(take, next);
+            assert_eq!(app.input().value(), "typed turn");
+            assert_eq!(app.input().device_state(), State::Off);
+            assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
+            app.input_mut().activate(false);
+            app.input_mut().task = crate::input::Task::Idle;
+            app.release_profile();
+            app.change_profile(select("voice-a"))?;
+            app.preview.as_mut().unwrap().panel = Panel::default();
+            app.restore_unsent().unwrap();
+            assert_eq!(app.input().value(), "");
+            assert_eq!(app.input().voice_seconds(), Some(13));
+            assert_eq!(app.input().device_state(), State::Paused);
+            app.input_mut().discard_recording();
+            app.change_profile(select("a"))?;
             crate::messages::open_test_history(&mut app, events, &home.path().join("agent"))?;
             app.execute(events, Command::Key(Shortcut::HideAll))?;
             assert!(!app.show_visible());

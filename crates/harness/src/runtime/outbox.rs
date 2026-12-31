@@ -171,6 +171,58 @@ mod tests {
 }
 
 impl App {
+    // A text submission may deliberately use a new model while an earlier
+    // voice take is parked behind the editor. Transfer that take to the
+    // existing recovery queue only when the new task actually owns the pin.
+    pub(crate) fn suspended_voice_for(&self, next: &InputProfile) -> Result<Option<Unsent>> {
+        let Some(take) = self.input().parked_take() else {
+            return Ok(None);
+        };
+        if self.controls.same_recording_destination(next) {
+            return Ok(None);
+        }
+        ensure!(
+            self.preview.is_some() || self.resources.is_some(),
+            "missing parked recorder"
+        );
+        self.outbox.capacity(20 << 20)?;
+        Ok(Some(take))
+    }
+
+    pub(crate) fn shelve_recording(&mut self, editor: Unsent, next: InputProfile) {
+        let original = self
+            .controls
+            .bound_input
+            .replace(next)
+            .unwrap_or_else(|| self.controls.chosen_input());
+        let recorder = match &mut self.preview {
+            Some(v) => &mut v.recorder,
+            None => {
+                &mut self
+                    .resources
+                    .as_mut()
+                    .expect("checked parked recorder")
+                    .recorder
+            }
+        };
+        let take = std::mem::take(recorder);
+        recorder.configure(&self.controls, self.engine.sharing_desktop());
+        self.engine.sequence += 1;
+        self.outbox.failed.insert(
+            self.engine.sequence,
+            Backup {
+                pin: self.controls.app.pinned_session.clone(),
+                editor,
+                voice: Some((Box::new(take), original)),
+                bytes: 20 << 20,
+            },
+        );
+        let voice = self.controls.voice();
+        self.input_mut().discard_recording();
+        self.input_mut().set_voice(voice);
+        self.hint_unsent();
+    }
+
     pub(crate) fn stage_guidance(
         &mut self,
         draft: Draft,
@@ -183,6 +235,10 @@ impl App {
         );
         let owner = run.id;
         let voice = draft.recording.is_some();
+        ensure!(
+            !voice || self.controls.same_recording_destination(&run.input),
+            "recording model changed"
+        );
         let bytes = self.input().attached_bytes() + if voice { 20 << 20 } else { 0 };
         self.outbox.capacity(bytes)?;
         let ticket = run.control.prepare_guidance()?;
