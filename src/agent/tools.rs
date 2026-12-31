@@ -205,7 +205,7 @@ impl super::prompt::Setup<'_> {
         let mut target = json!({
             "pointer_id":{
                 "type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$","default":"main",
-                "description":"Stable ID for one desktop history, control references and cursor color. Reuse it for snapshot and ref actions. Distinct IDs and window_id values allow concurrent accessibility work. Use cursor_name for display. All coordinate actions share one system pointer."
+                "description":"Stable ID for one desktop history, control references and cursor color. Reuse it for snapshot and ref actions. To run accessibility actions concurrently, use different pointer_id values and target different windows by window_id. Use cursor_name to change the visible label. All coordinate actions share one system pointer."
             },
             "display":{
                 "type":"string","minLength":1,
