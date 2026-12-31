@@ -237,8 +237,15 @@ Without a pin the current Harness instance keeps a separate temporary drawing."
         #[arg(long, requires = "keys")]
         temporary: bool,
     },
-    /// List recent main conversation IDs without prompts or file names.
-    Sessions,
+    /// List recent main conversation IDs.
+    Sessions {
+        /// Include a map of display titles, which can contain personal information.
+        #[arg(long)]
+        #[serde(default)]
+        titles: bool,
+    },
+    /// Set the current conversation's title without sending a model message.
+    Rename { title: String },
     /// Browse cards and speech. Only the pinned conversation is read by default.
     Messages {
         #[arg(value_name = "ID")]
@@ -538,12 +545,20 @@ pub struct Request {
 
 // History traversal never blocks the winit event loop. Resolve the pin
 // from its receipt rather than the file, which may have un-reloaded edits.
-fn history(home: &Path, mut response: Value, sessions: bool) -> Result<Value> {
-    if sessions {
-        let ids: Vec<_> = Session::recent(&home.join("agent"), 64)?
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
+fn history(home: &Path, mut response: Value, sessions: Option<bool>) -> Result<Value> {
+    if let Some(titles) = sessions {
+        let recent = Session::recent(&home.join("agent"), 64)?;
+        // Preserve the ID array and keep display text out of ordinary
+        // machine-readable status checks unless explicitly requested.
+        if titles {
+            response["session_titles"] = Value::Object(
+                recent
+                    .iter()
+                    .map(|s| (s.id.clone(), json!(s.title)))
+                    .collect(),
+            );
+        }
+        let ids: Vec<_> = recent.into_iter().map(|s| s.id).collect();
         response["sessions"] = json!(ids);
     } else if let Some(pin) = response["pinned_session"].as_str() {
         let summary = Summary::read(home, pin)?;
@@ -570,7 +585,10 @@ async fn dispatch(
         } => Some((session.take(), display.take(), std::mem::take(action))),
         _ => None,
     };
-    let sessions = operation == Operation::Sessions;
+    let sessions = match operation {
+        Operation::Sessions { titles } => Some(titles),
+        _ => None,
+    };
     let context = operation == Operation::Context;
     let messages = match &operation {
         Operation::Messages {
@@ -661,7 +679,8 @@ async fn dispatch(
                 .collect(),
         );
     }
-    if response["status"] == "ok" && (sessions || context && response["active"] == false) {
+    if response["status"] == "ok" && (sessions.is_some() || context && response["active"] == false)
+    {
         let home = home.to_owned();
         return Ok(
             tokio::task::spawn_blocking(move || history(&home, response, sessions))
@@ -1279,7 +1298,16 @@ impl App {
                     return error(code);
                 }
             }
-            Status | Sessions => return self.remote_status(),
+            Status | Sessions { .. } => return self.remote_status(),
+            Rename { title } => {
+                if cyberhand_computer_use::session::title::manual_title(&title).is_err() {
+                    return error("invalid_title");
+                }
+                let Ok(name) = self.rename_session(&title) else {
+                    return error("session_unavailable");
+                };
+                return json!({"status":"ok","pinned_session":self.controls.app.pinned_session,"title":name});
+            }
             Annotate { .. } => {
                 let id = self
                     .controls

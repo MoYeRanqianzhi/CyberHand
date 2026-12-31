@@ -38,7 +38,8 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |
-| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one |
+| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map |
+| `rename "Quarterly budget"` | Rename the pinned conversation without sending a model message. The pin stays unchanged |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
@@ -59,6 +60,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
+| `/rename New title` | Set a one-line title of up to 80 characters, even during a task |
 | `/settings`, `/shortcuts`, `/mic` | Open [settings](settings.md), jump to **Keyboard shortcuts** or choose a microphone |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |

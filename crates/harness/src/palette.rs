@@ -407,6 +407,35 @@ impl Panel {
         let (name, arg) = query
             .split_once(char::is_whitespace)
             .map_or((query, ""), |(name, arg)| (name, arg.trim()));
+        // Keep capitalization and spaces. Invalid input must stay editable,
+        // never become a fuzzy match for another command or a model turn.
+        if name == "rename" {
+            let (hint, command) = if c.app.pinned_session.is_none() {
+                (c.tr("请先新建或固定会话", "Pin a conversation first"), None)
+            } else if arg.is_empty() {
+                (c.tr("输入新标题", "Enter a new title"), Some(String::new()))
+            } else if let Ok(title) = cyberhand_computer_use::session::title::manual_title(arg) {
+                (
+                    c.tr("Enter 重命名当前会话", "Enter to rename this conversation"),
+                    Some(title),
+                )
+            } else {
+                (
+                    c.tr(
+                        "标题限一行，最多 80 个字符",
+                        "Use one line of up to 80 characters",
+                    ),
+                    None,
+                )
+            };
+            let rows = command
+                .into_iter()
+                .map(|title| Item::new(format!("/{query}"), Command::Rename(title)))
+                .collect();
+            let mut panel = Self::choices(hint, rows);
+            panel.source = Some(query.into());
+            return panel;
+        }
         // A bare mode command toggles the current choice. Explicit on/off
         // is idempotent for pasted commands. An incomplete argument must
         // never fall through to a fuzzy match for an unrelated action.
@@ -1740,6 +1769,20 @@ mod tests {
         assert_eq!(p("stop").accept(), Some(Command::Stop));
         assert_eq!(p("unknown").accept(), None);
         assert_eq!(p("effort high").accept(), None);
+    }
+
+    #[test]
+    fn rename_requires_a_pin_and_keeps_the_typed_title_during_a_task() {
+        let mut c = Controls::default();
+        let query = |c: &Controls, s| Panel::query(c, Task::Running, s).accept();
+        assert_eq!(query(&c, "rename Part Two"), None);
+        c.app.pinned_session = Some("606fe343-d040-4b2c-92d6-7d7601ae5cb1".into());
+        assert_eq!(query(&c, "rename"), Some(Command::Rename(String::new())));
+        assert_eq!(
+            query(&c, "rename Part Two 预算"),
+            Some(Command::Rename("Part Two 预算".into()))
+        );
+        assert_eq!(query(&c, &format!("rename {}", "a".repeat(81))), None);
     }
 
     #[test]

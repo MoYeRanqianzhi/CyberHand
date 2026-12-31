@@ -260,6 +260,7 @@ pub enum Command {
     Continue,
     New,
     Sessions,
+    Rename(String),
     Pin(String),
     Quit,
     ConfirmExit,
@@ -1264,6 +1265,15 @@ impl Controls {
                     Live(String::new()),
                 ));
             }
+        }
+        // Renaming only writes presentation metadata. It is safe even
+        // while this session's journal is open in the agent worker.
+        if self.app.pinned_session.is_some() {
+            items.push((
+                "rename",
+                self.tr("重命名当前会话", "Rename conversation"),
+                Rename(String::new()),
+            ));
         }
         if self.can_switch_session(task) {
             items.extend([

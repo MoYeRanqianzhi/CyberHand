@@ -625,6 +625,10 @@ impl Preview {
                 self.pick_path(path, folder);
                 return;
             }
+            if matches!(&cmd, Command::Rename(title) if title.is_empty()) {
+                self.set_query("/rename ");
+                return;
+            }
             if let Command::Live(text) = &cmd {
                 // Keep the instruction editable until the worker accepts
                 // it. A menu choice alone only fills in the command name.
@@ -2340,6 +2344,15 @@ impl App {
             }
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
+            Rename(title) => {
+                let message = match self.rename_session(&title) {
+                    Ok(name) => format!("{}  {name}", c.tr("已重命名", "Renamed")),
+                    Err(_) => c
+                        .tr("无法保存会话标题", "Could not save the conversation title")
+                        .into(),
+                };
+                self.panel(events, Panel::notice(message))?;
+            }
             New | Sessions | Pin(_) if self.engine.run.is_some() => {
                 self.panel(
                     events,
@@ -2529,6 +2542,22 @@ impl App {
             Continue => {}
         }
         Ok(())
+    }
+
+    // Both entry points name the live pin, never the last modified journal.
+    // In particular this must not reset the context cache or clear a draft.
+    fn rename_session(&self, title: &str) -> Result<String> {
+        let id = self
+            .controls
+            .app
+            .pinned_session
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("No pinned conversation"))?;
+        cyberhand_computer_use::session::title::rename(
+            &cyberhand_config::home()?.join("agent"),
+            id,
+            title,
+        )
     }
 
     // IPC and the editor must invalidate the same session state. Leave

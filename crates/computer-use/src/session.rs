@@ -17,6 +17,7 @@ use std::{
 use uuid::Uuid;
 
 mod payload;
+pub mod title;
 pub use payload::{Payload, read_metadata};
 
 const LOG_VERSION: u32 = 2;
@@ -678,6 +679,8 @@ pub fn directory() -> Result<String> {
 pub struct Summary {
     pub id: String,
     pub first_request: Option<String>,
+    /// A saved name or the first request's short local subject.
+    pub title: Option<String>,
 }
 
 impl Session {
@@ -747,6 +750,14 @@ impl Session {
     /// Check a particular journal in the selected store. Do not follow file
     /// links or use a session ID from a different journal's header.
     pub fn summary(home: &Path, id: &str) -> Result<Summary> {
+        let mut preview = Self::preview(home, id)?;
+        if let Ok(Some(name)) = title::lookup(home, id) {
+            preview.title = Some(name);
+        }
+        Ok(preview)
+    }
+
+    fn preview(home: &Path, id: &str) -> Result<Summary> {
         ensure!(valid(id), "invalid CyberHand session ID");
         let path = home.join("sessions").join(format!("{id}.jsonl"));
         let file = read_private_file(&path)?;
@@ -768,6 +779,7 @@ impl Session {
             .map(|entry| entry.text.chars().take(140).collect());
         Ok(Summary {
             id: meta.session,
+            title: first_request.as_deref().and_then(title::local_title),
             first_request,
         })
     }
@@ -790,11 +802,14 @@ impl Session {
                 break;
             };
             if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl"))
-                && let Ok(summary) = Self::summary(home, id)
+                && let Ok(summary) = Self::preview(home, id)
             {
                 sessions.push(summary);
             }
         }
+        // One index pass for all selected sessions, independent of the
+        // number of old journals and of any attached recordings.
+        title::apply(home, &mut sessions);
         Ok(sessions)
     }
 

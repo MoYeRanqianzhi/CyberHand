@@ -88,11 +88,18 @@ impl Controls {
             .into_iter()
             .map(|s| {
                 let checked = Some(&s.id) == self.app.pinned_session.as_ref();
-                let label = s
-                    .first_request
-                    .map(|text| clean(&text))
-                    .filter(|text| !text.trim().is_empty())
-                    .unwrap_or_else(|| self.tr("新会话", "New conversation").into());
+                // A recording placeholder or a private request is not a
+                // useful subject. Distinguish these from an unused /new.
+                let label = s.title.unwrap_or_else(|| {
+                    match s.first_request.as_deref() {
+                        None => self.tr("新会话", "New conversation"),
+                        Some(t) if t.starts_with("[Spoken user instruction]") => {
+                            self.tr("语音会话", "Voice conversation")
+                        }
+                        Some(_) => self.tr("未命名会话", "Untitled conversation"),
+                    }
+                    .into()
+                });
                 Item::choice(label, s.id[..8].to_owned(), Command::Pin(s.id), checked)
             })
             .collect::<Vec<_>>();
