@@ -9,6 +9,7 @@
 - [Cargo in nested worktrees](memory/cargo-worktrees.md) -- Compare the resolved release flags before attributing a rebuild or link difference to a code change.
 - [Pre-release formats](memory/pre-release-formats.md) -- Earlier development builds do not require compatibility readers before the first release.
 - [宣传片发布](memory/promo-video.md) -- 保留本仓库的 `promo-video` 和 `promo-film` 分支，后续只发标签，成片放在 Release 附件里。
+- [双语安装教程](memory/tutorial-video.md) -- 用随工程保存的原生画面和配音重建。修改首条消息后，先让模型单独调用 `show`，再重拍回复卡。
 - [Documentation couplings](memory/documentation-couplings.md) -- Release notes link two README headings and CI builds the core README's Rust example. Docs rules live in docs/CONTRIBUTING.md.
 - [Skill language](memory/skill-language.md) -- All CyberHand skills use English, including built-in and generated skills.
 - [AI disclosure](memory/ai-disclosure.md) -- Disclose the model and agent tool in the pull request description, not with an `Assisted-by` commit trailer.
