@@ -1155,6 +1155,70 @@ async fn harness_workflow_exception_drains_siblings_but_not_other_groups() -> Re
 }
 
 #[tokio::test]
+#[ignore = "requires the active desktop for a read-only coordinate lease"]
+async fn a_workflow_question_holds_child_desktop_calls_and_restores_script_activity() -> Result<()>
+{
+    use cyberhand::agent::interaction::{Answer, Event, Interaction};
+    let peer = Peer::new().await?;
+    peer.write(
+        "config.json",
+        json!({"agent":{"model":"local/main"},"cursor":{"enabled":false}}),
+    )?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(false, move |event| {
+        match event {
+            Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
+            other => tx.send(other).unwrap(),
+        }
+        Ok(())
+    });
+    let run = peer.harness_request(ui)?;
+    let model = async {
+        let source = r#"
+            const worker = workflow(async w => await w.agent({task:"hold-desktop"}))
+            const decision = await tools.show({text:"choose", wait_for_reply:true})
+            await worker.wait()
+            return decision.answer
+        "#;
+        peer.request()
+            .await?
+            .calls(&[("run", json!({"code":source}))])
+            .await?;
+        let worker = peer.request().await?;
+        let Some(Event::Present(display)) = events.recv().await else {
+            panic!("expected a question")
+        };
+        assert_eq!(control.activity().summary, "Awaiting reply");
+        // An empty wait uses the real coordinate lease but never moves the
+        // system pointer. A caller must not acquire it behind the question.
+        worker
+            .calls(&[("computer_use", json!({"actions":[{"type":"wait","ms":0}]}))])
+            .await?;
+        while !control.tasks().iter().any(|t| t.tool == "computer_use") {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            timeout(Duration::from_millis(100), peer.request())
+                .await
+                .is_err()
+        );
+        assert!(display.reply.send(Ok(Answer::Text("yes".into()))).is_ok());
+        let child = peer.request().await?;
+        assert_eq!(child.last()?["status"], "ok", "{}", child.last()?);
+        assert_eq!(control.activity().summary, "Running script");
+        child.handoff("done").await?;
+        let parent = peer.request().await?;
+        assert_eq!(parent.last()?["result"], "yes");
+        parent.handoff("ok").await
+    };
+    timeout(Duration::from_secs(12), async {
+        tokio::try_join!(run, model)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
 async fn harness_workflow_stop_revokes_a_pending_question_and_keeps_the_request() -> Result<()> {
     use cyberhand::agent::interaction::{Answer, Event, Interaction};

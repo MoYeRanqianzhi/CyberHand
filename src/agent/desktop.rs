@@ -20,8 +20,9 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot};
 
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
@@ -217,19 +218,29 @@ impl Claim {
 pub(super) struct Queue {
     claims: RefCell<Vec<Rc<Claim>>>,
     changed: Notify,
+    // A presentation takes the writer side after any in-flight batches
+    // have returned their pointer. Independent desktop readers still run
+    // together. Tokio's fair queue fences later batches behind the user.
+    foreground: Arc<RwLock<()>>,
 }
 
 struct Reservation {
     queue: Rc<Queue>,
     claim: Rc<Claim>,
+    permit: RefCell<Option<tokio::sync::OwnedRwLockReadGuard<()>>>,
 }
 
 impl Queue {
+    pub(super) async fn hand_to_user(&self) -> OwnedRwLockWriteGuard<()> {
+        self.foreground.clone().write_owned().await
+    }
+
     fn reserve(self: &Rc<Self>, claim: Claim) -> Reservation {
         let claim = Rc::new(claim);
         self.claims.borrow_mut().push(claim.clone());
         Reservation {
             queue: self.clone(),
+            permit: RefCell::default(),
             claim,
         }
     }
@@ -247,6 +258,12 @@ impl Reservation {
         {
             self.queue.changed.notified().await;
         }
+        // Wait for competing jobs before taking the permit. Otherwise
+        // a queue of commands on one pointer could delay the question
+        // until the entire backlog had executed. A delegated exec may
+        // issue Focus later even when it starts with an observation.
+        let permit = self.queue.foreground.clone().read_owned().await;
+        self.permit.replace(Some(permit));
     }
 }
 
@@ -783,6 +800,35 @@ mod tests {
             window: window.map(str::to_owned),
             focus: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_question_drains_only_active_batches_and_holds_every_new_pointer() {
+        let queue = Rc::new(Queue::default());
+        let active = queue.reserve(claim("child", None));
+        active.acquire().await;
+        let queued = queue.reserve(claim("next", None));
+        let mut next = Box::pin(queued.acquire());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        let mut user = Box::pin(queue.hand_to_user());
+        assert!(futures_util::poll!(&mut user).is_pending());
+        let semantic = queue.reserve(claim("other", Some("separate")));
+        let mut later = Box::pin(semantic.acquire());
+        assert!(futures_util::poll!(&mut later).is_pending());
+        drop(active);
+        let guard = user.await;
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert!(futures_util::poll!(&mut later).is_pending());
+        drop(guard);
+        next.await;
+        later.await;
+        // Abandoning a question before it can open must not strand the
+        // next caller, even if the old batches are still in progress.
+        let mut cancelled = Box::pin(queue.hand_to_user());
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        let free = queue.reserve(claim("free", Some("window")));
+        assert!(futures_util::poll!(Box::pin(free.acquire())).is_ready());
     }
 
     #[tokio::test]

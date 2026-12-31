@@ -30,6 +30,7 @@ struct Display {
     // presentation data when a real desktop lease is about to be opened.
     pointers: BTreeMap<String, Pointer>,
     chinese: bool,
+    question: Option<Phase>,
     manual: bool,
     abort: Option<AbortHandle>,
 }
@@ -44,6 +45,7 @@ pub(crate) enum Phase {
     Thinking,
     Compacting,
     Retrying,
+    YieldingDesktop,
     WaitingForReply,
     Finishing,
     Live,
@@ -57,6 +59,7 @@ impl Phase {
             Self::Thinking => ("正在思考", "Thinking"),
             Self::Compacting => ("正在压缩上下文", "Compacting context"),
             Self::Retrying => ("正在重试请求", "Retrying request"),
+            Self::YieldingDesktop => ("正在交还桌面", "Releasing desktop"),
             Self::WaitingForReply => ("等待回答", "Awaiting reply"),
             Self::Finishing => ("正在整理结果", "Finishing"),
             Self::Live => ("实时连接中", "Live session"),
@@ -67,6 +70,22 @@ impl Phase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_restores_the_script_phase_even_after_cancellation() {
+        let live = Live::default();
+        live.tool("run");
+        let prompt = live.yielding_desktop();
+        assert_eq!(live.snapshot().summary, "Releasing desktop");
+        prompt.visible();
+        assert_eq!(live.snapshot().summary, "Awaiting reply");
+        drop(prompt);
+        assert_eq!(live.snapshot().summary, "Running script");
+        let prompt = live.yielding_desktop();
+        live.phase(Phase::Finishing);
+        drop(prompt);
+        assert_eq!(live.snapshot().summary, "Finishing");
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -208,9 +227,43 @@ struct Shared {
 #[derive(Clone, Default)]
 pub(crate) struct Live(Arc<Shared>);
 
+/// A question temporarily covers the activity of the calling tool. A
+/// script can keep running after a reply, or abandon the question without
+/// starting another inference. Drop restores the underlying activity on
+/// all those paths, even when no later tool updates it.
+pub(crate) struct QuestionStatus(Live);
+
+impl QuestionStatus {
+    pub fn visible(&self) {
+        self.0.question(Some(Phase::WaitingForReply));
+    }
+}
+
+impl Drop for QuestionStatus {
+    fn drop(&mut self) {
+        self.0.question(None);
+    }
+}
+
 impl Live {
     pub fn snapshot(&self) -> Activity {
-        self.0.display.lock().unwrap().activity.clone()
+        let display = self.0.display.lock().unwrap();
+        let mut output = display.activity.clone();
+        if let Some(phase) = display.question {
+            let (zh, en) = phase.label();
+            output.summary = if display.chinese { zh } else { en }.into();
+        }
+        output
+    }
+
+    fn question(&self, phase: Option<Phase>) {
+        self.0.display.lock().unwrap().question = phase;
+        self.notify();
+    }
+
+    pub fn yielding_desktop(&self) -> QuestionStatus {
+        self.question(Some(Phase::YieldingDesktop));
+        QuestionStatus(self.clone())
     }
 
     pub fn listen(&self, changed: impl Fn() + Send + Sync + 'static) {

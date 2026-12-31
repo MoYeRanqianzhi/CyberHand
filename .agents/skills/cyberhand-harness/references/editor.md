@@ -125,7 +125,7 @@ On X11, direct file selection requires the active view to offer local file URIs 
 
 Files are read for submission in draft order. If any file moved or became unreadable, the message stays unsent. Restore or replace the missing item before sending the draft again. Submitting a cloud placeholder can make the OS download it.
 
-Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Use the wake shortcut to answer a spoken question in writing.
+Ask for a visible result when needed. The agent uses `show` for text, images, tables, files or questions and can use `speak` for audio. Scroll results or select Copy path for a file. Select an option or type in the last row, then click Submit or press Enter. Voice replies are also available. Questions wait for active desktop operations to finish and hold subsequent desktop batches across child agents until answered or cancelled. Ordinary notifications do not pause actions. Use the wake shortcut to answer a spoken question in writing.
 
 ## Screen annotations
 

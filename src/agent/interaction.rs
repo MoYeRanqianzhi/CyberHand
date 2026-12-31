@@ -341,6 +341,11 @@ struct Selection {
 }
 
 struct Question {
+    // Keep the handover on the host, not on a future polled by a script.
+    // Sibling launch/stop calls can drop that future while the same
+    // question is still being answered.
+    _foreground: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _activity: crate::activity::QuestionStatus,
     ids: Vec<String>,
     options: Vec<String>,
 }
@@ -1124,7 +1129,7 @@ impl Host {
             && self.interaction.as_ref().is_some_and(|ui| ui.speech)
     }
 
-    fn post_presentation(&mut self, calls: &[ToolCall]) -> Result<()> {
+    async fn post_presentation(&mut self, calls: &[ToolCall]) -> Result<()> {
         let ui = self
             .interaction
             .as_mut()
@@ -1161,7 +1166,10 @@ impl Host {
         let options = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();
         // A question explicitly hands interaction to the user. Ordinary
         // notifications and model inference leave the agent pointer up.
-        if wait {
+        let question = if wait {
+            let activity = self.naming.live.yielding_desktop();
+            let foreground = self.env.desktop_queue.hand_to_user().await;
+            ensure!(!self.env.user_stopped(), "user_stop");
             self.env.computer.release_pointer()?;
             // Handing the desktop back also discards the uncommitted
             // screen buffer. A reply starts with a fresh observation.
@@ -1171,28 +1179,34 @@ impl Host {
             if let Some(observation) = &self.live_observation {
                 observation.clear();
             }
-        }
+            activity.visible();
+            Some(Question {
+                _foreground: foreground,
+                _activity: activity,
+                ids: calls.iter().map(|call| call.id.clone()).collect(),
+                options,
+            })
+        } else {
+            None
+        };
         let (reply, rx) = oneshot::channel();
         // One card, one recording snapshot and one playback completion.
         // The window thread can enqueue all three without blocking.
         let (history, receipts) = mpsc::channel(3);
-        if wait {
-            self.naming
-                .live
-                .phase(crate::activity::Phase::WaitingForReply);
-        }
-        (ui.post)(Event::Present(Box::new(Presentation {
+        if let Err(error) = (ui.post)(Event::Present(Box::new(Presentation {
             card,
             speech,
             wait_for_reply: wait,
             reply,
             history: Some(history),
-        })))?;
+        }))) {
+            if wait && let Some(sharing) = &ui.live_screen {
+                sharing.send_replace(true);
+            }
+            return Err(error);
+        }
         ui.presentation = Some(PendingPresentation {
-            question: wait.then(|| Question {
-                ids: calls.iter().map(|call| call.id.clone()).collect(),
-                options,
-            }),
+            question,
             reply: rx,
             history: receipts,
             recording: None,
@@ -1209,7 +1223,7 @@ impl Host {
             .as_ref()
             .is_none_or(|ui| ui.presentation.is_none())
         {
-            self.post_presentation(calls)?;
+            self.post_presentation(calls).await?;
         }
         let ui = self.interaction.as_mut().expect("interactive presentation");
         let answer = ui
