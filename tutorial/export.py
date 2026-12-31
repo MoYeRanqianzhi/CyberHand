@@ -182,11 +182,9 @@ def publish(folder=RELEASE,fps=30,raw=False):
     save(folder,"chapters.json",json.dumps(data,ensure_ascii=False,indent=2))
     raw_icon=pens()[66].toarray(colorType=sk.ColorType.kRGBA_8888_ColorType)
     Image.fromarray(raw_icon).save(folder/"cursor.png")
-    save(folder,"CREDITS.txt",(ASSETS/"narration/README.md").read_text(encoding="utf-8").split(
-        "For another voice")[0].strip()+"\n\nCyberHand · Lesson 01\n"
-        "AI-generated speech / AI 合成配音 · Manbo / 曼波\n"
-        "Original tutorial graphics, score and interface sounds by the CyberHand project.\n"
-        "Type set in Inter, Noto Sans SC and JetBrains Mono under the SIL Open Font License 1.1.")
+    # The viewer-facing notice travels without the working tree. Its
+    # references must work even when opened from the handout alone.
+    save(folder,"CREDITS.txt",(ASSETS/"narration/CREDITS.txt").read_text(encoding="utf-8"))
     return data
 
 

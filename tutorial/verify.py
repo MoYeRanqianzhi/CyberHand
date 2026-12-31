@@ -168,6 +168,9 @@ def materials(folder,cues):
         copy = description.read_text(encoding="utf-8")
         require(timings in copy and GO_KEY in copy and PROMPTS[lang+"/hello"] in copy,
                 "Check public description and chapter times")
+    credits=(folder/"CREDITS.txt").read_text(encoding="utf-8")
+    require(all(term in credits for term in ("AI 合成","AI-generated","CC BY-NC-SA 4.0","KdaiP")),
+            "Missing bilingual narration credits")
     # The student bundle contains only public fields. Do not export paths
     # from the workbench or paste anything resembling a live API credential.
     for path in [*folder.glob(prefix+"*.md"),folder/"index.html",folder/"chapters.json"]:

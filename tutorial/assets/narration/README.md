@@ -6,6 +6,8 @@ Manbo checkpoint, independent text, expression and timing. The scripts in
 cue and the two small manifests let an editor correct a single phrase without
 recording an entire episode.
 
+The bilingual [publication credits](CREDITS.txt) ship with both student downloads.
+
 Source and credit
 
 - KdaiP, [BertVITS2pp](https://github.com/KdaiP/BertVITS2pp) and

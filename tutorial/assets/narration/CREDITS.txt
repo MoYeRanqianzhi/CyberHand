@@ -1,0 +1,27 @@
+CyberHand 01  ·  安装与配置  /  Installation and setup
+
+中国话
+本课由 CyberHand 项目制作。画面、配乐和界面音效为项目原创。
+中国话和英语讲解均由 AI 合成并剪辑，使用 KdaiP 的 BertVITS2pp 与曼波音色。
+曼波微调权重和本课配音按 CC BY-NC-SA 4.0 许可提供。
+复用配音时请保留署名和 AI 合成说明，注明改动，限非商业使用，改编作品以同一许可共享。
+商业发布请先取得相应授权或更换配音。
+画面使用 Inter、Noto Sans SC 和 JetBrains Mono，字体采用 SIL OFL 1.1。
+
+English
+CyberHand created the visuals, score and interface sounds for this lesson.
+Both editions use edited AI-generated speech made with KdaiP’s BertVITS2pp and the Manbo checkpoint.
+The fine-tuned weights and the course narration are shared under CC BY-NC-SA 4.0.
+Retain the attribution and AI disclosure, indicate edits and share adaptations under the same terms.
+Use the narration for noncommercial purposes. For commercial publication, obtain permission or use separately cleared speech.
+The Inter, Noto Sans SC and JetBrains Mono fonts use SIL OFL 1.1.
+
+来源与许可  /  Sources and licenses
+KdaiP · BertVITS2pp
+https://github.com/KdaiP/BertVITS2pp
+KdaiP · BertVITS2pp_finetuned · 曼波.pt
+https://huggingface.co/KdaiP/BertVITS2pp_finetuned
+CC BY-NC-SA 4.0
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+SIL Open Font License 1.1
+https://openfontlicense.org/open-font-license-official-text/
