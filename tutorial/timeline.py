@@ -91,7 +91,7 @@ def voice(row,lang,raw=False):
 
 def split(text,z):
     """Prefer a phrase boundary, while keeping long URLs out of narration."""
-    limit=1240. if z else 1350.
+    limit=1310. if z else 1420.
     sz=42 if z else 41
     if width(text,sz,560)<limit:
         return [text]
@@ -100,13 +100,23 @@ def split(text,z):
         a,b=text[:pos].strip(),text[pos:].strip()
         if not a or not b:
             continue
-        strong=a[-1] in "，。！？：；、,;?!:"
-        if not strong and text[pos]!=" " and (not z or ord(a[-1])<256 or ord(b[0])<256):
+        strong=a[-1] in "，。！？：；、,;?!:" or (a[-1]=="." and text[pos]==" ")
+        # A Chinese clause may have no spaces at all. Keep the whole
+        # expression, including mixed-script domain and product names,
+        # unless the clause itself is wider than the subtitle well.
+        if not strong and text[pos]!=" ":
             continue
-        if b[0] in "，。！？：；、,;?!:.”」" or (a[-1] in "“「"):
+        if b[0] in "，。！？：；、,;?!:.”」" or (a[-1] in "“「" or a[-1]=="." and not strong):
             continue
-        big=max(width(a,sz,560),width(b,sz,560))
-        hints.append((big-(240 if strong else 0),pos))
+        wa,wb=width(a,sz,560),width(b,sz,560)
+        big=max(wa,wb)
+        tiny=max(0.,369.-min(wa,wb))
+        bonus=(570 if a[-1] in "。！？.!?" else 410) if strong else 0
+        stranded=a.split()[-1].lower() in {
+            "the","a","an","your","my","for","to","on","at","and","or","of","in",
+            "is","with","from","by","its","his","this","these","that","both","it",
+            "chat","api","open","use","add","model","tool","code","first","last"}
+        hints.append((big+2.2*max(0.,big-limit)+tiny*1.7-bonus+int(stranded)*330,pos))
     if not hints:
         return [text]
     pos=min(hints)[1]

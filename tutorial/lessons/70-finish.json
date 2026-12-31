@@ -1,0 +1,168 @@
+[
+  {
+    "id": "first",
+    "zh": "发送第一条消息",
+    "en": "Send your first message",
+    "beats": [
+      {
+        "id": "first-select",
+        "shot": "finish:pick",
+        "zh": "现在关闭模型配置，回到浮窗。想换模型，输入斜杠和 model，在列表里选。",
+        "say": "现在关闭模型配置，回到浮窗。想换模型，输入斜杠和 model，在列表里选。",
+        "en": "Close model settings. In the floating window, use this command to select a different model.",
+        "voice_en": "Close model settings.   In the floating window, use this command to select a different model.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 35,
+        "rate_en": 1.17
+      },
+      {
+        "id": "first-show",
+        "shot": "finish:prompt",
+        "zh": "第一次发消息，直接让它用 show 显示「已连接」。这句话可以从讲义里复制。",
+        "say": "第一次发消息。直接让它用 show，显示，已连接。这句话可以从讲义里复制。",
+        "en": "For your first message, ask the model to show a card that says Connected. Copy this prompt from your notes.",
+        "voice_en": "For your first message, ask the model to show a card that says Connected. Copy this prompt from your notes.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 4,
+        "rate_en": 1.145
+      },
+      {
+        "id": "first-send",
+        "shot": "finish:send",
+        "zh": "按回车，或者点右侧的箭头。发送后输入框会收起来，等它弹出结果卡片。",
+        "say": "按回车，或者点右侧的箭头。发送后输入框会收起来，等它弹出结果卡片。",
+        "en": "Hit Enter. You can also use this arrow. Wait for the reply after the box closes.",
+        "voice_en": "Hit Enter.   You can also use this arrow.   Wait for the reply after the box closes.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 63,
+        "rate_en": 1.2
+      },
+      {
+        "id": "first-reply",
+        "shot": "finish:reply",
+        "zh": "看，已连接。收到这张卡片，说明模型收到了消息，也成功调用了工具。",
+        "say": "看，已连接。收到这张卡片，说明模型收到了消息。也成功调用了工具。",
+        "en": "There it is. Connected. The model received your message and used a tool to show the result.",
+        "voice_en": "There it is. Connected. The model received your message and used a tool to show the result.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 1,
+        "rate_en": 1.13,
+        "min": 6.7
+      },
+      {
+        "id": "first-cli",
+        "shot": "finish:cli",
+        "zh": "用命令行的同学注意，浮窗的选择只对浮窗生效。在终端里，用这条命令列出模型。",
+        "say": "用命令行的同学注意，浮窗的选择只对浮窗生效。在终端里，用这条命令列出模型。",
+        "en": "That selection applies to the floating window. In your terminal, run this command to list the models.",
+        "voice_en": "That selection applies to the floating window. In your terminal, run this command to list the models.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 32,
+        "rate_en": 1.16
+      },
+      {
+        "id": "first-choose",
+        "shot": "finish:choose",
+        "zh": "发送时，用 model 参数指定渠道和模型名，中间用斜杠隔开。命令行的回复直接看终端。",
+        "say": "发送时，用 model 参数指定渠道和模型名，中间用斜杠隔开。命令行的回复直接看终端。",
+        "en": "Use the model option to select the provider and model. Keep the slash between them. Read the reply in the terminal.",
+        "voice_en": "Use the model option to select the provider and model.   Keep the slash between them.   Read the reply in the terminal.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 5,
+        "rate_en": 1.12,
+        "min": 8.2
+      }
+    ]
+  },
+  {
+    "id": "help",
+    "zh": "遇到报错怎么办",
+    "en": "Fix a connection problem",
+    "beats": [
+      {
+        "id": "help-auth",
+        "shot": "finish:auth",
+        "zh": "出现报错，先看数字。401，检查密钥和环境变量。403，确认账户有这个模型的使用权限。",
+        "say": "出现报错，先看数字。四零一，检查密钥和环境变量。四零三，确认账户有这个模型的使用权限。",
+        "en": "The first code means you should check the API key and environment variable. For the second, check your access to the model.",
+        "voice_en": "The first code means you should check the API key and environment variable.   For the second, check your access to the model.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 54,
+        "rate_en": 1.13,
+        "sub_en": [
+          "The first code means you should check the API key",
+          "and environment variable.",
+          "For the second, check your access to the model."
+        ]
+      },
+      {
+        "id": "help-path",
+        "shot": "finish:path",
+        "zh": "404，先核对协议、地址和模型名。429，去看剩余额度和请求频率，按提示再试。",
+        "say": "四零四，先核对协议、地址和模型名。四二九，去看剩余额度和请求频率，按提示再试。",
+        "en": "The first code points to the address, protocol or model name. For the second, check your usage limits and your balance.",
+        "voice_en": "The first code points to the address, protocol or model name.   For the second, check your usage limits and your balance.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 64,
+        "rate_en": 1.13
+      },
+      {
+        "id": "help-header",
+        "shot": "finish:header",
+        "zh": "用 OpenCode Go，提示缺少会话请求头，回到编辑渠道，补上这一行，再保存。",
+        "say": "用 Open Code Go，提示缺少会话请求头，回到编辑渠道，补上这一行，再保存。",
+        "en": "If Go asks for a session header, open the provider settings. Enter this name and save it.",
+        "voice_en": "If Go asks for a session header, open the provider settings. Enter this name and save it.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
+        "take_en": 52,
+        "rate_en": 1.18
+      },
+      {
+        "id": "help-tools",
+        "shot": "finish:tools",
+        "zh": "选不了主模型，检查文字输入、文字输出和工具调用。模型本身也要支持这三项。",
+        "say": "选不了主模型，检查文字输入、文字输出和工具调用。模型本身也要支持这三项。",
+        "en": "To select a model, you need these three options. The model must support text and tools.",
+        "voice_en": "To select a model, you need these three options.   The model must support text and tools.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 35,
+        "rate_en": 1.17
+      },
+      {
+        "id": "help-local",
+        "shot": "finish:local",
+        "zh": "本地连接被拒绝，就打开 Ollama，核对端口，再用这条命令确认模型已经下载。",
+        "say": "本地连接被拒绝，就打开Ollama，核对端口，再用这条命令确认模型已经下载。",
+        "en": "If the local connection fails, open Ollama. Check the port. Run this command to make sure the model is installed.",
+        "voice_en": "If the local connection fails, open Ollama. Check the port. Run this command to make sure the model is installed.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 1,
+        "rate_en": 1.13
+      },
+      {
+        "id": "help-end",
+        "shot": "finish:out",
+        "zh": "第一课就到这里。现在，你可以直接让 CyberHand 教你下一步。",
+        "say": "第一课就到这里。现在，你可以直接让赛博汉德教你下一步。",
+        "en": "That’s it for lesson one. Now you can ask CyberHand to guide you through the next step.",
+        "voice_en": "That is it for lesson one. Now you can ask Cyber Hand to guide you through the next step.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 6,
+        "rate_en": 1.18,
+        "hold": 1.2
+      }
+    ]
+  }
+]

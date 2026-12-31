@@ -9,20 +9,25 @@
         "shot": "open:title",
         "zh": "这节课，我们把 CyberHand 装好，直到它回你第一条消息。",
         "say": "这节课，我们把赛博汉德装好，直到它回你第一条消息。",
-        "en": "Today we'll install CyberHand. Then we'll send our first message.",
-        "voice_en": "Today we'll install cyber hand. Then we'll send our first message.",
-        "take_en": 4,
-        "rate_en": 1.145
+        "en": "Welcome to CyberHand. We will install the app and get a reply.",
+        "voice_en": "Welcome to Cyber Hand. We will install the app and get a reply.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
+        "take_en": 50,
+        "rate_en": 1.11,
+        "min": 6.1
       },
       {
         "id": "skill-first",
         "shot": "open:agent",
         "zh": "手边已经有个能读网页、能在电脑上执行命令的助手吗？",
         "say": "手边已经有个能读网页、能在电脑上执行命令的助手吗？",
-        "en": "Already have an agent that can read a web page and run commands on your computer?",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "Already have an agent that can read a web page and run commands on your computer?"
+        "en": "Do you have an agent that can read a website and run commands on this computer?",
+        "voice_en": "Do you have an agent that can read a website and run commands on this computer?",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 32,
+        "rate_en": 1.16
       },
       {
         "id": "skill-copy",
@@ -30,9 +35,15 @@
         "zh": "那就用第一种方法。打开项目首页，找到让助手代为安装的这一段。",
         "say": "那就用第一种方法。打开项目首页，找到让助手代为安装的这一段。",
         "en": "Here’s the shortcut. Open the project page and find the section on installing with an agent.",
+        "voice_en": "Here’s the shortcut. Open the project page and find the section on installing with an agent.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
         "take_en": 4,
         "rate_en": 1.145,
-        "voice_en": "Here’s the shortcut. Open the project page and find the section on installing with an agent."
+        "sub_en": [
+          "Here’s the shortcut. Open the project page",
+          "and find the section on installing with an agent."
+        ]
       },
       {
         "id": "skill-paste",
@@ -40,39 +51,47 @@
         "zh": "复制这一整句，连同里面的链接，一起发给它。",
         "say": "复制这一整句，连同里面的链接，一起发给它。",
         "en": "Copy all the text, including the link. Send it to your agent.",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "Copy all the text, including the link.   Send it to your agent."
+        "voice_en": "Copy all the text, including the link. Send it to your agent.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "skill-check",
         "shot": "open:verify",
         "zh": "让它装好两个程序，再把两条版本号都列出来。",
-        "say": "让它装好两个程序，再把两条版本号都列出来。",
-        "en": "Ask it to install both programs and show you both version numbers.",
-        "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "Ask it to install both programs and show you both version numbers."
+        "say": "让它装好两个程序，再把两条版本号都列出来。 ",
+        "en": "Have your agent install both programs. Ask for both version numbers.",
+        "voice_en": "Have your agent install both programs.   Ask for both version numbers.",
+        "take_zh": 24,
+        "rate_zh": 1.19,
+        "take_en": 53,
+        "rate_en": 1.2
       },
       {
         "id": "skill-skill",
         "shot": "open:skill",
-        "zh": "链接指向一份 Skill。它把怎么装、怎么检查、遇到问题怎么修，都写清楚了。",
-        "say": "链接指向一份 Skill。它把怎么装，怎么检查，遇到问题怎么修，都写清楚了。",
+        "zh": "这个链接里有一份安装 Skill。怎么装，怎么检查，遇到问题怎么修，里面都写清楚了。",
+        "say": "这个链接里，有一份安装 skill。怎么装，怎么检查。遇到问题怎么修，里面都写清楚了。",
         "en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems.",
-        "take_en": 3,
-        "rate_en": 1.085,
-        "voice_en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems."
+        "voice_en": "The link opens a skill.   It explains how to install the tools, check the result, and fix common problems.",
+        "take_zh": 51,
+        "rate_zh": 1.155,
+        "take_en": 5,
+        "rate_en": 1.12
       },
       {
         "id": "skill-teach",
         "shot": "open:tutor",
-        "zh": "其实，Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
-        "say": "其实，Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
+        "zh": "其实，Skill 就是最好的教程。让助手照着它，一步一步教你就行。",
+        "say": "其实。Skill。就是最好的教程。让助手照着它。一步一步教你就行。",
         "en": "The skill itself is the best tutorial. Ask your agent to walk you through it.",
-        "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "The skill itself is the best tutorial. Ask your agent to walk you through it."
+        "voice_en": "The skill itself is the best tutorial. Ask your agent to walk you through it.",
+        "take_zh": 54,
+        "rate_zh": 1.13,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "skill-self",
@@ -80,9 +99,11 @@
         "zh": "等 CyberHand 配好了，也可以直接让它教你怎么用。",
         "say": "等赛博汉德配好了，也可以直接让它教你怎么用。",
         "en": "Once CyberHand is set up, you can ask it to teach you, too.",
-        "voice_en": "Once Cyber Hand is set up, you can ask it to teach you, too.",
-        "take_en": 1,
-        "rate_en": 1.13
+        "voice_en": "Once cyber hand is set up, you can ask it to teach you, too.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 4,
+        "rate_en": 1.145
       },
       {
         "id": "skill-course",
@@ -90,9 +111,11 @@
         "zh": "想跟着这门课自己动手？我们从安装开始。已经装好的，直接跳到模型配置。",
         "say": "想跟着这门课自己动手？我们从安装开始。已经装好的，直接跳到模型配置。",
         "en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings.",
+        "voice_en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
         "take_en": 2,
-        "rate_en": 1.16,
-        "voice_en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings."
+        "rate_en": 1.16
       }
     ]
   }

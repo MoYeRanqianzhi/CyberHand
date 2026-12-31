@@ -8,42 +8,50 @@
         "id": "npm-components",
         "shot": "manual:parts",
         "zh": "装之前，先分清两个名字。ch 是命令行工具，chh 是桌面浮窗。",
-        "say": "装之前，先分清两个名字。C H 是命令行工具，C H H 是桌面浮窗。",
+        "say": "安装之前，先分清两个名字。C，H，是命令行工具。C，H，H，是桌面浮窗。",
         "en": "You get two programs. One runs in the terminal. The other opens a floating window.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "You get two programs. One runs in the terminal. The other opens a floating window."
+        "voice_en": "You get two programs. One runs in the terminal. The other opens a floating window.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "npm-where",
         "shot": "manual:terminal",
         "zh": "在 Windows 上，按下开始键，搜索终端。用 Mac 或 Linux，也打开终端。",
-        "say": "在 Windows 上，按下开始键，搜索终端。用 Mac 或 Linux，也打开终端。",
+        "say": "在 Windows 上，按下开始键，搜索终端。 用 Mac 或 Linux，也打开终端。 ",
         "en": "On Windows, open Start and search for Terminal. On a Mac or Linux, open Terminal as well.",
+        "voice_en": "On Windows, open Start and search for Terminal. On a Mac or Linux, open Terminal as well.",
+        "take_zh": 24,
+        "rate_zh": 1.19,
         "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "On Windows, open Start and search for Terminal. On a Mac or Linux, open Terminal as well."
+        "rate_en": 1.145
       },
       {
         "id": "npm-node",
         "shot": "manual:versions",
         "zh": "复制讲义里的这两行，逐行回车。两行都显示版本号，就可以用 npm 安装。",
         "say": "复制讲义里的这两行，每一行都按回车。两行都显示版本号，就可以用 N P M 安装。",
-        "en": "Run the two commands in your notes, one at a time. If both show a version, you can use NPM.",
-        "hold": 1.24,
-        "take_en": 6,
-        "rate_en": 1.18,
-        "voice_en": "Run the two commands in your notes, one at a time. If both show a version, you can use NPM."
+        "en": "Run each command on its own. Look for two version numbers. Now you can use npm.",
+        "voice_en": "Run each command on its own. Look for two version numbers. Now you can use N P M.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 31,
+        "rate_en": 1.19,
+        "hold": 1.24
       },
       {
         "id": "npm-choose",
         "shot": "manual:node",
         "zh": "找不到 npm，可以从 Node.js 官网装长期支持版，再重新打开终端。",
         "say": "找不到 N P M，可以从 Node 官网装长期支持版，再重新打开终端。",
-        "en": "If NPM is missing, install the long term support version of Node, then reopen the terminal.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "If NPM is missing, install the long term support version of Node, then reopen the terminal."
+        "en": "Need npm? Get the long term support release from this website. Open a new terminal.",
+        "voice_en": "Need N P M? Get the long term support release from this website.   Open a new terminal.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 34,
+        "rate_en": 1.105
       },
       {
         "id": "npm-alt",
@@ -51,16 +59,23 @@
         "zh": "也可以直接用下一节的安装脚本。两种方法选一种就够了。",
         "say": "也可以直接用下一节的安装脚本。两种方法选一种就够了。",
         "en": "You can also use the installer in the next section. Pick one method.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "You can also use the installer in the next section. Pick one method."
+        "voice_en": "You can also use the installer in the next section. Pick one method.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "npm-install",
         "shot": "manual:install",
         "zh": "现在复制这条完整的安装命令。粘贴，回车，等它运行完。",
         "say": "现在复制这条完整的安装命令。粘贴，回车，等它运行完。",
-        "en": "Copy the entire install command. Paste it into the terminal, press Enter, and let it finish.",
+        "en": "Copy the entire line into your terminal. Hit Enter. Wait for the command to finish.",
+        "voice_en": "Copy the entire line into your terminal.   Hit enter.   Wait for the command to finish.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 34,
+        "rate_en": 1.105,
         "hold": 1.55
       },
       {
@@ -69,9 +84,11 @@
         "zh": "它会按你的系统和处理器，装好两个程序。以后运行它们，不需要启动 Node。",
         "say": "它会按你的系统和处理器，装好两个程序。以后运行它们，不需要启动 Node。",
         "en": "The installer picks the right build for your computer. Both programs run on their own.",
+        "voice_en": "The installer picks the right build for your computer.   Both programs run on their own.",
+        "take_zh": 22,
+        "rate_zh": 1.095,
         "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "The installer picks the right build for your computer.   Both programs run on their own."
+        "rate_en": 1.12
       },
       {
         "id": "npm-policy",
@@ -79,16 +96,20 @@
         "zh": "如果 PowerShell 提示脚本执行被禁用，把开头的 npm 换成 npm.cmd。",
         "say": "如果 Power Shell 提示脚本执行被禁用，把开头的 N P M 换成 N P M 点 C M D。",
         "en": "If PowerShell blocks the script, use the command ending in dot C M D instead.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "If PowerShell blocks the script, use the command ending in dot C M D instead."
+        "voice_en": "If PowerShell blocks the script, use the command ending in dot C M D instead.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 4,
+        "rate_en": 1.145
       },
       {
         "id": "npm-skip",
         "shot": "manual:skip",
         "zh": "做到这儿，就可以跳到「检查安装」。",
         "say": "做到这儿，就可以跳到「检查安装」。",
-        "en": "Now skip ahead to the installation check."
+        "en": "Now skip ahead to the installation check.",
+        "take_zh": 20,
+        "rate_zh": 1.115
       }
     ]
   },
@@ -103,10 +124,12 @@
         "zh": "没有 npm，直接下载官方安装脚本。先确认你的系统在这里。",
         "say": "没有 N P M，直接下载官方安装脚本。先确认你的系统在这里。",
         "en": "Without NPM, use the official download. First check your operating system.",
-        "hold": 1.14,
+        "voice_en": "Without NPM, use the official download. First check your operating system.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
         "take_en": 1,
         "rate_en": 1.13,
-        "voice_en": "Without NPM, use the official download. First check your operating system."
+        "hold": 1.14
       },
       {
         "id": "scripts-release",
@@ -114,19 +137,23 @@
         "zh": "打开项目的发布页，找到你的系统对应的脚本，下载后先打开看一遍。",
         "say": "打开项目的发布页，找到你的系统对应的脚本，下载后先打开看一遍。",
         "en": "Open the project’s release page. Download the script for your system and review it.",
+        "voice_en": "Open the project’s release page. Download the script for your system and review it.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
         "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "Open the project’s release page. Download the script for your system and review it."
+        "rate_en": 1.145
       },
       {
         "id": "scripts-folder",
         "shot": "manual:folder",
         "zh": "再到下载脚本的文件夹里打开终端，接下来两条命令只选一条。",
         "say": "再到下载脚本的文件夹里打开终端，接下来两条命令只选一条。",
-        "en": "Open a terminal in the folder where you saved the file. Use just one of the next two commands.",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "Open a terminal in the folder where you saved the file.   Use just one of the next two commands."
+        "en": "Open a terminal in the folder that contains the script. Pick just one of the next two commands.",
+        "voice_en": "Open a terminal in the folder that contains the script. Pick just one of the next two commands.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 32,
+        "rate_en": 1.16
       },
       {
         "id": "scripts-win",
@@ -134,52 +161,60 @@
         "zh": "Windows 用 PowerShell 这条。末尾这段是安装目录。",
         "say": "Windows 用 Power Shell 这条。末尾这段是安装目录。",
         "en": "On Windows, run this line in PowerShell. The last part sets the folder for the programs.",
-        "hold": 1.3,
-        "take_en": 3,
-        "rate_en": 1.085,
-        "voice_en": "On Windows, run this line in PowerShell. The last part sets the folder for the programs."
+        "voice_en": "On Windows, run this line in PowerShell.   The last part sets the folder for the programs.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 5,
+        "rate_en": 1.12,
+        "hold": 1.3
       },
       {
         "id": "scripts-unix",
         "shot": "manual:unix",
         "zh": "Mac 和 Linux 用这条。both 就是把两个程序都装上。",
         "say": "Mac 和 Linux 用这条。both 就是把两个程序都装上。",
-        "en": "On a Mac or Linux, run this line. The word both installs the terminal and desktop programs.",
-        "hold": 1.25,
-        "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "On a Mac or Linux, run this line. The word both installs the terminal and desktop programs."
+        "en": "For a Mac or Linux, run the command shown here. It installs both programs.",
+        "voice_en": "For a Mac or Linux, run the command shown here. It installs both programs.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 61,
+        "rate_en": 1.155,
+        "hold": 1.25
       },
       {
         "id": "scripts-path",
         "shot": "manual:path",
         "zh": "把安装目录加入用户的 PATH。这样换到别的文件夹，也能用短命令。",
-        "say": "把安装目录加入用户的 Path。这样换到别的文件夹，也能用短命令。",
+        "say": "把安装目录，加入用户的 P A T H。这样换到别的文件夹，也能用短命令。",
         "en": "Add that folder to your user path. Then you can run both commands from any folder.",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "Add that folder to your user path.   Then you can run both commands from any folder."
+        "voice_en": "Add that folder to your user path. Then you can run both commands from any folder.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 6,
+        "rate_en": 1.18
       },
       {
         "id": "scripts-pathwin",
         "shot": "manual:winpath",
         "zh": "Windows 搜索「编辑账户的环境变量」，双击用户变量里的 Path，新建一行，填入安装目录。",
         "say": "Windows 搜索「编辑账户的环境变量」，双击用户变量里的 Path，新建一行，填入安装目录。",
-        "en": "In Windows, edit your account environment variables. Open Path, click New, and add the folder.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "In Windows, edit your account environment variables. Open Path, click New, and add the folder."
+        "en": "Search for environment variables on Windows. Open Path under your account. Add a new row for this folder.",
+        "voice_en": "Search for environment variables on Windows.   Open Path under your account.   Add a new row for this folder.",
+        "take_en": 53,
+        "rate_en": 1.2
       },
       {
         "id": "scripts-pathsh",
         "shot": "manual:unixpath",
         "zh": "Mac 和 Linux，先在当前终端执行这行。想让它一直生效，把同一行加进终端的启动文件。",
-        "say": "Mac 和 Linux，先在当前终端执行这行。想让它一直生效，把同一行加进终端的启动文件。",
+        "say": "Mac 和 Linux，先在当前终端执行这行。 想让它一直生效，把同一行加进终端的启动文件。 ",
         "en": "On Mac and Linux, run this export line. Add it to your shell profile to keep the change.",
-        "hold": 1.55,
-        "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "On Mac and Linux, run this export line. Add it to your shell profile to keep the change."
+        "voice_en": "On Mac and Linux, run this export line. Add it to your shell profile to keep the change.",
+        "take_zh": 24,
+        "rate_zh": 1.19,
+        "take_en": 2,
+        "rate_en": 1.16,
+        "hold": 1.55
       }
     ]
   },
@@ -194,10 +229,12 @@
         "zh": "现在分别运行这两条命令，核对程序名和版本号。",
         "say": "现在分别运行这两条命令，核对程序名和版本号。",
         "en": "Run these two checks. Look for a program name and a version number on each line.",
-        "hold": 1.15,
+        "voice_en": "Run these two checks. Look for a program name and a version number on each line.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
         "take_en": 4,
         "rate_en": 1.145,
-        "voice_en": "Run these two checks. Look for a program name and a version number on each line."
+        "hold": 1.15
       },
       {
         "id": "check-success",
@@ -205,9 +242,11 @@
         "zh": "看到这两个名字，就装好了。版本号跟画面不同，也没关系。",
         "say": "看到这两个名字，就装好了。版本号跟画面不同，也没关系。",
         "en": "When you see both names, the installation is complete. Your version numbers can be different.",
-        "take_en": 4,
-        "rate_en": 1.145,
-        "voice_en": "When you see both names, the installation is complete. Your version numbers can be different."
+        "voice_en": "When you see both names, the installation is complete. Your version numbers can be different.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "check-fix",
@@ -215,20 +254,24 @@
         "zh": "如果提示找不到命令，先重开终端。还找不到，按讲义检查程序所在的目录。",
         "say": "如果提示找不到命令，先重开终端。还找不到，按讲义检查程序所在的目录。",
         "en": "If a command is missing, reopen the terminal. Still stuck? Check the install folder in your notes.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "If a command is missing, reopen the terminal. Still stuck? Check the install folder in your notes."
+        "voice_en": "If a command is missing, reopen the terminal. Still stuck? Check the install folder in your notes.",
+        "take_zh": 20,
+        "rate_zh": 1.115,
+        "take_en": 2,
+        "rate_en": 1.16
       },
       {
         "id": "check-start",
         "shot": "manual:start",
         "zh": "输入 chh，回车。桌面上出现这个输入框，就可以开始配置了。",
-        "say": "输入 C H H，回车。桌面上出现这个输入框，就可以开始配置了。",
-        "en": "Type the three letters on screen and press Enter. Look for this floating box.",
-        "min": 5.4,
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "Type the three letters on screen and press Enter. Look for this floating box."
+        "say": "输入 C，H，H，回车。桌面上出现这个输入框，就可以开始配置了。",
+        "en": "Run the command on screen in your terminal. The floating window will appear.",
+        "voice_en": "Run the command on screen in your terminal. The floating window will appear.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 51,
+        "rate_en": 1.155,
+        "min": 5.4
       },
       {
         "id": "check-mac",
@@ -236,39 +279,52 @@
         "zh": "在 Mac 上，按系统提示打开隐私与安全性。录屏和辅助功能分别管看屏幕和操作电脑。",
         "say": "在 Mac 上，按系统提示打开隐私与安全性。录屏和辅助功能分别管看屏幕和操作电脑。",
         "en": "On a Mac, open Privacy and Security. Screen Recording lets the app see the screen. Accessibility lets it control the computer.",
-        "take_en": 3,
-        "rate_en": 1.085,
-        "voice_en": "On a Mac, open Privacy and Security. Screen Recording lets the app see the screen. Accessibility lets it control the computer."
+        "voice_en": "On a Mac, open Privacy and Security. Screen Recording lets the app see the screen. Accessibility lets it control the computer.",
+        "take_zh": 21,
+        "rate_zh": 1.17,
+        "take_en": 6,
+        "rate_en": 1.18,
+        "sub_en": [
+          "On a Mac, open Privacy and Security.",
+          "Screen Recording lets the app see the screen.",
+          "Accessibility lets it control the computer."
+        ]
       },
       {
         "id": "check-linux",
         "shot": "manual:wayland",
         "zh": "如果用的是 Wayland，按提示选择要共享的屏幕。只做文字对话时，可以先不共享。",
         "say": "如果用的是 Wayland，按提示选择要共享的屏幕。只做文字对话时，可以先不共享。",
-        "en": "On Wayland, select a screen when prompted. For text chat, you can skip screen sharing.",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "On Wayland, select a screen when prompted.   For text chat, you can skip screen sharing."
+        "en": "On Wayland, select the screen you want to share. A simple text message needs no screen sharing.",
+        "voice_en": "On Wayland, select the screen you want to share. A simple text message needs no screen sharing.",
+        "take_zh": 23,
+        "rate_zh": 1.14,
+        "take_en": 30,
+        "rate_en": 1.13
       },
       {
         "id": "check-key",
         "shot": "manual:keys",
         "zh": "以后在 Windows 或 X11，按 Alt 加 X 就能唤出浮窗。Mac 上用 Option 加 X。",
-        "say": "以后在 Windows 或 X 十一，按 Alt 加 X 就能唤出浮窗。Mac 上用 Option 加 X。",
-        "en": "On Windows or X eleven, press Alt and X to bring it back. On a Mac, use Option and X.",
-        "take_en": 1,
-        "rate_en": 1.13,
-        "voice_en": "On Windows or X eleven, press Alt and X to bring it back. On a Mac, use Option and X."
+        "say": "以后，在 Windows，或 X 十一，按 Alt，加 X，就能唤出浮窗。Mac 上用 Option，加 X。",
+        "en": "Here is the shortcut for Windows and X11. On a Mac, use the second shortcut.",
+        "voice_en": "Here is the shortcut for Windows and X eleven.   On a Mac, use the second shortcut.",
+        "take_zh": 22,
+        "rate_zh": 1.095,
+        "take_en": 64,
+        "rate_en": 1.13
       },
       {
         "id": "check-tray",
         "shot": "manual:tray",
         "zh": "用 Wayland，就点托盘图标，或者再运行一次 chh。",
-        "say": "用 Wayland，就点托盘图标，或者再运行一次 C H H。",
-        "en": "On Wayland, click the tray icon or launch the desktop program again.",
-        "take_en": 5,
-        "rate_en": 1.12,
-        "voice_en": "On Wayland, click the tray icon or launch the desktop program again."
+        "say": "用 Wayland，就点托盘图标，或者再运行一次 C H H。 ",
+        "en": "On Wayland, use the icon in the system tray. You can also run the command again.",
+        "voice_en": "On Wayland, use the icon in the system tray.   You can also run the command again.",
+        "take_zh": 24,
+        "rate_zh": 1.19,
+        "take_en": 34,
+        "rate_en": 1.105
       }
     ]
   }
