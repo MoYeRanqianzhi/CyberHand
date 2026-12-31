@@ -248,9 +248,41 @@ pub enum Event {
 
 #[derive(Default)]
 struct Inbox {
-    pending: Option<Message>,
+    // The producer appends, the agent takes the entire suffix at a model
+    // boundary. Keep separate messages so two recordings never turn into
+    // one spoken request followed by an accidental audio attachment.
+    pending: BTreeMap<u64, Option<Message>>,
+    serial: u64,
+    loading: usize,
+    pending_bytes: usize,
     compact: Option<Compaction>,
     closed: bool,
+}
+
+impl Inbox {
+    fn push(&mut self, id: u64, message: Message) -> Result<()> {
+        // A person can send as many corrections as needed while a slow
+        // tool runs. Bound retained media rather than the number of sends.
+        // Charge the parts themselves so tiny messages are bounded too.
+        let bytes = message.content.iter().fold(
+            self.pending_bytes + std::mem::size_of::<Message>(),
+            |used, part| used + std::mem::size_of::<Part>() + part.byte_len(),
+        );
+        ensure!(bytes <= 128 << 20, "queued input exceeds 128 MiB");
+        *self.pending.get_mut(&id).context("request ended")? = Some(message);
+        self.pending_bytes = bytes;
+        self.loading -= 1;
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Vec<Message> {
+        self.pending_bytes = 0;
+        self.loading = 0;
+        std::mem::take(&mut self.pending)
+            .into_values()
+            .flatten()
+            .collect()
+    }
 }
 
 pub struct Compaction {
@@ -462,21 +494,75 @@ impl Control {
         self.stop();
     }
 
-    /// Apply backpressure before accepting another potentially large message.
-    /// Admission and handoff take the same lock so neither can win silently.
+    /// Number of accepted messages still waiting for an inference boundary.
+    /// A snapshot never consumes an update or reveals its contents.
+    pub fn queued_messages(&self) -> usize {
+        let inbox = self.0.inbox.lock().unwrap();
+        inbox.pending.len() - inbox.loading
+    }
+
+    /// Reserve a position before reading a file or finalizing audio off
+    /// the UI thread. A newer text message can be accepted immediately
+    /// without overtaking it. Drop the ticket to abandon a failed read.
+    pub fn prepare_guidance(&self) -> Result<Guidance> {
+        let mut inbox = self.0.inbox.lock().unwrap();
+        ensure!(self.0.model.get().is_some(), "agent is not ready");
+        ensure!(!inbox.closed && !*self.0.stopped.borrow(), "request ended");
+        inbox.serial += 1;
+        let id = inbox.serial;
+        inbox.pending.insert(id, None);
+        inbox.loading += 1;
+        Ok(Guidance {
+            shared: self.0.clone(),
+            id,
+        })
+    }
+
+    /// Admission, handoff and draining share one lock. If a correction
+    /// gets in first, even an already generated handoff must yield to it.
     pub fn steer(&self, message: Message) -> Result<()> {
-        let (model, task) = self.0.model.get().context("agent is not ready")?;
+        self.prepare_guidance()?.submit(message)
+    }
+}
+
+/// One request-scoped input slot. Only successfully validated messages
+/// survive cancellation. An unfinished file read never delays stop.
+pub struct Guidance {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Guidance {
+    pub fn submit(mut self, message: Message) -> Result<()> {
+        let (model, task) = self.shared.model.get().context("agent is not ready")?;
         if let Some(Part::Microphone(take)) = message.content.first() {
             ensure!(take.task() == task, "microphone session changed");
         }
         message.describe(true)?;
         Part::validate(&message.content, model)?;
-        let mut inbox = self.0.inbox.lock().unwrap();
-        ensure!(!inbox.closed && !*self.0.stopped.borrow(), "request ended");
-        ensure!(inbox.pending.is_none(), "guidance already queued");
-        inbox.pending = Some(message);
-        self.0.ready.notify_one();
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        ensure!(
+            !inbox.closed && !*self.shared.stopped.borrow(),
+            "request ended"
+        );
+        inbox.push(self.id, message)?;
+        self.id = 0;
+        drop(inbox);
+        self.shared.ready.notify_one();
         Ok(())
+    }
+}
+
+impl Drop for Guidance {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let mut inbox = self.shared.inbox.lock().unwrap();
+            if inbox.pending.remove(&self.id).is_some() {
+                inbox.loading -= 1;
+            }
+            drop(inbox);
+            self.shared.ready.notify_one();
+        }
     }
 }
 
@@ -692,7 +778,7 @@ impl Interaction {
         Ok(rx)
     }
 
-    pub(super) fn stop(&mut self) -> Option<Message> {
+    pub(super) fn stop(&mut self) -> Vec<Message> {
         // A physical stop can reach the agent without going through Control.
         self.shared.stopped.send_replace(true);
         let pending = self.close();
@@ -703,7 +789,7 @@ impl Interaction {
         pending
     }
 
-    pub(super) fn close(&self) -> Option<Message> {
+    pub(super) fn close(&self) -> Vec<Message> {
         let mut inbox = self.shared.inbox.lock().unwrap();
         // A successful handoff already closed admission in finish(). Leave
         // its queued focus available to the host after the journal closes.
@@ -719,12 +805,12 @@ impl Interaction {
             };
         }
         inbox.closed = true;
-        inbox.pending.take()
+        inbox.drain()
     }
 
     pub(super) fn finish(&self) -> bool {
         let mut inbox = self.shared.inbox.lock().unwrap();
-        if inbox.pending.is_some() {
+        if !inbox.pending.is_empty() {
             return false;
         }
         inbox.closed = true;
@@ -733,9 +819,26 @@ impl Interaction {
 
     pub(super) async fn guided(&self) {
         loop {
-            if self.shared.inbox.lock().unwrap().pending.is_some() {
-                return;
+            {
+                let inbox = self.shared.inbox.lock().unwrap();
+                if inbox.pending.len() > inbox.loading {
+                    return;
+                }
             }
+            self.shared.ready.notified().await;
+        }
+    }
+
+    async fn messages(&self) -> Vec<Message> {
+        loop {
+            {
+                let mut inbox = self.shared.inbox.lock().unwrap();
+                if inbox.loading == 0 {
+                    return inbox.drain();
+                }
+            }
+            // Only the agent consumes this notification. File workers
+            // settle a reservation on success, failure and cancellation.
             self.shared.ready.notified().await;
         }
     }
@@ -906,12 +1009,13 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn user_updates(&mut self, records: &mut Vec<Record>) -> Result<()> {
+    pub(super) async fn user_updates(&mut self, records: &mut Vec<Record>) -> Result<()> {
         let Some(ui) = &self.interaction else {
             return Ok(());
         };
-        let message = ui.shared.inbox.lock().unwrap().pending.take();
-        if let Some(message) = message {
+        // Snapshot once. Producers never wait on Base64 encoding or journal I/O.
+        let batch = ui.messages().await;
+        for message in batch {
             records.push(self.guidance_record(message)?);
         }
         Ok(())
@@ -932,13 +1036,15 @@ impl Host {
                 json!({"voice":true}),
                 &audio,
             )?;
+            let mut label = voice::GUIDANCE.to_owned();
             if parts.len() > 0 {
+                label.push_str(&format!(" See attachments for guidance {id}."));
                 self.next_media.push(Arc::new(Part::Text {
-                    text: "Attachments to the spoken guidance follow.".into(),
+                    text: format!("Attachments for guidance {id}, in order:"),
                 }));
                 self.next_media.extend(parts.map(Arc::new));
             }
-            return Ok(voice::instruction(id, voice::GUIDANCE, audio));
+            return Ok(voice::instruction(id, &label, audio));
         }
         self.log
             .record_event("guidance", &text, json!({"voice":false}))?;
@@ -946,19 +1052,24 @@ impl Host {
             .content
             .iter()
             .any(|part| !matches!(part, Part::Text { .. }));
-        let note = if attached {
-            // Only the user instruction and file placeholders enter the
-            // journal. The original interleaving travels in the next view.
+        if attached {
+            // Keep the stable text and the original attachment positions in
+            // the cacheable prefix. Label each transient group by record ID:
+            // repeating an older instruction after a later correction can
+            // invert the user's intent, especially in a multi-send batch.
             self.next_media.push(Arc::new(Part::Text {
-                text: "The following parts are new user guidance and attachments.".into(),
+                text: format!("Attachments for guidance {id}, in placeholder order:"),
             }));
-            self.next_media
-                .extend(message.content.into_iter().map(Arc::new));
-            " (see the accompanying input)"
-        } else {
-            ""
-        };
-        Ok(Record::new(id, format!("User guidance{note}: {text}")))
+            self.next_media.extend(
+                message
+                    .content
+                    .into_iter()
+                    .filter(|part| !matches!(part, Part::Text { .. }))
+                    .map(Arc::new),
+            );
+            return Ok(Record::new(id, format!("User guidance {id}: {text}")));
+        }
+        Ok(Record::new(id, format!("User guidance: {text}")))
     }
 
     pub(super) fn pair_presentation(&self, first: &str, next: &str) -> bool {

@@ -347,13 +347,18 @@ impl Host {
         if self.jobs.is_empty() {
             return Ok(Output::data(json!({"status":"idle"})));
         }
+        // Another wait in this same batch must not sleep on a message
+        // the first wait already reserved for the next model turn.
+        if self.guidance.is_some() {
+            return Ok(Output::data(json!({"status":"guidance"})));
+        }
         let ready = select_all(self.jobs.values_mut().map(|j| &mut j.handle));
         let (result, index, _) = tokio::select! {
             result = ready => result,
             _ = async { self.interaction.as_ref().unwrap().guided().await }, if self.interaction.is_some() => {
                 return Ok(Output::data(json!({"status":"guidance"})));
             }
-            Some(text) = async { self.inbox.as_mut()?.recv().await }, if self.guidance.is_none() => {
+            Some(text) = async { self.inbox.as_mut()?.recv().await } => {
                 self.guidance = Some(text);
                 return Ok(Output::data(json!({"status":"guidance"})));
             }

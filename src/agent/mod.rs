@@ -556,7 +556,12 @@ impl Host {
                 if !self.env.user_stopped() {
                     // A request can fail while an accepted correction is
                     // still waiting for the next inference boundary.
-                    if let Some(message) = self.interaction.as_ref().and_then(|ui| ui.close()) {
+                    let pending = self
+                        .interaction
+                        .as_ref()
+                        .map(|ui| ui.close())
+                        .unwrap_or_default();
+                    for message in pending {
                         self.guidance_record(message)?;
                     }
                     // A resumed worker needs the same cause its parent saw,
@@ -787,7 +792,7 @@ impl Runtime for Host {
     }
     async fn updates(&mut self) -> Result<Vec<Record>> {
         let mut records = self.collect().await?;
-        self.user_updates(&mut records)?;
+        self.user_updates(&mut records).await?;
         if let Some(rx) = &mut self.inbox {
             while let Some(text) = self.guidance.take().or_else(|| rx.try_recv().ok()) {
                 let id = self.log.next_id();
@@ -1293,7 +1298,11 @@ async fn run_request(
             "usage":host.metrics.usage,"turns":host.metrics.turns,"compactions":host.metrics.compactions}),
         );
     }
-    let pending = host.interaction.as_mut().and_then(|ui| ui.stop());
+    let pending = host
+        .interaction
+        .as_mut()
+        .map(|ui| ui.stop())
+        .unwrap_or_default();
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":profile,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
@@ -1322,10 +1331,10 @@ async fn run_request(
     }
     // The editor has already cleared an admitted correction. Preserve it
     // even if stop won the race with the next inference boundary.
-    if let Some(message) = pending
-        && let Err(error) = host.guidance_record(message)
-    {
-        receipt["cleanup_errors"]["guidance"] = json!(error.to_string());
+    for message in pending {
+        if let Err(error) = host.guidance_record(message) {
+            receipt["cleanup_errors"]["guidance"] = json!(error.to_string());
+        }
     }
     if let Err(error) = host.log.record(
         "interrupted",

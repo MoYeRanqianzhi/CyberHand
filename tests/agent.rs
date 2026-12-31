@@ -1873,8 +1873,15 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         // The child is still blocked on its model. Only guidance can wake wait.
         tokio::time::sleep(Duration::from_millis(80)).await;
         control.steer(message("update the question"))?;
+        control.steer(message("include the alternatives"))?;
         let request = peer.request().await?;
         assert!(request.body.to_string().contains("update the question"));
+        assert!(
+            request
+                .body
+                .to_string()
+                .contains("include the alternatives")
+        );
         assert_eq!(request.last()?["status"], "guidance");
         let attachment = home.join("report.txt");
         fs::write(&attachment, "summary")?;
@@ -1952,11 +1959,34 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
                 .unwrap()
                 .contains("8192 bytes")
         );
-        control.steer(message("last minute change"))?;
-        assert!(control.steer(message("overflow")).is_err());
+        // No request is free to read the inbox. A burst must reach the
+        // same next inference, in order, without an extra turn per send.
+        let corrections = [
+            "last minute change",
+            "use metric units",
+            "keep the examples",
+        ];
+        let delayed = control.prepare_guidance()?;
+        let failed = control.prepare_guidance()?;
+        control.steer(message(corrections[1]))?;
+        control.steer(message(corrections[2]))?;
+        drop(failed);
+        let mut first = message(corrections[0]);
+        first.content.push(Part::Document {
+            text: "transient attachment".into(),
+        });
+        delayed.submit(first)?;
+        assert_eq!(control.queued_messages(), corrections.len());
         request.handoff("obsolete").await?;
         let request = peer.request().await?;
-        assert!(request.body.to_string().contains("last minute change"));
+        assert_eq!(control.queued_messages(), 0);
+        let input = request.body.to_string();
+        assert!(input.contains("transient attachment"));
+        let mut remaining = input.as_str();
+        for text in corrections {
+            assert_eq!(input.matches(text).count(), 1);
+            remaining = remaining.split_once(text).unwrap().1;
+        }
         request
             .calls(&[("show", json!({"text":"Reply","wait_for_reply":true}))])
             .await?;
@@ -1966,6 +1996,7 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
         assert!(display.reply.send(Ok(Answer::Voice(vec![7, 8, 9]))).is_ok());
         let request = peer.request().await?;
         assert!(request.body.to_string().contains("BwgJ"));
+        assert!(!request.body.to_string().contains("transient attachment"));
         request.handoff("finished").await?;
         Ok::<_, anyhow::Error>(session)
     };
@@ -1975,9 +2006,15 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
     .await??;
     assert_eq!(result["session"], session);
     let history = peer.history(&result)?;
-    assert!(history.contains("last minute change"));
+    for text in [
+        "last minute change",
+        "use metric units",
+        "keep the examples",
+    ] {
+        assert_eq!(history.matches(text).count(), 1);
+    }
     assert_eq!(peer.recordings()?, ["AQID", "BwgJ"]);
-    for private in ["BAUG", "obsolete"] {
+    for private in ["BAUG", "obsolete", "transient attachment"] {
         assert!(!history.contains(private));
     }
     assert!(control.steer(message("too late")).is_err());
@@ -2308,9 +2345,16 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
                 voice: true,
                 content: vec![audio(vec![7, 8, 9]), audio(vec![10, 11, 12])],
             })?;
+            control.steer(Message {
+                voice: false,
+                content: vec![Part::Text {
+                    text: "follow the recording".into(),
+                }],
+            })?;
             more.calls(&[("wait", json!({}))]).await?;
             let guided = peer.request().await?;
             guided.extends(&prefix);
+            assert!(guided.body.to_string().contains("follow the recording"));
             assert_eq!(guided.audio(), ["AQID", "BAUG", "BwgJ", "CgsM"]);
             prefix = guided.prefix();
             guided.calls(&[("read", json!({"path":"."}))]).await?;
@@ -2341,10 +2385,16 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             let Some(Event::Present(late)) = events.recv().await else {
                 anyhow::bail!("missing second question")
             };
+            let correction = |text: &str| Message {
+                voice: false,
+                content: vec![Part::Text { text: text.into() }],
+            };
+            control.steer(correction("before the last take"))?;
             control.steer(Message {
                 voice: true,
                 content: vec![audio(vec![22, 23, 24])],
             })?;
+            control.steer(correction("after the last take"))?;
             control.stop();
             assert!(matches!(events.recv().await, Some(Event::Stopped)));
             assert!(
@@ -2368,6 +2418,10 @@ async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -
             assert!(!history.contains(encoded));
         }
         assert_eq!(history.matches("\"speech\":").count(), 5);
+        let before = history.find("before the last take").unwrap();
+        let last = history.find("FhcY").unwrap();
+        let after = history.find("after the last take").unwrap();
+        assert!(before < last && last < after);
         let session = result["session"].as_str().unwrap();
         let store = home.join("agent");
         let mut archived = vec![];
