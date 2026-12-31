@@ -58,6 +58,33 @@ enum Loan {
     Returned(Labels),
 }
 
+impl Display {
+    // Clearing the title override would expose the overlay's original
+    // fallback, inferred from the *child's* task. Always supply a neutral
+    // subject while the parent has no safe or user-provided title.
+    fn returned_title(&self) -> &str {
+        self.activity.title.as_deref().unwrap_or(if self.chinese {
+            "桌面任务"
+        } else {
+            "Desktop task"
+        })
+    }
+}
+
+// The ID is still used verbatim for routing, isolation and color. Resolve
+// a safe display name before the very first frame as well as on admission.
+fn pointer_name(id: &str, number: usize, chinese: bool) -> Option<String> {
+    (id != "main").then(|| {
+        title::suggested_title(id).unwrap_or_else(|| {
+            if chinese {
+                format!("指针 {number}")
+            } else {
+                format!("Pointer {number}")
+            }
+        })
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TitleSource {
     Local,
@@ -221,6 +248,32 @@ mod tests {
                     .starts_with("Pointer ")
             );
         }
+    }
+
+    #[test]
+    fn an_unlabeled_parent_never_revives_a_delegated_subject() {
+        let root = Live::default();
+        let child = root.child();
+        child.rename("Checking email".into());
+        drop(child.open("main", Some("Inbox"), None).activate(true));
+        drop(child);
+        drop(
+            root.open("main", Some("Editor"), Some("Check spelling"))
+                .activate(false),
+        );
+        {
+            let view = root.0.display.lock().unwrap();
+            assert!(matches!(view.loan, Some(Loan::Returned(_))));
+            assert_eq!(view.returned_title(), "Desktop task");
+            assert_eq!(view.pointers["main"].name.as_deref(), Some("Editor"));
+        }
+        root.language(true);
+        assert_eq!(root.0.display.lock().unwrap().returned_title(), "桌面任务");
+        root.rename("Notes".into());
+        assert_eq!(root.0.display.lock().unwrap().returned_title(), "Notes");
+        assert_eq!(pointer_name("main", 1, true), None);
+        assert_eq!(pointer_name("otp_4276", 2, true).as_deref(), Some("指针 2"));
+        assert_eq!(pointer_name("notes", 3, false).as_deref(), Some("notes"));
     }
 
     #[test]
@@ -463,7 +516,7 @@ impl Drop for Shared {
         }
         labels.set(
             parent.pointers.get("main").and_then(|p| p.name.as_deref()),
-            parent.activity.title.as_deref(),
+            Some(parent.returned_title()),
             Some(&parent.activity.summary),
         );
         parent.loan = Some(Loan::Returned(labels.clone()));
@@ -724,9 +777,16 @@ impl Live {
         } else {
             Language::English
         });
-        let previous = display.pointers.get(id).and_then(|p| p.name.as_deref());
+        let fallback = if name.is_none() {
+            display.pointers.get(id).map_or_else(
+                || pointer_name(id, display.pointers.len() + 1, display.chinese),
+                |p| p.name.clone(),
+            )
+        } else {
+            None
+        };
         labels.set(
-            name.as_deref().or(previous),
+            name.as_deref().or(fallback.as_deref()),
             display.activity.title.as_deref(),
             summary.as_deref(),
         );
@@ -762,6 +822,7 @@ impl Live {
             pointers,
             activity,
             chinese,
+            loan,
             ..
         } = &mut *display;
         let number = pointers.len() + 1;
@@ -770,17 +831,7 @@ impl Live {
             labels.set_title(activity.title.as_deref());
             Pointer {
                 labels,
-                // IDs remain intact for isolation and color assignment.
-                // An opaque ID is not permission to display a secret.
-                name: (id != "main").then(|| {
-                    title::suggested_title(&id).unwrap_or_else(|| {
-                        if *chinese {
-                            format!("指针 {number}")
-                        } else {
-                            format!("Pointer {number}")
-                        }
-                    })
-                }),
+                name: pointer_name(&id, number, *chinese),
                 ..Pointer::default()
             }
         });
@@ -794,6 +845,14 @@ impl Live {
         let fixed_name = pointer.fixed_name || name.is_some();
         if !pointer.fixed_name && name.is_some() {
             pointer.name = name;
+            // The last physical badge may still be a returned loan while
+            // main starts a semantic action. Share the explicit name but
+            // never mirror a semantic action's per-gesture summary there.
+            if id == "main"
+                && let Some(Loan::Returned(labels)) = loan
+            {
+                labels.set_name(pointer.name.as_deref());
+            }
         }
         pointer.labels.set_name(pointer.name.as_deref());
         if !pointer.fixed_summary {
