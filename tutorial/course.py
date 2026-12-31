@@ -11,6 +11,11 @@ BUILD = ROOT / ".build"
 RELEASE = ROOT / "release"
 LANG = {"zh": "中国话", "en": "English"}
 LEXICON = LESSONS / "reading.jsonl"
+# Technical names in the Chinese reading copy use the checkpoint's own
+# phone inventory. Keep these separate from display strings and from the
+# pinyin reader, which expects exactly one syllable per Chinese character.
+TERMS = json.loads((LESSONS / "terms.json").read_text(encoding="utf-8"))
+ENGLISH = re.compile(r"([A-Za-z]+(?:[ '-][A-Za-z]+)*)")
 # "studio" is the example provider name in the local Ollama chapter.
 # Keep its model and input modes in the same catalogue as the cloud routes.
 # Its chapter has a different ID and a separate installation walkthrough.
@@ -47,6 +52,18 @@ def spoken(beat, lang):
     return beat["say"] if lang == "zh" else beat.get("voice_en", beat["en"])
 
 
+def terms(text):
+    """Return the exact word/phone pairs used to record this Chinese take."""
+    # The recording pass and the delivery kit share this check. Even a
+    # machine without the synthesis environment should tell an editor
+    # *where* to add a new reading, including its case and word breaks.
+    labels = ENGLISH.findall(text)
+    missing = sorted({w for w in labels if not isinstance(TERMS.get(w), str) or not TERMS[w].strip()})
+    if missing:
+        raise ValueError("Add pronunciations to lessons/terms.json for " + ", ".join(map(repr, missing)))
+    return {word: TERMS[word] for word in labels}
+
+
 def settings(beat, lang):
     # Keep the intonation of individual takes repeatable even when other
     # chapters are inserted, re-timed or recorded on different days.
@@ -69,10 +86,12 @@ def signature(beat, lang):
         # English letters can run together even across punctuation.
         # A bar in the pronunciation copy requests separate performances.
         # Only these takes depend on the spelling edit in voice/record.py.
-        opts["delivery"] = "separate-letters-v1"
+        opts["delivery"] = "quick-spelling-v3"
+        opts["letters"] = {k: TERMS[k] for k in ("C", "H")}
     if lang == "zh":
-        if re.search("[A-Za-z]", opts["input"]):
-            opts["segments"] = "zh-en-v1"
+        if ENGLISH.search(opts["input"]):
+            opts["segments"] = "zh-en-glossary-v1"
+            opts["terms"] = terms(opts["input"])
         # Unrelated new readings do not invalidate existing takes.
         opts["overrides"] = [e for e in map(json.loads, LEXICON.read_text(encoding="utf-8").splitlines())
                              if e["word"] in opts["input"]]

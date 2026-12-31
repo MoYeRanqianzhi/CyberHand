@@ -74,24 +74,29 @@
       {
         "id": "skill-skill",
         "shot": "open:skill",
-        "zh": "链接里就是安装 Skill。怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。",
-        "say": "链接里就是安装 Skill。怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。",
+        "zh": "链接里是一份安装 Skill。怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。",
+        "say": "链接里是一份安装 Skill，怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。  ",
         "en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems.",
         "voice_en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems.",
-        "take_zh": 701,
-        "rate_zh": 0.794,
+        "take_zh": 6306,
+        "rate_zh": 0.87,
         "take_en": 257,
-        "rate_en": 1.04
+        "rate_en": 1.04,
+        "sub_zh": [
+          "链接里是一份安装 Skill。怎么安装，怎么检查，",
+          "遇到问题怎么解决，里面都写好了。"
+        ],
+        "breaks_zh": [3.04]
       },
       {
         "id": "skill-teach",
         "shot": "open:tutor",
         "zh": "Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
-        "say": "skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
+        "say": "Skill 就是最好的教程。你可以让助手照着它。一步一步教你。",
         "en": "The skill itself is the best tutorial. Ask your agent to walk you through it.",
         "voice_en": "The skill itself is the best tutorial.   Ask your agent to walk you through it.",
-        "take_zh": 706,
-        "rate_zh": 0.949,
+        "take_zh": 6302,
+        "rate_zh": 0.86,
         "take_en": 256,
         "rate_en": 1.02
       },

@@ -12,7 +12,7 @@ import json
 from PIL import Image
 import skia as sk
 
-from course import ASSETS, CATALOG, LANG, LEXICON, RELEASE, ROOT, spoken
+from course import ASSETS, CATALOG, LANG, LEXICON, RELEASE, ROOT, spoken, terms
 from examples import DEMO
 from film import groups, index
 from art import paper, pens
@@ -70,8 +70,8 @@ def navigation(group):
         # following explanation of different length could swallow its tail.
         keys=list(times[-3:])
         if cue.row["id"]=="npm-components":
-            keys=[*times[:2],times[1]+.4,*keys]
-        keys.append(keys[-1]+.4)
+            keys=[*times[:2],times[1]+.29,*keys]
+        keys.append(keys[-1]+.29)
         data.setdefault("spelling",{})[str(i)]=keys
     return data
 
@@ -92,7 +92,7 @@ def description(lang, chapters):
     if lang == "zh":
         intro = [
             "CyberHand 第一课｜从安装到收到第一条回复", "",
-            "让已有的 AI 助手读安装 Skill 帮你装，或用一条命令自己安装。也可以用 npm，或先检查脚本再运行。",
+            "把安装 Skill 发给已有的 AI 助手，让它帮你安装。自己动手可用 npm、官方脚本或 Cargo。脚本可以直接运行，也可以先下载检查。",
             "用鼠标从托盘打开配置页，跳到自己的模型平台。喜欢改文件的同学可以直接看进阶章节。",
             "按服务商支持的类型勾选图片、音频和视频，保存并设为主模型，然后发一条消息。", "",
             "项目首页  " + project, "",
@@ -107,7 +107,7 @@ def description(lang, chapters):
     else:
         intro = [
             "CyberHand 01 | Install CyberHand and get your first reply", "",
-            "Use the installation skill with an existing AI assistant or install CyberHand with one command. You can also use npm or inspect the scripts first.",
+            "Send the install skill to your AI assistant, or install CyberHand yourself with npm, the official scripts or Cargo. Run a script directly or review it first.",
             "Use the tray menu to set up your provider, or skip to the chapter on editing configuration files.",
             "Choose the media inputs your provider supports, save the model and select it. Then send a message from the floating window.", "",
             "Project page  " + project + "/blob/main/README.en.md", "",
@@ -150,7 +150,8 @@ def write_notes(folder,cues,edition):
     talk=[f"# {title}", "", credit, ""]
     tts=["# CyberHand 01  ·  TTS 读音稿","",
          "CyberHand 读作「赛博憨豆」。竖线分隔单独录制的片段，竖线本身不发音。",
-         "字幕、讲义和屏幕拼写以正字讲稿为准。", ""]
+         "「这一航」和「命令航」中的「航」提示读 háng。字幕、讲义和屏幕使用正式拼写。",
+         "文末附中文短语拼音和英文术语音素。录音时只朗读逐句正文。", ""]
     aid=[f"# {title}","",credit,"",
          ("安装方式选一种，模型配置选一家。配置后跳到「发送第一条消息」。" if z else
           "Pick one installation method and one provider. Finish at Send your first message."),""]
@@ -195,10 +196,19 @@ def write_notes(folder,cues,edition):
     save(folder,suffix+"-description.txt",description(lang,lines))
     save(folder,suffix+"-timing.json",json.dumps(flat,indent=2,ensure_ascii=False))
     if z:
-        tts.extend(["## 读音词典",""])
+        tts.extend(["## 中文短语拼音",""])
         for line in LEXICON.read_text(encoding="utf-8").splitlines():
             val=json.loads(line)
             tts.append(f"- {val['word']}  ·  {val['pinyin']}")
+        # Export only the labels in this cut. A cropped review copy must
+        # be usable without guessing which readings go with its dialogue.
+        phones = {}
+        for cue in cues:
+            phones.update(terms(spoken(cue.row, "zh")))
+        tts.extend(["", "## 英文术语音素", "",
+                    "BertVITS2pp 按完整词组和大小写匹配。音素间用空格分隔，逗号表示停顿。", ""])
+        for word in sorted(phones, key=lambda k: (k.casefold(), k)):
+            tts.append(f"- `{word}`  ·  `{phones[word]}`")
         save(folder,suffix+"-tts.md","\n".join(tts))
     # Make a poster without touching the editor, any window or a display.
     surface,canvas=paper(1600)

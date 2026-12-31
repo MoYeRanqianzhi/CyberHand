@@ -1,13 +1,13 @@
 {
   "auto-after": {
-    "samples": 256560,
-    "sha256": "24df7cb20e24b1ea7992eaa80afb5dd6655ed2854c925863af1ffa0c0e8c30b7",
-    "signature": "2ddcb6cfed7ef9"
+    "samples": 282240,
+    "sha256": "ba92c1715fe57743cb4cfbac051412ce487437da96433c9e6ad801bf92d572fd",
+    "signature": "6216b140298188"
   },
   "auto-choose": {
-    "samples": 289440,
-    "sha256": "ea5636a742e0de9835aac7c31b4985e49ea7842ee00d9326cc36b51170fd26c3",
-    "signature": "cc214479b44948"
+    "samples": 247680,
+    "sha256": "c8c021d3fe7889125c54f5eee3b129515baaeada1a740998faf673a5d5aa449f",
+    "signature": "6d1a9a11bea274"
   },
   "auto-unix": {
     "samples": 340800,
@@ -49,6 +49,51 @@
     "sha256": "5807deca6e19b96008db0e696b3eb615c45fd798019be2b0cc598a52c3ce9f9a",
     "signature": "30206f828470c5"
   },
+  "cargo-aliases": {
+    "samples": 367440,
+    "sha256": "bcc917129048321d1dee33c5b9e2ec62a09e4f23172359ed09dc96fc2eefe21e",
+    "signature": "5efbae84aec612"
+  },
+  "cargo-build": {
+    "samples": 388560,
+    "sha256": "b2cd0979384cda81613a760cfbaed6303748aa8815c1292bf440b7d1a96115fc",
+    "signature": "5048c3c8de22ef"
+  },
+  "cargo-linux": {
+    "samples": 433920,
+    "sha256": "15806ada4acd888de1370330ce0b2a7890a99213daa6bca9d4607248b2655de1",
+    "signature": "06b54f481ff9d8"
+  },
+  "cargo-mac": {
+    "samples": 301200,
+    "sha256": "5536fea5577afd11327500ed42b0c9aa306390b666d82b92a94cbb1b58edc75b",
+    "signature": "24c62984ab84a0"
+  },
+  "cargo-native": {
+    "samples": 392880,
+    "sha256": "ed3587898c8af835bf37476e1be57e62691fa374b3a6340d54afb98565115288",
+    "signature": "b7e60abecced19"
+  },
+  "cargo-platform": {
+    "samples": 365280,
+    "sha256": "3b8d062587e242f35b750a5a91cc7bf5150be01088e6187e17e1d4a7de702c0f",
+    "signature": "285c5983448f23"
+  },
+  "cargo-tools": {
+    "samples": 331920,
+    "sha256": "81a6b14b036757f15b72328824f8efc43b87b3805ef89c3502337282892df9c3",
+    "signature": "d7ad663104be01"
+  },
+  "cargo-version": {
+    "samples": 321120,
+    "sha256": "916d5bd88ca95ae4a6871cd5f47d934fdfa94589f7fada1e96ab82e8e2027b0e",
+    "signature": "a8dd85976734ad"
+  },
+  "cargo-win": {
+    "samples": 379920,
+    "sha256": "6150d5ab4af22a283363aca48be8b17b645630a721b4716fed43491c053b710d",
+    "signature": "d17662d96c023e"
+  },
   "check-fix": {
     "samples": 301920,
     "sha256": "bf2e631f7085df9a082925ffe0408fc5aadf1464e491ecc3fb972bebcf7d8484",
@@ -70,9 +115,9 @@
     "signature": "db70b8e2c8315a"
   },
   "check-start": {
-    "samples": 256684,
-    "sha256": "44629dd33f019ec44eb088e796f3d9f3f0536c015bbefe096ead154e1d1c9fe3",
-    "signature": "417789b3581946"
+    "samples": 218663,
+    "sha256": "61af868d9755713a3e415eacaa549f9dd1158c836a89e07dabbe328f782bc70c",
+    "signature": "73ec52d473c300"
   },
   "check-success": {
     "samples": 291840,
@@ -80,9 +125,9 @@
     "signature": "052f6705e8b996"
   },
   "check-tray": {
-    "samples": 194823,
-    "sha256": "537eb00302e20481b860ef676625535faa74d82e50a99b53ce95ef3df69c9fd2",
-    "signature": "98e3427b9389e6"
+    "samples": 157175,
+    "sha256": "b8d6e8099d39371fd9029a9f288c65f466c29ab9ee277165a43ca96024aca89d",
+    "signature": "789a9509bb1b15"
   },
   "check-verify": {
     "samples": 210240,
@@ -570,9 +615,9 @@
     "signature": "e6e5ba3b37c7f0"
   },
   "npm-alt": {
-    "samples": 270960,
-    "sha256": "dae97f33e849c4c191cde4470e3ec90dba81b2e4c882684617f8444a581288d2",
-    "signature": "888ebe691a0471"
+    "samples": 426480,
+    "sha256": "456e67117cbf2937b3809b2682b45f91965a75ceef4baaa8c5a60321fe81597e",
+    "signature": "53506bf3e0864e"
   },
   "npm-choose": {
     "samples": 248640,
@@ -580,9 +625,9 @@
     "signature": "9b5ad023789575"
   },
   "npm-components": {
-    "samples": 290042,
-    "sha256": "119e189907c393aaf340361777ef31af37a3fc4fb37374849207e9fd50e91079",
-    "signature": "b555505c2f8888"
+    "samples": 232477,
+    "sha256": "a101ef67d135b9a26c8748b746c4eff496dc1aa5625a633e25a541c78f99b75f",
+    "signature": "4ebca990d8417f"
   },
   "npm-install": {
     "samples": 249840,
@@ -780,14 +825,19 @@
     "signature": "102de7f826eaff"
   },
   "scripts-desk": {
-    "samples": 324720,
-    "sha256": "6bfe481f3d92aad464be546641de5e2a3ecd38b26ad5d02e20ba0a4859df02f5",
-    "signature": "04d47ad11af700"
+    "samples": 339600,
+    "sha256": "dcbdc4c040d01ab647bfe459a655be70c31fe4df3f3e8bac01ff5cad1e650e0f",
+    "signature": "f5f094257b4ff1"
   },
   "scripts-folder": {
     "samples": 265440,
     "sha256": "0fd6a2f5ded4c84eeb635ff96d1585c01e8b41c2625b1451f86b17ee755303cc",
     "signature": "1573e63f3e5001"
+  },
+  "scripts-next": {
+    "samples": 169200,
+    "sha256": "98f3582509406edc254f9ca4b6b74e0b4b8e322df5c8ba2aca34acadb9d8f28f",
+    "signature": "8fc2e91b2bad27"
   },
   "scripts-path": {
     "samples": 320160,

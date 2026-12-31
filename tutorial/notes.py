@@ -6,7 +6,8 @@ input, external analytics, account state or authorization link to this material.
 import json
 from course import CATALOG, LESSONS, ROUTES, STUDIO
 from examples import DEMO, FOLDER, CONFIG_DOC, VARIABLE, WIN_FOLDER, code, files, inputs, models
-from guidebook import (AUTO_UNIX, AUTO_WIN, BEIJING, CHECK, CHINA_CODING, CLOUD_ID, EXPORT, FALLBACK,
+from guidebook import (AUTO_UNIX, AUTO_WIN, BEIJING, CARGO_ALIASES, CARGO_INSTALL, CARGO_SETUP,
+                       CARGO_TOOLS, CHECK, CHINA_CODING, CLOUD_ID, EXPORT, FALLBACK,
                        GET_UNIX, GET_WIN, GO_KEY, LOCAL, LOCAL_ID, NPM, PATHS, PICK, PROJECT, PULL,
                        RELEASES, REQUEST, SAMPLE_VERSION, SIGN_IN, SINGAPORE, SKILL, STEPS,
                        TEACH, UNIX, WIN, WIN_PATH)
@@ -88,8 +89,8 @@ def docs(ch,lang,*,profile=DEMO):
             link("查看 "+filename,"Read "+filename,"https://"+PROJECT+"/blob/main/"+filename)
         link("官方发布页","Official release",RELEASES)
     elif ch=="npm":
-        intro("npm 和官方脚本选一种。ch 是命令行工具。多加一个 h，运行 chh 就能打开桌面浮窗。",
-              "Choose npm or the release scripts. Use ch on the command line. Add one more h to open the floating window with chh.")
+        intro("npm、官方脚本、Cargo 选一种就好。ch 是命令行工具。多加一个 h，运行 chh 就能打开桌面浮窗。",
+              "Choose one method. Use npm, run an official script or build with Cargo. Run ch in the terminal. Add one more h to open the floating window with chh.")
         for name in ("node","npm"):
             field("检查 "+name+" 版本","Check "+name+" version",name+" --version")
         field("安装两个程序","Install both",NPM)
@@ -117,7 +118,31 @@ def docs(ch,lang,*,profile=DEMO):
              "On Windows, edit the environment variables for your account. Add the folder as a new Path entry. Confirm and reopen your terminal. Use npm if your policy blocks the script.")
         text("macOS 或 Linux 想让设置一直生效，把 export 这一行加入当前 shell 对应的启动文件，例如 ~/.zshrc 或 ~/.bashrc。",
              "On macOS or Linux, add the export line to your shell profile, such as ~/.zshrc or ~/.bashrc, to keep it for future sessions.")
+        text("重开终端后直接跳到「检查安装与启动」。","Open a new terminal and jump to Check the install and launch.")
         link("安装文档","Installation guide","https://"+PROJECT+"/blob/main/docs/install.md")
+    elif ch=="cargo":
+        intro("自己编译才需要这一节。先准备 Rust、C 和 C++ 编译工具、CMake、Perl。x86 和 x86-64 还需要 NASM。只用对应系统的设置。在同一个新终端里操作，提示输入版本时，粘贴去掉开头 v 的发布版本号。",
+              "Use this chapter to build from source. Install Rust, C and C++ build tools, CMake and Perl. Add NASM on x86 and x86-64. In one fresh terminal, run only the setup block for your OS. At the prompt, paste the release version without the initial v.")
+        field("检查两个工具的版本","Check both tool versions","\n".join(CARGO_TOOLS))
+        # The version is user input, not a copied placeholder. In both
+        # shells finish reading it before pasting the install command.
+        field("Windows x64 · PowerShell · 先安装 Visual Studio 的 C++ 桌面开发工具",
+              "Windows x64 · PowerShell · Install Visual Studio Desktop development with C++ first",
+              "\n".join(CARGO_SETUP["win"]))
+        field("macOS 14+ · 先安装 Xcode 命令行工具",
+              "macOS 14+ · Install the Xcode Command Line Tools first","\n".join(CARGO_SETUP["mac"]))
+        field("Linux x86-64 GNU · 编译工具需提供 libstdc++.a",
+              "Linux x86-64 GNU · Your C++ toolchain must supply libstdc++.a","\n".join(CARGO_SETUP["linux"]))
+        field("输入版本号后，在原终端编译安装","After entering the version, build in the same terminal",CARGO_INSTALL)
+        field("编译成功后创建 ch 和 chh","After a successful build, create ch and chh",CARGO_ALIASES)
+        text("Cargo 默认不选择预发布版。复制版本号时保留完整的预发布后缀，输入后按回车，再复制编译安装命令。",
+             "Cargo skips prereleases by default. Keep the entire prerelease suffix. Enter the version and press Enter before copying the build command.")
+        text("两个程序默认安装在用户目录的 .cargo/bin。找不到命令就把这个目录加入 PATH，再打开新终端。只装一个组件时，把末尾的 cyberhand 改为 cyberhand-cli 或 cyberhand-harness。只装浮窗时用 cyberhand-harness install-aliases。",
+             "The default install directory is .cargo/bin in your home folder. If needed, add it to PATH and reopen your terminal. To install one component, replace the final cyberhand with cyberhand-cli or cyberhand-harness. For the window alone, use cyberhand-harness install-aliases.")
+        link("安装 Rust 和 Cargo","Install Rust and Cargo","https://rustup.rs")
+        link("复制发布版本号","Copy the release version",RELEASES)
+        link("查看 Cargo 可用的版本","Versions available on crates.io","https://crates.io/crates/cyberhand/versions")
+        link("编译环境","Build prerequisites","https://"+PROJECT+"/blob/main/docs/install.md")
     elif ch=="check":
         intro("检查两个名称和版本，再运行 chh。运行完脚本后找不到命令，先重开终端。",
               "Check both names and versions, then run chh. Reopen the terminal if the commands are missing.")
@@ -127,8 +152,8 @@ def docs(ch,lang,*,profile=DEMO):
         field("Windows 查找程序","Locate the programs in PowerShell","Get-Command ch, chh")
         field("macOS 或 Linux 查找程序","Locate the programs in your shell","command -v ch chh")
         field("npm 全局目录","Find the global npm prefix","npm prefix -g")
-        text("脚本安装检查上章的目录。用 npm 时，Windows 查全局目录，macOS 和 Linux 查该目录里的 bin。把对应路径加入 PATH。",
-             "For scripts, check the folder in the previous chapter. For npm, use the global prefix on Windows and its bin subfolder on macOS or Linux. Add that folder to PATH.")
+        text("脚本安装参照「设置路径」。用 npm 时，Windows 查全局目录，macOS 和 Linux 查该目录里的 bin。Cargo 默认装在用户目录的 .cargo/bin。把对应路径加入 PATH。",
+             "For scripts, see Set up your path. For npm, use the global prefix on Windows and its bin subfolder on macOS or Linux. For Cargo, look in .cargo/bin under your home folder by default. Add the correct folder to PATH.")
         text(f"画面中的 {SAMPLE_VERSION} 是示例。两个程序显示同一版本即可。Windows 和 Linux 按 Alt + X，Mac 按 Option + X。也可以点托盘图标，或重新运行 chh。",
              f"The version {SAMPLE_VERSION} is an example. Check that both programs show the same version. Press Alt + X on Windows and Linux, or Option + X on Mac. You can also click the tray icon or run chh again.")
         text("Mac 按需授予录屏和辅助功能权限。Linux 如果提示共享屏幕，选择要操作的屏幕。",

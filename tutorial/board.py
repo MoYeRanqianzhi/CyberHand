@@ -97,7 +97,7 @@ def folio(c,s,name,host,lines,tag="",accent=2):
             pointer(c,*pos,t,1.65,.52,alpha)
 
 
-def spread(c,s,title,rows,focus=-1,terminal=False,columns=None):
+def spread(c,s,title,rows,focus=-1,terminal=False,columns=None,*,choices=(),ticks=()):
     """A full-width comparison print with two to four aligned rows.
 
     The address column stays large enough to compare a prefix, region or
@@ -109,9 +109,15 @@ def spread(c,s,title,rows,focus=-1,terminal=False,columns=None):
     x,y,w,h=panel(c,s,(91.,310.,1736.,552.),44.)
     border=columns or 533.
     dy=(h-54)/n
+    # Check marks mean that several prerequisites belong together. For
+    # alternatives, point at each row as it's spoken and let the previous
+    # stroke recede. The viewer should only carry out one installation.
+    marks=choices or ticks
+    if marks and len(marks)!=n:
+        raise ValueError("Missing row timing for "+s.row["id"])
     for i,(a,b) in enumerate(rows):
         yy=y+27+(i+.5)*dy
-        at=.55+i*max(.75,(s.duration-1.72)/n)
+        at=s.duration*marks[i] if marks else .55+i*max(.75,(s.duration-1.72)/n)
         k=step(at-.53,at+.45,t)
         if i:
             c.drawLine(x+59,yy-.5*dy,x+w-59,yy-.5*dy,paint(0x87a9d2,.35,1.5))
@@ -121,15 +127,19 @@ def spread(c,s,title,rows,focus=-1,terminal=False,columns=None):
             tw=mono(c,b,u,yy+14,40,w-border-74,INK,.77+.23*k)
         else:
             tw=label(c,b,u,yy+15,44,620,INK,.78+.22*k,cap=w-border-77)
-        if focus==i:
+        if choices:
+            stop=s.duration*choices[i+1] if i+1<n else min(at+2.1,s.duration+1)
+            guide(c,"line",(x+60.,yy+33,min(width(a,39,610),border-116),6.),t,
+                  at,.58,i,size=5.2,lift=.12,opacity=1.-step(stop-.65,stop-.22,t))
+        elif focus==i:
             guide(c,"line",(u-1.,yy+36,min(tw, w-border-106),7.),t,
                   min(s.duration*.58,at+.33),1.03,i,size=5.5)
-        if focus<0:
+        elif focus<0:
             guide(c,"check",(u-72,yy-19,39,33),t,at,.47,i,
                   tip=t<at+.96, size=5.1,lift=.12)
 
 
-def command(c,s,title,rows,note="",*,enter=True,emphasis=None,delay=.6):
+def command(c,s,title,rows,note="",*,enter=True,emphasis=None,delay=.6,mark_at=0.):
     """Typeset actual commands and stdout, never a desktop screenshot.
 
     The notes and release script share the same unwrapped strings. A
@@ -166,8 +176,10 @@ def command(c,s,title,rows,note="",*,enter=True,emphasis=None,delay=.6):
             _,word=emphasis
             idx=src.index(word)
             adv=terminal_font(p).measureText("M")
+            # A flag may be explained after several lines are typed. Never
+            # brush across characters that haven't appeared on screen yet.
             guide(c,"line",(xx+adv*idx,y1+19,adv*len(word),7),t,
-                  max(1.08,start+span+.46),.88,s.seed%5,size=5.6)
+                  max(1.08,start+span+.46,s.duration*mark_at),.88,s.seed%5,size=5.6)
         elif out and n>1:
             # Only compare two checks with two ticks. A single result is
             # annotated by its caller, e.g. the model name in ollama list.

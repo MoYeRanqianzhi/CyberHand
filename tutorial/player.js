@@ -234,16 +234,20 @@ function shortcuts(ch) {
     if (hasChapter(id)) jumps.append(button(label+" →", () => jump(entrance(chapters()[byId(id)]))))
   }
   if (ch.id === "skill") {
-    add("auto", tr("自己一键安装", "One-command installation"))
+    add("npm", tr("自己安装，从 npm 开始", "Install it yourself, starting with npm"))
     add("connect", tr("已安装，去接入模型", "Installed? Connect a model"))
+  }
+  if (ch.id === "npm") {
+    add("auto", tr("一键安装", "One-command install"))
+    add("scripts", tr("先检查脚本", "Inspect the script first"))
+    add("cargo", tr("用 Cargo 编译", "Build with Cargo"))
   }
   if (ch.id === "auto") {
     add("path", tr("已安装，去设置路径", "Set up your path"))
-    add("npm", tr("用 npm 安装", "Use npm"))
     add("scripts", tr("先检查脚本", "Inspect the script first"))
   }
   if (ch.id === "scripts") add("path", tr("设置路径", "Set up your path"))
-  if (ch.id === "npm" || ch.id === "path") add("check", tr("检查安装与启动", "Check and launch"))
+  if (["npm", "path", "cargo"].includes(ch.id)) add("check", tr("检查安装与启动", "Check and launch"))
   if (ch.id === "check") add("tray", tr("用鼠标操作", "Use the tray menu"))
   if (ch.id === "tray" || ch.id === "check") add("connect", tr("接入模型", "Connect a model"))
   if (ch.id === "connect") {

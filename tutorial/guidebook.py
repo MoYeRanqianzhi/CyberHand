@@ -31,6 +31,21 @@ WIN_PATH = r"%USERPROFILE%\.local\bin"
 UNIX_PATH = "$HOME/.local/bin"
 EXPORT = 'export PATH="$HOME/.local/bin:$PATH"'
 RELEASES = "https://" + PROJECT + "/releases/latest"
+# Cargo ignores prereleases unless asked for a specific version. Let the
+# viewer paste today's release into a private shell variable. The fake
+# example number belongs to the explanation and never to a Copy button.
+# Keep the prompt last so multiline paste cannot consume the next command.
+CARGO_TOOLS = ("rustc --version", "cargo --version")
+CARGO_READ = "printf 'CyberHand version  ' && read -r cyberhandVersion"
+CARGO_SETUP = {
+    "win": ("$env:RUSTFLAGS = '-C target-feature=+crt-static'",
+            "$cyberhandVersion = Read-Host 'CyberHand version'"),
+    "mac": ("export MACOSX_DEPLOYMENT_TARGET=14.0", CARGO_READ),
+    "linux": ("export CXXSTDLIB_x86_64_unknown_linux_gnu=''",
+              "export RUSTFLAGS='-C link-arg=-l:libstdc++.a'", CARGO_READ),
+}
+CARGO_INSTALL = 'cargo install --locked --version "$cyberhandVersion" cyberhand'
+CARGO_ALIASES = "cyberhand install-aliases"
 # Preserve the review-first download commands from docs/install.md as
 # well as the single-command installation. Keep their URLs in lockstep.
 GET_WIN = f"Invoke-WebRequest {RELEASES}/download/install.ps1 -OutFile install.ps1"

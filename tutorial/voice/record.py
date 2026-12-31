@@ -3,13 +3,12 @@ from argparse import ArgumentParser
 from pathlib import Path
 import os
 import random
-import re
 import sys
 
 from prepare import CODE, verify
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from course import BUILD, LANG, LEXICON, chapters, settings, spoken, take  # noqa: E402
+from course import BUILD, ENGLISH, LANG, LEXICON, TERMS, chapters, settings, spoken, take  # noqa: E402
 
 
 def spell(model, text, opts):
@@ -28,8 +27,13 @@ def spell(model, text, opts):
         letter = phrase in ("C.", "H.")
         options = dict(opts)
         if letter:
-            options["language"] = "english"
-            options["length_scale"] = 1.065
+            # Use the same two curated letter sounds in *both* languages.
+            # The isolated letter also keeps its final stop in the model.
+            options["language"] = "chinese"
+            # Keep the vowels pitched by Manbo. A shorter predicted
+            # duration preserves the release of the first H and avoids
+            # speeding up the speaker's Chinese or English explanation.
+            options["length_scale"] = .724
         wave, hz = model.synthesize(phrase, **options)
         samples = wave.reshape(-1)
         # The first frication of C and release of H are quieter than their
@@ -37,7 +41,7 @@ def spell(model, text, opts):
         active = torch.nonzero(samples.abs() > .006 * samples.abs().max()).flatten()
         if not active.numel():
             raise ValueError("Missing sound in: " + phrase)
-        cushion = round(.026 * hz)
+        cushion = round((.008 if letter else .019) * hz)
         a = max(0, int(active[0]) - cushion)
         b = int(active[-1]) + cushion + 1
         samples = samples[a:b].clone()
@@ -46,11 +50,62 @@ def spell(model, text, opts):
         samples[:n] *= ramp
         samples[-n:] *= ramp.flip(0)
         if waves:
-            pause = .098 if previous and letter else .182
+            # Two 8ms margins plus this short gap give the second H
+            # a fresh onset. A clause still has a longer breath.
+            pause = .031 if previous and letter else .107
             waves.append(samples.new_zeros(round(pause * hz)))
         waves.append(samples)
         previous = letter
     return torch.cat(waves), hz
+
+
+def lesson_frontend(pronunciations):
+    """Attach the bilingual reading copy to the pinned BertVITS2pp frontend.
+
+    The generated alignment has one group for a whole technical label.
+    This keeps the contextual encoder from treating a command as ordinary
+    prose, or predicting new phones when an acronym changes case. English
+    sentences in the international edition retain their normal G2P path.
+    """
+    from tokenizer.gpt_sovits_tokenizer import GptSovitsTokenizer
+    from tokenizer.gpt_sovits_tokenizer.schema import LanguageSegment, TextAlignment, TokenizedSegment
+    from tokenizer.gpt_sovits_tokenizer.text import SYMBOL_TO_ID, cleaned_text_to_sequence
+
+    class LessonText(GptSovitsTokenizer):
+        def segment(self, text, language="auto", *, exclude_languages=()):
+            if language in {"zh", "chinese"} and ENGLISH.search(text):
+                spans = ENGLISH.split(text)
+                return [LanguageSegment("term" if i % 2 else "zh", token.strip())
+                        for i, token in enumerate(spans) if token.strip()]
+            return super().segment(text, language, exclude_languages=exclude_languages)
+
+        def _encode(self, segments, prepare_alignment):
+            if not any(s.language == "term" for s in segments):
+                return super()._encode(segments, prepare_alignment)
+            symbols, words, languages, alignments = [], [], [], []
+            for span in segments:
+                if span.language == "term":
+                    phones = TERMS[span.text].split()
+                    if not phones or any(p not in SYMBOL_TO_ID for p in phones):
+                        raise ValueError("Check pronunciation for " + span.text)
+                    symbols.extend(phones)
+                    words.append(span.text)
+                    languages.append("en")
+                    if prepare_alignment:
+                        # Frontend._english_alignment distributes this count
+                        # across the encoder's subwords for the label.
+                        word = span.text.replace(" ", "")
+                        alignments.append(TextAlignment("en", len(phones), word, [0, len(phones), 0]))
+                else:
+                    native = super()._encode([span], prepare_alignment)
+                    symbols.extend(native.phone_symbols)
+                    words.append(native.norm_text)
+                    languages.extend(native.languages)
+                    alignments.extend(native.alignments)
+            return TokenizedSegment(cleaned_text_to_sequence(symbols), symbols, "".join(words),
+                                    languages, alignments)
+
+    return LessonText(fast_mode=True, pronunciations=pronunciations)
 
 
 def record(args):
@@ -79,24 +134,7 @@ def record(args):
     torch.set_num_threads(4)
     model = BertVITS2ppInference(CODE / "outputs/曼波.pt", dictionary_path=LEXICON,
                                 bert_model_path=CODE / "pretrained/ModernBERT-CJE-large")
-    # A forced Chinese pass in upstream fast mode can silently discard
-    # Latin words. Split the *reading copy* into explicit language spans,
-    # so the model hears both "Go" and the syllables either side of it.
-    # This needs no probabilistic language detector or extra model.
-    from tokenizer.gpt_sovits_tokenizer import GptSovitsTokenizer
-    from tokenizer.gpt_sovits_tokenizer.schema import LanguageSegment
-
-    class LessonText(GptSovitsTokenizer):
-        def segment(self, text, language="auto", *, exclude_languages=()):
-            if language in {"zh", "chinese"} and re.search("[a-zA-Z]", text):
-                words = r"([a-zA-Z]+(?:[ '-][a-zA-Z]+)*)"
-                spans = re.split(words, text)
-                return [LanguageSegment("en" if i % 2 else "zh", token.strip())
-                        for i, token in enumerate(spans) if token.strip()]
-            return super().segment(text, language, exclude_languages=exclude_languages)
-
-    model.frontend.frontend = LessonText(fast_mode=True,
-                                        pronunciations=model.frontend.frontend.pronunciations)
+    model.frontend.frontend = lesson_frontend(model.frontend.frontend.pronunciations)
     print(model.device, model.speakers, len(pending), "takes", flush=True)
     for i, (beat, lang, target) in enumerate(pending):
         target.parent.mkdir(exist_ok=True, parents=True)

@@ -7,12 +7,12 @@
       {
         "id": "cloud-billing",
         "shot": "cloud:card",
-        "zh": "用 Ollama 订阅，先分清两条路。可以直接连云端，也可以通过电脑上的 Ollama 转发。",
-        "say": "用欧拉玛订阅，先分清两条路。可以直接连云端，也可以通过电脑上的欧拉玛转发。",
+        "zh": "用 Ollama 订阅，可以直接连云端，也可以通过电脑上的 Ollama 转发。我们分别来看。",
+        "say": "用 Ollama 订阅，可以直接连云端，也可以通过电脑上的 Ollama 转发，我们分别来看。  ",
         "en": "With an Ollama plan, you can connect to the cloud directly, or through the app on your computer.",
         "voice_en": "With an Ollama plan, you can connect to the cloud directly, or through the app on your computer.",
-        "take_zh": 23,
-        "rate_zh": 0.815,
+        "take_zh": 5204,
+        "rate_zh": 0.938,
         "take_en": 4,
         "rate_en": 0.965
       },
@@ -43,13 +43,13 @@
       {
         "id": "cloud-model",
         "shot": "cloud:deployed",
-        "zh": "保存后，添加 DeepSeek V4.1 Flash。直连云端，填这个名字就够了。",
-        "say": "保存后，添加 低普西克，微 四点一 弗莱什，直连云端，填这个名字就够了。",
+        "zh": "保存后，添加 DeepSeek V4.1 Flash。直接连云端，填这个名字就够了。",
+        "say": "保存后。添加 DeepSeek。V 四点一 Flash。直接连云端。填这个名字就够了。",
         "en": "Save, then add DeepSeek V4.1 Flash. For the direct connection, use this name without a suffix.",
         "voice_en": "Save, then add deep seek, V four point one Flash. For the direct connection, use this name without a suffix.",
-        "rate_zh": 0.857,
+        "rate_zh": 0.92,
         "rate_en": 0.97,
-        "take_zh": 2101,
+        "take_zh": 5202,
         "take_en": 2104
       },
       {
@@ -83,24 +83,24 @@
         "id": "cloud-signin",
         "shot": "local:signin",
         "zh": "电脑上装了 Ollama，也可以用第二种方法。运行这条命令，在浏览器里登录订阅账号。",
-        "say": "电脑上装了欧拉玛，也可以用第二种方法。运行这条命令，在浏览器里登录订阅账号。",
+        "say": "电脑上装了Ollama，也可以用第二种方法。  运行这条命令，在浏览器里登录订阅账号。  ",
         "en": "If you have the Ollama app, here is the second option. Run this command and sign in with your account.",
         "voice_en": "If you have the Ollama app, here is the second option. Run this command and sign in with your account.",
-        "take_zh": 23,
-        "rate_zh": 0.815,
+        "take_zh": 5203,
+        "rate_zh": 0.86,
         "take_en": 254,
         "rate_en": 0.98
       },
       {
         "id": "cloud-proxy",
         "shot": "local:proxy",
-        "zh": "换成本机地址，密钥留空。模型名后面加英文冒号，再写 cloud。这样还是在云端运行。",
-        "say": "换成本机地址，密钥留空，模型名后面加英文冒号，再写 克劳德，这样还是在云端运行。",
+        "zh": "换成本机地址，密钥留空。在模型名末尾加英文冒号，再加上 cloud。这样用的还是云端模型。",
+        "say": "换成本机地址，密钥留空，在模型名末尾加英文冒号，再加上 cloud，这样用的还是云端模型。  ",
         "en": "Use the local address and leave the key blank. Add a colon followed by cloud. The model still runs in the cloud.",
         "voice_en": "Use the local address and leave the key blank. Add a colon followed by cloud. The model still runs in the cloud.",
-        "rate_zh": 0.857,
+        "rate_zh": 0.938,
         "rate_en": 0.984,
-        "take_zh": 2101,
+        "take_zh": 5204,
         "take_en": 2100
       },
       {
@@ -127,11 +127,11 @@
         "id": "local-install",
         "shot": "local:install",
         "zh": "想让模型在自己的电脑上运行，先去 Ollama 官网，按系统下载安装，打开它。",
-        "say": "想让模型在自己的电脑上运行，先去欧拉玛官网，按系统下载安装，打开它。",
+        "say": "想让模型在自己的电脑上运行。  先去Ollama官网。  按系统下载安装。  打开它。  ",
         "en": "To run a model on your own computer, start here. Download and install the app for your system. Open it.",
         "voice_en": "To run a model on your own computer, start here. Download and install the app for your system. Open it.",
-        "take_zh": 256,
-        "rate_zh": 0.88,
+        "take_zh": 5205,
+        "rate_zh": 0.89,
         "take_en": 32,
         "rate_en": 0.965
       },
@@ -145,7 +145,12 @@
         "rate_zh": 0.871,
         "rate_en": 1.025,
         "take_zh": 2001,
-        "take_en": 2004
+        "take_en": 2004,
+        "sub_en": [
+          "Run this command to download Qwen 3.5.",
+          "This compact four-billion-parameter model reads images and uses tools."
+        ],
+        "breaks_en": [2.96]
       },
       {
         "id": "local-list",
@@ -164,11 +169,11 @@
         "id": "local-channel",
         "shot": "local:channel",
         "zh": "回到模型配置。点添加渠道，名字填 studio，协议用默认的聊天补全。",
-        "say": "回到模型配置。 点添加渠道，名字填 studio。 协议，用默认的聊天补全。",
+        "say": "回到模型配置。   点添加渠道，名字填 studio。   协议，用默认的聊天补全。  ",
         "en": "In model settings, add a new provider. Name it studio. Use Chat Completions.",
         "voice_en": "In model settings, add a new provider. Name it studio. Use Chat Completions.",
-        "take_zh": 54,
-        "rate_zh": 0.86,
+        "take_zh": 4103,
+        "rate_zh": 0.882,
         "take_en": 254,
         "rate_en": 0.98,
         "min": 4.39
@@ -177,11 +182,11 @@
         "id": "local-address",
         "shot": "local:address",
         "zh": "看这条地址，前面用 HTTP。端口填 11434。最后加上斜杠、v1。",
-        "say": "看这条地址。前面用 H。T。T。P。端口填。一一四三四。最后加上斜杠。V 一。",
+        "say": "看这条地址。前面用 HTTP。端口填一一四三四。最后加上斜杠。V 一。",
         "en": "Copy the full address, including the port and the version number at the end.",
         "voice_en": "Copy the full address, including the port and the version number at the end.",
-        "take_zh": 705,
-        "rate_zh": 0.911,
+        "take_zh": 5202,
+        "rate_zh": 0.92,
         "take_en": 713,
         "rate_en": 0.99
       },
@@ -201,12 +206,12 @@
         "id": "local-model",
         "shot": "local:model",
         "zh": "把复制的完整名称粘贴到模型 ID 这一栏，检查小数点和冒号。",
-        "say": "把复制的完整名称粘贴到模型 爱滴 这一栏。检查小数点和冒号。",
+        "say": "把复制的完整名称粘贴到模型 ID 这一栏。检查小数点和冒号。",
         "en": "Paste the full name into the model ID field. Check the decimal point and the colon.",
         "voice_en": "Paste the full name into the model I D field. Check the decimal point and the colon.",
-        "rate_zh": 0.849,
+        "rate_zh": 0.855,
         "rate_en": 0.994,
-        "take_zh": 2000,
+        "take_zh": 4102,
         "take_en": 2003
       },
       {
@@ -228,12 +233,12 @@
         "id": "local-use",
         "shot": "local:active",
         "zh": "保存后点设为主模型。记得让 Ollama 保持运行，第一次加载需要一点时间。",
-        "say": "保存后点设为主模型。  记得让 Ollama 保持运行。  第一次加载需要一点时间。  ",
+        "say": "保存后点设为主模型。    记得让 Ollama 保持运行。    第一次加载需要一点时间。  ",
         "en": "Save and select the model. Keep Ollama running. Loading for the first time can take a moment.",
         "voice_en": "Save and select the model. Keep Ollama running. Loading for the first time can take a moment.",
-        "rate_zh": 0.883,
+        "rate_zh": 0.86,
         "rate_en": 0.976,
-        "take_zh": 2004
+        "take_zh": 5203
       }
     ]
   }

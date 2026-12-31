@@ -1,10 +1,11 @@
-"""An agent installation first. Then three self-service routes to the same check."""
+"""An agent first, then npm, both script options, and the Cargo build."""
 
 from art import (BLUE, DIM, INK, PAPER, TEAL, box, clamp, gloss, label, lerp,
                  paint, pointer, step, width)
 from board import command, editor_insert, folio, mono, panel, spread, terminal_font
-from guidebook import (AUTO_UNIX, AUTO_WIN, EXPORT, FALLBACK, NPM, PROJECT, RELEASES, REQUEST,
-                       RESULTS, SKILL, TEACH, UNIX, UNIX_PATH, WIN, WIN_PATH)
+from guidebook import (AUTO_UNIX, AUTO_WIN, CARGO_ALIASES, CARGO_INSTALL, CARGO_SETUP, CARGO_TOOLS,
+                       EXPORT, FALLBACK, NPM, PROJECT, RELEASES, REQUEST, RESULTS, SAMPLE_VERSION,
+                       SKILL, TEACH, UNIX, UNIX_PATH, WIN, WIN_PATH)
 from ink import guide
 from stage import editor
 
@@ -147,7 +148,9 @@ def command_letters(c, word, events, x, y, size, t, *, waiting=.29, hint=0.):
     pen=x
     for index,(letter,at) in enumerate(zip(word,events,strict=True)):
         reveal=lerp(waiting,1.,step(at-.066,at+.064,t))
-        lift=step(at-.12,at+.035,t)*(1.-step(at+.13,at+.41,t))
+        # The next letter starts about a third of a second later. Release
+        # the key before that onset, including the two adjacent h sounds.
+        lift=step(at-.071,at+.026,t)*(1.-step(at+.091,at+.244,t))
         extra=index==2
         if extra:
             # "One more h" precedes the full spelling in the Chinese edit.
@@ -218,21 +221,20 @@ def parts(c,s,end=False):
 def launch_keys(c,s,after):
     """Count the keys, press them to the recorded spelling, then clear the desk.
 
-    The first Chinese clause already tells the viewer how many keys
-    to expect. One c appears first, followed by the pair of h's. The
-    English introduction points to the terminal, so show all keys there.
+    Both editions now say the command only once. Bring up the three
+    keys before the quicker spelling and press each on its own attack.
     """
     t=s.sec
     leave=step(after-.29,after+.08,t)
     if leave>=1.:
         return
     for i,(letter,at) in enumerate(zip("chh",s.letters,strict=True)):
-        arrive=s.lead+((.27,1.02,1.13) if s.zh else (.03,.13,.23))[i]
+        arrive=s.lead+(.03,.13,.23)[i]
         fade=step(arrive-.21,arrive+.18,t)
         opacity=fade*(1.-leave)
         if not opacity:
             continue
-        press=step(at-.13,at+.046,t)*(1.-step(at+.15,at+.39,t))
+        press=step(at-.074,at+.035,t)*(1.-step(at+.10,at+.255,t))
         x=960.+(i-1)*202.-84.
         y=642.+(1.-fade)*21.-leave*17.
         # A narrow fixed edge stays put while the key face moves down.
@@ -247,7 +249,7 @@ def launch(c,s,tray=False):
     """Type chh on three distinct sounds and show the window after Enter."""
     z,t=s.zh,s.sec
     keys=s.letters
-    after=keys[-1]+.53
+    after=keys[-1]+.364
     top="从终端重新打开浮窗" if z else "Reopen from the terminal"
     title=top if tray else ("启动桌面浮窗" if z else "Launch the floating window")
     label(c,title,100,246,70,718,INK,cap=1700)
@@ -282,7 +284,7 @@ def keyboard(c,s):
     frames=[("Windows  /  Linux","Alt"),("macOS","Option")]
     for i,(name,mod) in enumerate(frames):
         y=333+i*272
-        at=s.duration*((.364,.679) if z else (.295,.812))[i]
+        at=s.duration*((.325,.684) if z else (.295,.812))[i]
         panel(c,s,(100,y,1717,228),47.)
         label(c,name,166,y+132,48,640,INK)
         for j,key in enumerate((mod,"X")):
@@ -295,6 +297,63 @@ def keyboard(c,s):
         label(c,"+",1457,y+133,50,556,DIM,align=.5)
         guide(c,"line",(1173,y+198,551,7),s.sec,at,.74,i,
               tip=s.sec<at+1.10,size=5.9,lift=.09)
+
+
+def cargo(c,s,part):
+    """Show common build steps once, with independent OS-specific stops."""
+    z,t,d=s.zh,s.sec,s.duration
+    if part=="tools":
+        command(c,s,"检查 Rust 和 Cargo" if z else "Check Rust and Cargo",
+                [(line,"") for line in CARGO_TOOLS],
+                "安装 Rust    /    rustup.rs" if z else "Install Rust    /    rustup.rs")
+    elif part=="native":
+        spread(c,s,"编译前准备" if z else "Before you build",[
+            ("编译器" if z else "Compilers","C    /    C++"),
+            ("构建工具" if z else "Build tools","CMake    /    Perl"),
+            ("x86    /    x86-64","NASM")],ticks=(.103,.329,.792) if z else (.105,.39,.799))
+    elif part=="version":
+        # Only the on-screen example contains the demonstration number.
+        # Mark the leading tag letter, then carry the remainder across.
+        label(c,"复制发布版本号" if z else "Copy the release version",100,240,70,719,INK)
+        panel(c,s,(91.,302.,1736.,560.),49.)
+        mono(c,RELEASES,161.,412.,42,1577,BLUE)
+        left=266.
+        h=88.
+        cell=terminal_font(h).measureText("M")
+        label(c,"示例标签" if z else "Example tag",left,562,42,620,DIM)
+        label(c,"输入的版本号" if z else "Version to enter",1089,562,42,620,DIM)
+        mono(c,"v"+SAMPLE_VERSION,left,700,h)
+        at=.319 if z else .378
+        guide(c,"ring",(left-12.,611.,cell+18.,114.),t,at*d,.64,1,size=5.2,lift=.09)
+        k=step(d*(at+.056),d*(at+.145),t)
+        label(c,"→",913,696,85,625,BLUE,k,align=.5)
+        w=mono(c,SAMPLE_VERSION,1089,700,h,rgb=BLUE,fraction=step((at+.112)*d,(at+.245)*d,t))
+        guide(c,"line",(1089.,734.,w,6.),t,(at+.271)*d,.72,2,size=5.8)
+    elif part=="platform":
+        spread(c,s,"按系统选一组" if z else "Choose your system",[
+            ("Windows x64","Visual Studio    /    MSVC"),
+            ("macOS 14+","Xcode Command Line Tools"),
+            ("Linux x86-64 GNU","libstdc++.a")],columns=640,choices=(.094,.291,.489))
+    elif part in CARGO_SETUP:
+        # In each block the version prompt is deliberately the last line.
+        # The terminal stays open for the common command that follows.
+        title={"win":"Windows x64    /    PowerShell","mac":"macOS 14+    /    Terminal",
+               "linux":"Linux x86-64 GNU    /    Terminal"}[part]
+        focus={"win":(0,"+crt-static"),"mac":(0,"14.0"),"linux":(0,"''")}[part]
+        at={"win":.606 if z else .548,"mac":.548,"linux":.591 if z else .493}[part]
+        command(c,s,title,[(v,"") for v in CARGO_SETUP[part]],
+                "出现提示后，粘贴去掉 v 的版本号，按回车" if z else
+                "At the prompt, paste the version without the v and press Enter.",emphasis=focus,mark_at=at)
+    elif part=="build":
+        command(c,s,"编译并安装" if z else "Build and install",[(CARGO_INSTALL,"")],
+                "在刚才的终端继续" if z else "Use the same terminal.",
+                emphasis=(0,'"$cyberhandVersion"'))
+    elif part=="aliases":
+        command(c,s,"创建短命令" if z else "Create both short commands",[(CARGO_ALIASES,"")],
+                "cyberhand    →    ch                   cyberhand-harness    →    chh",
+                emphasis=(0,"install-aliases"))
+    else:
+        raise KeyError(part)
 
 
 def draw(c,s,op):
@@ -315,20 +374,23 @@ def draw(c,s,op):
             editor_insert(c,s,"learn","让 CyberHand 教你" if z else "Ask CyberHand to teach you")
         elif op=="lesson":
             spread(c,s,"从哪一步开始" if z else "Choose where to start",[
-                ("第一次安装" if z else "New here","一键安装" if z else "One-command installation"),
+                ("第一次安装" if z else "New here","npm    /    官方脚本    /    Cargo" if z else "npm    /    Official scripts    /    Cargo"),
                 ("已经装好" if z else "Already installed","接入模型" if z else "Connect a model"),
                 ("已经配置好" if z else "Model ready","发送第一条消息" if z else "Send your first message"),
             ],1)
         else:
             raise KeyError(op)
         return
-    if op in ("parts","result"):
+    if op.startswith("cargo-"):
+        cargo(c,s,op.removeprefix("cargo-"))
+    elif op in ("parts","result"):
         parts(c,s,op=="result")
     elif op=="terminal":
         spread(c,s,"打开终端" if z else "Open a terminal",[
             ("Windows","开始菜单    /    搜索「终端」" if z else "Start menu    /    Search for Terminal"),
             ("macOS","聚焦搜索    /    终端" if z else "Spotlight    /    Terminal"),
-            ("Linux","应用菜单    /    终端" if z else "Applications    /    Terminal")])
+            ("Linux","应用菜单    /    终端" if z else "Applications    /    Terminal")],
+            choices=(.079,.568,.795) if z else (.095,.56,.783))
     elif op in ("versions","verify","success"):
         results(c,s,op)
     elif op=="node":
@@ -337,14 +399,17 @@ def draw(c,s,op):
               "安装 npm" if z else "Get npm")
     elif op=="choice":
         spread(c,s,"选一种方法" if z else "Choose one method",[
-            ("有 npm" if z else "Have npm","继续看这一节" if z else "Continue with this chapter"),
-            ("先检查脚本" if z else "Review the script","下一节    /    下载并检查" if z else "Next chapter    /    Inspect the installer")],1)
+            ("npm","继续看这一节" if z else "Continue with this chapter"),
+            ("官方脚本" if z else "Official script","一键安装    /    先检查再运行" if z else "Run immediately or review it first"),
+            ("Cargo","从源码编译安装" if z else "Build from source")],
+            choices=(.224,.521,.817) if z else (.186,.439,.773))
     elif op in ("install","policy"):
         policy=op=="policy"
         title=("PowerShell 禁止运行脚本" if z else "PowerShell blocks the script") if policy else (
             "用 npm 安装" if z else "Install with npm")
         command(c,s,title,[(FALLBACK if policy else NPM,"")],
-                emphasis=(0,"npm.cmd" if policy else "--allow-scripts=cyberhand"))
+                emphasis=(0,"npm.cmd" if policy else "--allow-scripts=cyberhand"),
+                mark_at=(.544 if z else .476) if policy else 0.)
     elif op in ("auto-win","auto-unix"):
         automatic(c,s,op=="auto-win")
     elif op in ("skip","next-path"):
@@ -357,7 +422,8 @@ def draw(c,s,op):
         spread(c,s,"选择官方安装脚本" if z else "Choose a release script",[
             ("Windows   ·   x64","install.ps1"),
             ("macOS 14+   ·   Apple Silicon / Intel","install.sh"),
-            ("Linux   ·   x64  glibc","install.sh")],columns=940,terminal=True)
+            ("Linux   ·   x64  glibc","install.sh")],columns=940,terminal=True,
+            choices=(.416,.639,.799) if z else (.435,.648,.81))
     elif op=="release":
         spread(c,s,"下载并检查脚本" if z else "Download and check the script",[
             ("GitHub",RELEASES),
@@ -366,18 +432,18 @@ def draw(c,s,op):
     elif op=="folder":
         spread(c,s,"在脚本所在文件夹打开终端" if z else "Open a terminal in the script folder",[
             ("Windows","PowerShell    /    Get-Item .\\install.ps1"),
-            ("macOS  /  Linux","Terminal    /    ls ./install.sh")],terminal=True)
+            ("macOS  /  Linux","Terminal    /    ls ./install.sh")],terminal=True,choices=(.159,.52))
     elif op=="win":
         command(c,s,"在 PowerShell 里安装" if z else "Install in PowerShell",[(WIN,"")],
                 "安装位置    "+WIN_PATH if z else "Install folder    "+WIN_PATH,
-                emphasis=(0,r'$HOME\.local\bin'))
+                emphasis=(0,r'$HOME\.local\bin'),mark_at=.627 if z else .516)
     elif op=="unix":
         command(c,s,"在 macOS 或 Linux 上安装" if z else "Install on macOS or Linux",[(UNIX,"")],
                 "安装位置    "+UNIX_PATH if z else "Install folder    "+UNIX_PATH,
                 emphasis=(0,"both"))
     elif op=="path":
         spread(c,s,"把安装目录加入 PATH" if z else "Add the folder to PATH",[
-            ("Windows",WIN_PATH),("macOS  /  Linux",UNIX_PATH)],terminal=True)
+            ("Windows",WIN_PATH),("macOS  /  Linux",UNIX_PATH)],terminal=True,choices=(.131,.481))
     elif op=="winpath":
         spread(c,s,"Windows 用户变量" if z else "Windows user variables",[
             ("开始菜单" if z else "Start","编辑账户的环境变量" if z else "Edit environment variables for your account"),

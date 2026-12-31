@@ -19,15 +19,16 @@ from scipy.signal import resample_poly
 import skia as sk
 
 import art
-from course import ASSETS, BUILD, CATALOG, LANG, RELEASE, signature, spoken
+from course import ASSETS, BUILD, CATALOG, LANG, RELEASE, signature, spoken, terms
 from examples import DEMO, VARIABLE, files, models, selection
 from export import BASE, navigation, subtitles
 from film import draw, expose, groups, index
 from ink import timings
 from providers import CAPS, key
 from stage import Camera
-from guidebook import (AUTO_UNIX, AUTO_WIN, CLOUD_ID, GET_UNIX, GET_WIN, GO_KEY, LOCAL_ID,
-                       OBSERVED, RESULTS, SAMPLE_VERSION, UNIX, WIN, terminal_receipt)
+from guidebook import (AUTO_UNIX, AUTO_WIN, CARGO_ALIASES, CARGO_INSTALL, CARGO_SETUP, CARGO_TOOLS,
+                       CLOUD_ID, FALLBACK, GET_UNIX, GET_WIN, GO_KEY, LOCAL_ID, NPM, OBSERVED,
+                       RESULTS, SAMPLE_VERSION, UNIX, WIN, terminal_receipt)
 from mix import METER, vocal
 from notes import PROMPTS, agent_call, docs
 from timeline import AUDIO, RATE, cut, manifest, voice
@@ -178,6 +179,11 @@ def delivery(cue, wav):
     if name=="npm-components":
         words.insert(0,(0,"ch"))
     for n,command in words:
+        # Still two separate attacks, but no deliberate half-second
+        # spelling pauses. Check the actual key timings in both languages.
+        onsets=marks[n:] if n<0 else marks[:len(command)]
+        require(all(.21<=b-a<=.385 for a,b in zip(onsets,onsets[1:])),
+                "Keep the spoken command brisk: "+name)
         start=cue.letters[n]
         last=cue.letters[n+len(command)-1]
         require(any(a<=start and last+.24<b and re.search(r"\b"+command+r"\b",text)
@@ -286,9 +292,17 @@ def materials(folder,cues):
     # breaks and nested arrays. Verify scripts against the command strings
     # that the composited terminal wraps for readability.
     fields = {ch["id"]:ch["fields"] for ch in public["chapters"]}
+    require(list(fields)[:9]==["skill","npm","auto","scripts","path","cargo","check","tray","connect"],
+            "Keep the script routes adjacent and lead the self-install options with npm")
+    require([v for _,v in fields["npm"]]==["node --version","npm --version",NPM,FALLBACK],
+            "Check the npm walkthrough against the notes")
     require([value for _,value in fields["auto"]]==[AUTO_WIN,AUTO_UNIX], "Changed script command")
     require([value for _,value in fields["scripts"]]==[GET_WIN,WIN,GET_UNIX,UNIX],
             "Keep download and review before execution for each OS")
+    cargo=[v for _,v in fields["cargo"]]
+    require(cargo==["\n".join(CARGO_TOOLS),*("\n".join(CARGO_SETUP[k]) for k in ("win","mac","linux")),
+                    CARGO_INSTALL,CARGO_ALIASES] and all(SAMPLE_VERSION not in v for v in cargo),
+            "Use a supplied release version and create both short commands after compilation")
     for key in CATALOG:
         chapter = "local" if key=="studio" else key
         examples = [json.loads(v) for _,v in fields[chapter] if v.startswith("{")]
@@ -324,6 +338,8 @@ def materials(folder,cues):
         for c in cues:
             block=f"### {c.row['id']}\n\n{spoken(c.row,lang).strip()}\n"
             require(block in reading,"Missing TTS copy: "+c.row["id"])
+            for word, phones in terms(spoken(c.row, lang)).items():
+                require(f"- `{word}`  ·  `{phones}`" in reading, "Missing technical reading: "+word)
         require(all("赛博憨豆" not in text for text in (script,notes,json.dumps(public,ensure_ascii=False))),
                 "Phonetic spelling belongs only in the TTS script")
     with Image.open(folder/(prefix+".jpg")) as poster:

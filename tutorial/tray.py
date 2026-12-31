@@ -81,7 +81,7 @@ def find(c,s):
     c.drawLine(941,693,960,674,stroke)
     c.drawLine(960,674,979,693,stroke)
     label(c,"显示隐藏的图标" if z else "Show hidden icons",1046,698,41,590,DIM,a,cap=727)
-    guide(c,"arrow",(1120,804,-103,-75),t,d*.715,.69,1,size=6.5,lift=.1)
+    guide(c,"arrow",(1120,804,-103,-75),t,d*(.787 if z else .712),.69,1,size=6.5,lift=.1)
 
 
 def show(c,s):
@@ -104,7 +104,7 @@ def show(c,s):
 
 def settings(c,s):
     z,t,d=s.zh,s.sec,s.duration
-    a,b=(.296*d,.503*d) if z else (.21*d,.387*d)
+    a,b=(.283*d,.465*d) if z else (.244*d,.387*d)
     if t<a+.12:
         section(c,s,"Windows","右键单击" if z else "Right-click","托盘图标" if z else "Tray icon")
         badge(c,s,1255.,516.,180.,a)
@@ -117,7 +117,7 @@ def settings(c,s):
                 "快捷键" if z else "Keyboard shortcuts","选择麦克风" if z else "Choose microphone")
         x,y,k,row,step_y=popup(c,s,"preferences",zoom=1.81)
         for i,n in enumerate((47.,85.) if z else (121.,130.)):
-            at=d*((.606,.732) if z else (.64,.831))[i]
+            at=d*((.591,.719) if z else (.64,.831))[i]
             guide(c,"line",(x+21.*k,y+(row+i*step_y+11)*k,n*k,3.),t,
                   at,.53,i,tip=at-.18<t<at+.58,size=4.65,lift=.07)
 
