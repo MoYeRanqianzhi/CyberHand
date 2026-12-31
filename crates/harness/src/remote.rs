@@ -965,10 +965,7 @@ impl App {
                 || input.native()
                 || input.editing_command()
                 || input.intent(true).is_none()
-                || self
-                    .preview
-                    .as_ref()
-                    .is_some_and(|v| v.picker.line.is_some())
+                || self.query_line().is_some()
             {
                 return Err("draft_unavailable");
             }
@@ -1186,6 +1183,7 @@ impl App {
         status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
         status["replaying"] = json!(self.replaying());
         status["attachments"] = json!(input.files.len());
+        status["editing_command"] = json!(input.editing_command() || self.query_line().is_some());
         status["traffic_lights"] = json!(c.app.traffic_lights);
         status["uniform_text"] = json!(c.app.uniform_text);
         status["frosted_glass"] = json!(c.app.frosted_glass);
@@ -1357,11 +1355,11 @@ impl App {
             Operation::Attach { files, focus } => {
                 let editing = self.input().editing_command()
                     || !self.input().pending.is_empty()
-                    || self.preview.as_ref().is_some_and(|v| {
-                        v.picker.line.is_some()
-                            || v.panel.settings
-                            || (focus && v.showcase.is_some())
-                    });
+                    || self.query_line().is_some()
+                    || self
+                        .preview
+                        .as_ref()
+                        .is_some_and(|v| v.panel.settings || (focus && v.showcase.is_some()));
                 if self.engine.duplex().is_some()
                     || self.engine.preparing
                     || self.engine.dictation.is_some()
@@ -1432,10 +1430,7 @@ impl App {
                     Ok(error("busy"))
                 } else if self.providers.as_ref().is_some_and(|e| e.dirty())
                     || !input.empty()
-                    || self
-                        .preview
-                        .as_ref()
-                        .is_some_and(|v| v.picker.line.is_some())
+                    || self.query_line().is_some()
                 {
                     Ok(error("draft_pending"))
                 } else {

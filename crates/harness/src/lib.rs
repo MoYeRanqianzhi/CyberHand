@@ -1403,6 +1403,9 @@ struct App {
     #[cfg(target_os = "linux")]
     unmapping: Option<Arc<Window>>,
     parked: Input,
+    // Only the edit and selection survive a hide. Recreate suggestions
+    // against the latest task and catalog instead of reviving old actions.
+    parked_line: Option<Input>,
     resources: Option<Resources>,
     controls: Controls,
     // A reload can change the pin, microphone destination and access
@@ -1436,6 +1439,12 @@ struct App {
 impl App {
     fn input(&self) -> &Input {
         self.preview.as_ref().map_or(&self.parked, |v| &v.input)
+    }
+
+    fn query_line(&self) -> Option<&Input> {
+        self.preview
+            .as_ref()
+            .map_or(self.parked_line.as_ref(), |v| v.picker.line.as_ref())
     }
 
     fn input_mut(&mut self) -> &mut Input {
@@ -1552,7 +1561,8 @@ impl App {
                 // No stale picker, click release or preview can compete
                 // with the first spoken syllable for the visible surface.
                 v.panel = Panel::default();
-                v.picker.set("");
+                // Suspend the menu, not a partially typed command. Its
+                // choices will be rebuilt after activation below.
                 v.showcase = None;
                 v.pressed = None;
                 v.dragging = false;
@@ -1578,7 +1588,8 @@ impl App {
             v.focus();
         } else {
             self.parked.set_voice(self.controls.voice());
-            let started = activation.begin(&mut self.parked);
+            let started =
+                (keyword || self.parked_line.is_none()) && activation.begin(&mut self.parked);
             let first_editor = self.resources.is_none();
             let mut v = Preview::prepare(
                 events,
@@ -1590,7 +1601,12 @@ impl App {
                 sharing,
             )?;
             self.controls.chinese = v.line.chinese;
-            if self.controls.wake_failed {
+            if let Some(line) = self.parked_line.take() {
+                v.picker.line = Some(line);
+                v.window.set_ime_allowed(true);
+                v.refresh_picker(&self.controls);
+                v.window.request_redraw();
+            } else if self.controls.wake_failed {
                 v.panel = Panel::notice(self.controls.tr(
                     "快捷键不可用，请用 /shortcuts 更改",
                     "Shortcut unavailable. Change it in /shortcuts",
@@ -1759,10 +1775,13 @@ impl App {
                 pending.defer();
                 return Ok(());
             }
-            if v.input.command().is_some() {
+            if v.input.command().is_some()
+                || (v.picker.line.is_some() && v.input.recording() == audio::State::Off)
+            {
                 return Ok(());
             }
-            v.end_picker();
+            // A voice send can coexist with a partially typed local
+            // command. Leave the command for the next explicit Enter.
             // Enter semantics avoid starting an empty turn or stopping a
             // running one when a second global hotkey arrives late.
             v.submit_draft(true);
@@ -2093,10 +2112,7 @@ impl App {
             || self.insertion_pending()
             || self.encoding_snip
             || self.pasting.is_some()
-            || self
-                .preview
-                .as_ref()
-                .is_some_and(|v| v.picker.line.is_some())
+            || self.query_line().is_some()
     }
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
@@ -2335,6 +2351,10 @@ impl App {
                     v.recorder.set(v.input.device_state())?;
                     v.input.pending.clear();
                     v.input.hovering_files = false;
+                    self.parked_line = v.picker.line.take().filter(|line| !line.value().is_empty());
+                    if let Some(line) = &mut self.parked_line {
+                        line.pending.clear();
+                    }
                     self.parked = v.input;
                     self.resources = Some(Resources {
                         gpu: v.canvas.renderer.gpu.clone(),

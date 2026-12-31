@@ -382,10 +382,9 @@ impl App {
                 .providers
                 .as_ref()
                 .is_some_and(|editor| editor.visible())
+            || self.query_line().is_some()
             || self.preview.as_ref().is_some_and(|v| {
-                v.picker.line.is_some()
-                    || v.showcase.is_some()
-                    || (v.panel.active() && v.panel.expires.is_none())
+                v.showcase.is_some() || (v.panel.active() && v.panel.expires.is_none())
             })
             || backup.pin != self.controls.app.pinned_session
             || !backup.editor.can_restore(self.input())

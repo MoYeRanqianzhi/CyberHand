@@ -2383,7 +2383,17 @@ mod tests {
             app.change_profile(select("a"))?;
             assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
             assert_eq!(app.input().value(), "First part edited");
+            app.controls.available = true;
+            app.execute(events, Command::Key(crate::Shortcut::HideAll))?;
+            assert!(app.preview.is_none());
+            assert_eq!(app.query_line().unwrap().value(), "/effort low");
+            assert!(matches!(
+                app.submit_message(None, vec![], true, None, false, &mut None),
+                Err("draft_unavailable")
+            ));
             app.change_profile(select("b"))?;
+            app.show(events)?;
+            assert_eq!(app.input().value(), "First part edited");
             let v = app.preview.as_mut().unwrap();
             assert_eq!(v.panel.accept(), Some(low.clone()));
             v.end_picker();
