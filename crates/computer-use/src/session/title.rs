@@ -39,6 +39,16 @@ pub fn display_line(text: &str, limit: usize) -> String {
     line
 }
 
+// A short number can be a PIN even when its explanation follows a
+// sentence break. Check the bounded opening before extracting a subject.
+// Keep ordinary dates and verbs such as "pin this chat" usable.
+fn reveals_code(text: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)验证码|校验码|动态码|密码|口令|安全码|(?-u:\b)(?:pin|otp|totp)(?-u:\b)|(?:one[ -]?time|verification|security|access|login|authentication)[ -]?(?:code|password)|password|passcode").unwrap()
+    });
+    text.chars().any(char::is_numeric) && CODE.is_match(text)
+}
+
 // Apply this to model suggestions as well as local subjects. Suppress the
 // whole suggestion when it resembles a private value. Truncating a token or
 // removing just the word "password" can still reveal its useful half.
@@ -46,7 +56,7 @@ fn safe(text: &str) -> bool {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)密码|口令|密钥|验证码|令牌|password|passwd|passcode|secret|token\b|api[ _-]?key|authorization|bearer\b|sk-|gh[pousr]_|npm_|[a-z0-9_-]{24}|[0-9]{6}|[@\\/=$<>{}]|://|[^\s]+\.(?:txt|pdf|png|jpg|jpeg|json|md|xlsx?|docx?|wav|mp3|mp4)\b").unwrap()
     });
-    text.chars().any(char::is_alphanumeric) && !PRIVATE.is_match(text)
+    text.chars().any(char::is_alphabetic) && !PRIVATE.is_match(text) && !reveals_code(text)
 }
 
 /// A model-proposed label is optional metadata. Invalid labels are ignored
@@ -67,6 +77,9 @@ pub fn local_title(request: &str) -> Option<String> {
         Regex::new(r"(?i)^(?:(?:你好|麻烦你?|请你?|帮我|能否|可以帮我|我想让你|我想要|请帮忙|能不能)[ ，,]*|(?:please|could you|can you|would you|help me)\s+)+").unwrap()
     });
     let opening = &request[..request.floor_char_boundary(2048)];
+    if reveals_code(opening) {
+        return None;
+    }
     let line = opening
         .lines()
         .map(str::trim)
@@ -162,6 +175,9 @@ fn visit(home: &Path, mut receive: impl FnMut(Name)) -> Result<()> {
         }
         if let Ok(mut entry) = serde_json::from_slice::<Name>(&line)
             && valid(&entry.id)
+            // Suppress unsafe automatic names already in the index too.
+            // Manual names are explicit choices and use the longer limit.
+            && (entry.manual || suggested_title(&entry.title).is_some())
             && let Ok(label) = manual_title(&entry.title)
         {
             entry.title = label;
@@ -304,6 +320,24 @@ mod tests {
         assert!(suggested_title("Science\nHidden").is_none());
         assert!(suggested_title("https://example.org/").is_none());
         assert!(suggested_title(&"长".repeat(49)).is_none());
+    }
+
+    #[test]
+    fn short_codes_do_not_escape_by_preceding_the_description() {
+        for request in [
+            "5831。上面是验证码，请代填。",
+            "输入 PIN 5831",
+            "Type 7204! This is my one-time code",
+            "验证码是１２３４",
+            "OTP 4301",
+            "12-34",
+        ] {
+            assert!(local_title(request).is_none(), "{request}");
+            assert!(suggested_title(request).is_none(), "{request}");
+        }
+        assert!(local_title("处理 2026 年度账单").is_some());
+        assert!(local_title("Pin this chat").is_some());
+        assert_eq!(manual_title("2026").unwrap(), "2026");
     }
 
     #[test]
