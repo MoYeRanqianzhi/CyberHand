@@ -103,8 +103,8 @@ def write_notes(folder,cues,edition):
     title="CyberHand 01  ·  "+TITLE[lang]
     label=LANG[lang]
     credit=("曼波 · AI 合成配音" if z else "Manbo · AI-generated narration")
-    talk=[f"# {title}", "", f"{label}  ·  {credit}", ""]
-    tts=["# CyberHand 01  ·  中国话 TTS 读音稿","",
+    talk=[f"# {title}", "", credit, ""]
+    tts=["# CyberHand 01  ·  TTS 读音稿","",
          "录制时逐段读取下方文本。字幕、讲义和屏幕拼写以正字讲稿为准。", ""]
     aid=[f"# {title}","",credit,"",
          ("安装方式选一种，模型配置选一家。配置后跳到「发送第一条消息」。" if z else

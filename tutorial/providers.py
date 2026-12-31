@@ -65,7 +65,7 @@ def go(c,s,op):
               "创建密钥" if z else "Create a key")
     elif op=="address":
         section(c,s,name,"添加渠道" if z else "Add provider","go",
-                "openai-completions","服务地址" if z else "Base URL")
+                "openai-completions")
         a=step(.36,1.69,t)
         v=track(track(WHOLE,TOP,a),ENDPOINT,step(at*.59,at*.83,t))
         cam=show("blank" if t<1.05 else "name" if t<1.95 else "menu" if t<3.10 else "address",v)
@@ -76,16 +76,14 @@ def go(c,s,op):
         else:
             cam.underline("base_url",t,275.,max(3.14,at*.67),.93)
     elif op=="path":
-        section(c,s,name,"认准这一段" if z else "The Go route",
-                "/inference/go/", "使用 Go 订阅额度" if z else "Bills to your Go plan.")
+        section(c,s,name,"订阅地址" if z else "Go endpoint","/inference/go/")
         cam=show("address",track(ENDPOINT,(509.,238.,2.36),step(.04,1.1,t)))
         # The product uses a 13 point text face with a 12 point inset.
         # Isolate only the word between slashes in the actual route.
         cam.circle("base_url",t,1.16,.88,26.5,offset=198.,variant=3)
     elif op=="missing":
-        section(c,s,name,"别急着保存" if z else "Before you\nsave",
-                "API 密钥" if z else "API key",
-                "还要填会话请求头" if z else "Go also needs\na session header.")
+        section(c,s,name,"保存前" if z else "Before saving",
+                "还要填会话请求头" if z else "Set the session header")
         v=track((509.,238.,2.36),CREDENTIAL,step(-.24,.95,t))
         v=track(v,SESSION,step(.33*at,.66*at,t))
         cam=show("address" if t<.8 else "missing",v)
@@ -115,8 +113,8 @@ def go(c,s,op):
             if dt>1.33:
                 stamp(c,dt-1.33,*at,z)
     elif op=="value":
-        section(c,s,name,"自动带上标识" if z else "Automatic\nvalue",
-                GO_KEY,"每个任务都有自己的标识" if z else "CyberHand adds the ID.")
+        section(c,s,name,"自动填写" if z else "Automatic ID",
+                "每个任务一个标识" if z else "One per task")
         v=track((482.,478.,2.12),WHOLE,step(at*.47,at-.22,t))
         cam=show("channel",v)
         if t<at*.57:
@@ -137,8 +135,7 @@ def go(c,s,op):
         else:
             cam.underline("id",t,56.,at*.56+.19,.66,3)
     elif op=="active":
-        section(c,s,name,"设为主模型" if z else "Use model","go/kimi-k3",
-                "发送第一条消息" if z else "Send your first message.")
+        section(c,s,name,"设为主模型" if z else "Use model","go/kimi-k3")
         save_use(c,s,"go",MODEL)
     else:
         raise KeyError(op)
@@ -158,15 +155,15 @@ def show(c,s,route,op):
         return Camera(c,key(s,route,state),view)
     if op=="card":
         if route=="qwen":
-            spread(c,s,"先看订单在哪儿" if z else "Check where you subscribed",[
+            spread(c,s,"千问订阅入口" if z else "Where to use your Qwen subscription",[
                 ("Qwen Chat","Plus / Pro    ·    千问工具登录" if z else "Plus / Pro    ·    Qwen sign-in"),
                 ("Token Plan","千问 AI 平台或 QwenCloud" if z else "Qianwen or QwenCloud"),
-                ("阿里云百炼" if z else "Model Studio","Token Plan / Coding Plan")],small="千问订阅" if z else "Qwen subscriptions",
+                ("阿里云百炼" if z else "Model Studio","Token Plan / Coding Plan")],
                 columns=655)
         elif route=="cloud":
-            spread(c,s,"两种方式使用订阅" if z else "Two ways to use your plan",[
+            spread(c,s,"连接 Ollama Cloud" if z else "Connect to Ollama Cloud",[
                 ("直接连云端" if z else "Direct cloud","ollama.com    /    API 密钥" if z else "ollama.com    /    API key"),
-                ("通过本机服务" if z else "Through the app","ollama signin")],small="Ollama Cloud",columns=684)
+                ("通过本机服务" if z else "Through the app","ollama signin")],columns=684)
         else:
             tag={"relay":("准备三项","Three things\nto collect"),"token":("获取套餐密钥","Get a plan key"),
                  "qwencloud":("获取套餐密钥","Get a plan key"),"coding":("核对旧套餐","Check the plan")}.get(route)
@@ -174,50 +171,41 @@ def show(c,s,route,op):
     elif op=="access":
         if route=="cloud":
             folio(c,s,name,"ollama.com/settings/keys",("设置","Keys","创建并复制密钥") if z else
-                  ("Settings","Keys","Create and copy a key"),"登录订阅账号" if z else "Sign in first",
-                  foot="订阅账户" if z else "Subscription account")
+                  ("Settings","Keys","Create and copy a key"),"登录订阅账号" if z else "Sign in first")
         elif route=="qwen":
             folio(c,s,name,"platform.qianwenai.com",STEPS["qwen"][1 if z else 2],
-                  "接入 CyberHand" if z else "Connect to\nCyberHand",
-                  foot="千问 AI 平台" if z else "Qianwen developer platform")
+                  "接入 CyberHand" if z else "Connect to\nCyberHand")
         else:
             raise KeyError(route)
     elif op=="types":
         spread(c,s,"按请求路径选协议" if z else "Match the request path",PATHS,terminal=True,
-               columns=775,small="自动补上左边的路径" if z else "The app appends the path")
+               columns=775)
     elif op=="path":
-        spread(c,s,"根地址填到域名为止" if z else "Use only the host",[
+        spread(c,s,"Anthropic 根地址" if z else "Anthropic base URL",[
             ("服务地址" if z else "Base URL",base),("自动补上" if z else "App adds","/v1/messages"),
-            ("请求地址" if z else "Request URL",base+"/v1/messages")],focus=0,terminal=True,small="Anthropic")
+            ("请求地址" if z else "Request URL",base+"/v1/messages")],focus=0,terminal=True)
     elif op=="region":
         if route=="bailian":
-            spread(c,s,"从当前业务空间复制" if z else "Copy the workspace address",[
+            spread(c,s,"百炼业务空间地址" if z else "Model Studio workspace URL",[
                 ("北京" if z else "Beijing",BEIJING),("新加坡" if z else "Singapore",SINGAPORE)],
-                terminal=True,small="替换 {WorkspaceId}" if z else "Replace {WorkspaceId}",columns=335.)
+                terminal=True,columns=335.)
         elif route=="glm":
-            spread(c,s,"编程套餐用专用地址" if z else "Coding Plan endpoint",[
+            spread(c,s,"智谱国内站服务地址" if z else "Zhipu China endpoints",[
                 ("按量计费" if z else "Standard API",base),("Coding Plan",CHINA_CODING)],
-                1,small="智谱国内站" if z else "Zhipu China",terminal=True,columns=468.)
+                1,terminal=True,columns=468.)
         else:
             raise KeyError(route)
     elif op=="channel" and "other" in r:
-        spread(c,s,name+"    /    "+("服务地址" if z else "Base URL"),[
+        spread(c,s,name+"   ·   "+code,[
             ("国内站" if z else "China",base),
             ("Z.ai" if route=="glm" else ("国际站" if z else "International"),r["other"])],
-            terminal=True,small=code,columns=533.)
+            terminal=True,columns=533.)
     elif op=="channel":
         # The lens moves in on the actual filled address. Keep a second,
         # large unbroken string in a glass strip for long domains.
-        detail={
-            "relay":("Keys    /    创建密钥","Keys    /    Create key"),
-            "bailian":("北京地域","Beijing region"),
-            "qwen":("北京    /    套餐专属密钥","Beijing    /    Plan key"),
-            "qwencloud":("QwenCloud 套餐密钥","QwenCloud plan key"),
-            "coding":("Coding Plan 密钥","Coding Plan key"),
-            "token":("北京    /    套餐专属密钥","Beijing    /    Plan key"),
-            "cloud":("直连云端","Direct cloud"),
-        }.get(route,("粘贴 API 密钥","Paste your API key"))
-        section(c,s,name,"添加渠道" if z else "Add provider",code,detail[0 if z else 1],
+        # Keep the exact provider ID near its protocol. A viewer arriving
+        # here via the chapter list can fill both fields at a glance.
+        section(c,s,name,"添加渠道" if z else "Add provider",code,
                 ("渠道 ID    " if z else "Provider ID    ")+route)
         rect=(678.,154.,1155.,542.)
         view=track((636.,240.,1.14),(653.,237.,1.67),step(.03,d*.43,t))
@@ -247,7 +235,6 @@ def show(c,s,route,op):
             cam.circle("api",t,d*.20,.75,178,variant=2,opacity=1-step(d*.41,d*.51,t))
         guide(c,"line",(left,870.,length,5),t,d*.64,.8,s.seed%5,size=5.6)
     elif op=="deployed":
-        meta=route+"/"+model
         select_last=route in ("qwencloud","coding","glm")
         more={
             "relay":("保留斜杠两边的内容","Keep both sides of the slash."),
@@ -257,9 +244,8 @@ def show(c,s,route,op):
             "bailian":("选择当前地域支持的模型","Check the regional catalog."),
             "cloud":("直连云端，末尾不加 -cloud","Direct API, no -cloud suffix."),
             "mimo":("按列表使用小写","Use lowercase."),
-        }.get(route,("文字输入、输出和工具调用","Text in, text out and tools"))
-        section(c,s,name,"添加模型" if z else "Add model",model,more[0 if z else 1],
-                ("保存   /   设为主模型" if z else "Save   /   Use model") if select_last else meta)
+        }.get(route,("",""))
+        section(c,s,name,"添加模型" if z else "Add model",model,more[0 if z else 1])
         # Dual-region chapters also reveal the corresponding native
         # provider before the model form, because the previous beat was
         # a comparison of domains.
@@ -283,7 +269,7 @@ def show(c,s,route,op):
             "token":("自动化调用走按量计费","Use pay as you go for scripts."),
             "kimi":("开发者平台单独计费","The developer API\nhas separate billing."),
             "qwen":("用浮窗交互提问","Use the plan interactively."),
-        }.get(route,("工具调用保持开启","Leave tool calling on."))
+        }.get(route,("",""))
         section(c,s,name,"设为主模型" if z else "Use model",route+"/"+model,more[0 if z else 1])
         if route in ("deepseek","minimax","mimo"):
             # Keep the switch visible during the first clause. Move to
@@ -363,17 +349,17 @@ def openai(c,s,op):
     b,a,m=r["base"],r["api"],r["model"]
     def plate(state,view):
         return Camera(c,key(s,"openai",state),view)
-    def title(zh,en,value="",note="",extra=""):
-        section(c,s,"OpenAI",zh if z else en,value,note,extra)
+    def title(zh,en,value="",note=""):
+        section(c,s,"OpenAI",zh if z else en,value,note)
     if op=="card":
         portal(c,s,"openai","创建密钥" if z else "Create a key")
     elif op=="access":
-        spread(c,s,"查看 API 额度" if z else "Check your API balance",[
+        spread(c,s,"OpenAI 计费方式" if z else "OpenAI billing",[
             ("ChatGPT","网页和客户端会员" if z else "Chat subscription"),
             ("platform.openai.com","Billing    /    API 账单和额度" if z else "Billing    /    API balance")],
-            1,small="分开计费" if z else "Separate billing",columns=720.)
+            1,columns=720.)
     elif op=="add":
-        title("添加渠道","Add provider","/providers","先连接服务商" if z else "Connect the provider first.")
+        title("添加渠道","Add provider","/providers")
         mid=.79*d
         cam=plate("start" if t<mid else "blank",
                   track(WHOLE,(659.,396.,1.76),step(.1,mid-.73,t)) if t<mid else WHOLE)
@@ -389,7 +375,7 @@ def openai(c,s,op):
         else:
             cam.underline("id",t,51,portion+.35,.81,1)
     elif op=="protocol":
-        title("默认协议","Default\nprotocol",a,"选第二项" if z else "Select the second option.")
+        title("默认协议","Default\nprotocol",a)
         mark1=d*.36
         mark2=d*.84
         cam=plate("name" if t<mark1 else "menu" if t<mark2 else "protocol",
@@ -401,8 +387,7 @@ def openai(c,s,op):
         else:
             cam.underline("api",t,112.,mark2+.04,.57,2,tip=False)
     elif op=="address":
-        title("服务地址","Base URL",b,"写到 /v1 为止" if z else "Stop at /v1",
-              "自动补上 /responses" if z else "The app adds /responses.")
+        title("服务地址","Base URL",b,"写到 /v1 为止" if z else "Stop at /v1")
         paste=.345*d
         cam=plate("protocol" if t<paste else "address",
                   track(MENU,(477.,225.,2.19),step(-.21,1.42,t)))
@@ -411,8 +396,7 @@ def openai(c,s,op):
         else:
             cam.underline("base_url",t,159.,paste+.44,.92,2)
     elif op=="channel":
-        title("粘贴密钥","Paste the key","API Key",
-              "只粘到密钥栏" if z else "Only use the key field.")
+        title("粘贴密钥","Paste the key")
         paste=.515*d
         cam=plate("address" if t<paste else "channel",
                   track((477.,225.,2.19),CREDENTIAL,step(-.21,1.15,t)))
@@ -422,8 +406,7 @@ def openai(c,s,op):
             cam.circle("secret",t,paste+.31,.87,150,tip=True)
     elif op=="env":
         title("也能用变量名","Use a variable","OPENAI_API_KEY",
-              "填变量名，密钥栏留空" if z else "Enter the name.\nLeave the key field empty.",
-              "二选一" if z else "Use either method.")
+              "填变量名，密钥栏留空" if z else "Enter the name.\nLeave the key field empty.")
         mid=.49*d
         cam=plate("address" if t<mid else "variable",
                   track(CREDENTIAL,(486.,374.,2.03),step(0.,1.32,t)))
@@ -432,7 +415,7 @@ def openai(c,s,op):
         else:
             cam.underline("api_key_env",t,116.,mid+.24,.93,2)
     elif op=="save":
-        title("保存渠道","Save provider","API Key",
+        title("保存渠道","Save provider","",
               "已设置的环境变量优先" if z else "A set variable takes priority.")
         when=d-.31
         view=track((486.,374.,2.03),WHOLE,step(.14*d,.555*d,t))
@@ -441,8 +424,7 @@ def openai(c,s,op):
         if t<when:
             cam.tap("Save",t,when-.14,.66)
     elif op=="new":
-        title("添加模型","Add model","openai",
-              "在刚保存的渠道下添加" if z else "Under the provider you saved.")
+        title("添加模型","Add model","openai")
         when=d*.84
         cam=plate("saved" if t<when else "empty",
                   track(WHOLE,(825.,179.,1.98),step(.04,1.35,t)) if t<when else DEFAULT)
@@ -474,8 +456,7 @@ def openai(c,s,op):
         else:
             cam.circle(target,t,mid+.4,.78,variant=1)
     elif op=="store":
-        title("设为主模型","Use model",m,
-              "先保存，再选用" if z else "Save, then select.")
+        title("设为主模型","Use model",m)
         save_use(c,s,"openai",CAPS,"image",False)
     elif op=="active":
         title("当前主模型","In use","openai/"+m,

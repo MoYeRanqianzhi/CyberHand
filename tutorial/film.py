@@ -27,7 +27,12 @@ def expose(c,s):
         stage.hero(c,s,closing=True)
     else:
         stage.wall(c,s)
-        stage.mast(c,s)
+        # Center the working area between the top and the subtitles.
+        # Keep the transformation off the optical backdrop and captions.
+        c.save()
+        c.translate(960.,480.)
+        c.scale(1.023,1.023)
+        c.translate(-960.,-535.)
         if kind=="go":
             providers.go(c,s,op)
         elif kind=="open" or kind=="manual":
@@ -38,6 +43,7 @@ def expose(c,s):
             lab.draw(c,s,kind,op)
         else:
             providers.show(c,s,kind,op)
+        c.restore()
 
 
 def draw(c,cue,previous=None,subtitles=True):

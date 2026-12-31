@@ -60,11 +60,11 @@ def panel(c, s, rect=(682.,196.,1148.,656.), radius=49, warm=False):
     return rect
 
 
-def folio(c,s,name,host,lines,tag="",accent=2,foot=None):
+def folio(c,s,name,host,lines,tag="",accent=2):
     """A vertical itinerary for actions outside the CyberHand window."""
     t,z=s.sec,s.zh
     eyebrow=tag or ("获取密钥" if z else "Get your key")
-    section(c,s,name,eyebrow,host,"",foot or ("开发者控制台" if z else "Developer console"))
+    section(c,s,name,eyebrow,host)
     x,y,w,h=panel(c,s)
     x+=101
     y+=142
@@ -97,16 +97,14 @@ def folio(c,s,name,host,lines,tag="",accent=2,foot=None):
             pointer(c,*pos,t,1.65,.52,alpha)
 
 
-def spread(c,s,title,rows,focus=-1,small="",terminal=False,columns=None):
+def spread(c,s,title,rows,focus=-1,terminal=False,columns=None):
     """A full-width comparison print with two to four aligned rows.
 
     The address column stays large enough to compare a prefix, region or
     domain. Long explanations belong in the subtitles and handout.
     """
-    t,z=s.sec,s.zh
-    label(c,title,99,245,65,719,INK,cap=1250)
-    if small:
-        label(c,small,1821,239,29,590,BLUE,align=1,cap=502)
+    t=s.sec
+    label(c,title,99,245,69,719,INK,cap=1705)
     n=len(rows)
     x,y,w,h=panel(c,s,(91.,310.,1736.,552.),44.)
     border=columns or 533.
@@ -131,19 +129,18 @@ def spread(c,s,title,rows,focus=-1,small="",terminal=False,columns=None):
                   tip=t<at+.96, size=5.1,lift=.12)
 
 
-def command(c,s,title,rows,note="",*,enter=True,emphasis=None,copy=None,delay=.6):
+def command(c,s,title,rows,note="",*,enter=True,emphasis=None,delay=.6):
     """Typeset actual commands and stdout, never a desktop screenshot.
 
     The notes and release script share the same unwrapped strings. A
     bracket or arrow can therefore target a precise substring by offset.
     """
-    z,t=s.zh,s.sec
-    label(c,title,98,258,65,725,INK,cap=1240)
-    label(c,copy or ("终端" if z else "Terminal"),1820,249,30,620,BLUE,align=1,cap=526)
+    t=s.sec
+    label(c,title,98,253,69,725,INK,cap=1705)
     n=len(rows)
-    sheet=(90.,331.,1740.,440. if n>1 else 344.)
-    if not note and n==2:
-        sheet=(90.,314.,1740.,532.)
+    # A command on its own deserves more room than a multi-line terminal
+    # comparison. Only keep a separate note when it supplies a new value.
+    sheet=(90.,314.,1740.,532.) if not note else (90.,331.,1740.,440. if n>1 else 344.)
     x,y,w,h=panel(c,s,sheet,47.)
     line=(h-42)/n
     for i,(src,out) in enumerate(rows):
@@ -156,8 +153,8 @@ def command(c,s,title,rows,note="",*,enter=True,emphasis=None,copy=None,delay=.6
         # Offset the prompt outside the command. A viewer copying from a
         # paused frame never has to guess if it belongs to the invocation.
         xx=x+144
-        p=pitch(src,54 if n==1 else 46,w-228)
-        label(c,"›",x+66,y1+1,62,580,BLUE)
+        p=pitch(src,68 if n==1 else 46,w-228)
+        label(c,"›",x+66,y1+1,69 if n==1 else 62,580,BLUE)
         mono(c,src,xx,y1,p,fraction=f,caret=enter and start-.26<t<start+span+.27)
         if out:
             # On the final CLI example the narration first explains the
@@ -171,15 +168,17 @@ def command(c,s,title,rows,note="",*,enter=True,emphasis=None,copy=None,delay=.6
             adv=terminal_font(p).measureText("M")
             guide(c,"line",(xx+adv*idx,y1+19,adv*len(word),7),t,
                   max(1.08,start+span+.46),.88,s.seed%5,size=5.6)
-        elif out:
-            at=start+span+.65 if enter else 2.07+i*2.5
+        elif out and n>1:
+            # Only compare two checks with two ticks. A single result is
+            # annotated by its caller, e.g. the model name in ollama list.
+            at=start+span+.46 if enter else s.duration*(.28+.46*i)
             guide(c,"check",(x+w-159,y1+38,58,43),t,at,.54,i,
                   tip=t<at+.92,lift=.14,size=6.)
     if note:
         label(c,note,106,y+h+88,36,552,DIM,cap=1692)
 
 
-def editor_insert(c,s,after,heading,action="",when=.38,submit=False,extra=""):
+def editor_insert(c,s,after,heading,action="",when=.38):
     """Present the editor as a single optical object, at native proportions."""
     from stage import editor
     t,d,z=s.sec,s.duration,s.zh
@@ -193,24 +192,22 @@ def editor_insert(c,s,after,heading,action="",when=.38,submit=False,extra=""):
     editor(c,s,"welcome" if t<cut and after!="welcome" else after,(x,y,w,w*640/3120))
     if action:
         tw=label(c,action,960.,826,43,605,BLUE,align=.5,cap=1480)
-        if extra:
-            label(c,extra,960.,889,31,500,DIM,align=.5,cap=1535.)
-    if after=="welcome":
-        guide(c,"ring",(x+91,y+69,w-182,182.),t,.82,1.25,s.seed%4,size=5.2)
-        return
     pt=(x+w*.193,y+w*.098)
     if t<cut+.85:
         pos=travel((pt[0]+259,pt[1]+88),pt,(t-leap+.79)/.73,-36.)
         pointer(c,*pos,t,2.,1.-step(0.,.18,abs(t-leap)),
                 step(.02,.39,t)*(1.-step(cut+.26,cut+.85,t)))
         click(c,*pt,t-leap)
-    # Pressing Enter activates the keyboard command. Only a task draft
-    # gets a click on Send. Slash suggestions have different behavior.
-    if submit:
-        when=max(cut+1.83,d-.75)
-        q=(x+w*.894,y+w*.096)
-        p=travel((x+w*.583,y+w*.127),q,(t-when+1.06)/1.02,-65.)
-        pointer(c,*p,t,2.,1.-step(0.,.14,abs(t-when)),step(when-1.07,when-.74,t))
-        click(c,*q,t-when)
-    elif action:
-        guide(c,"line",(960.-tw*.5,846,tw,5),t,max(cut+1.39,d*.65),.82,0,size=5.2)
+    if action:
+        guide(c,"line",(960.-tw*.5,846,tw,5),t,min(d-.96,max(cut+.89,d*.59)),
+              .72,0,size=5.2)
+    else:
+        # The live draft already contains the example. Point to the phrase
+        # inside that draft instead of restating it below the input box.
+        # Pixel spans measured on the zh/en native drafts at this scale.
+        # Underline the words referring to the skill or to the show call.
+        offset,span={
+            "learn": (249.,213.) if z else (662.,282.),
+            "hello": (249.,278.) if z else (249.,290.),
+        }[after]
+        guide(c,"line",(x+offset,y+206,span,7),t,d*.59,.74,2,size=5.1)

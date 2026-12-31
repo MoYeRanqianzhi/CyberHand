@@ -17,7 +17,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
-from art import clamp, width
+from art import width
 from course import ASSETS, BUILD, LANG, chapters, signature, take
 
 RATE = 48000
@@ -187,17 +187,12 @@ class Cue:
     seed: int
     raw: bool=False
     section_start: float=0.
-    section_length: float=0.
     sec: float=0.
     subs: tuple=()
 
     @property
     def zh(self):
         return self.lang=="zh"
-
-    @property
-    def name(self):
-        return LANG[self.lang]
 
     @property
     def start(self):
@@ -210,10 +205,6 @@ class Cue:
     @property
     def clock(self):
         return self.start+self.sec
-
-    @property
-    def section(self):
-        return clamp((self.clock-self.section_start)/self.section_length)
 
     @property
     def caption(self):
@@ -244,7 +235,6 @@ def cut(lang,fps,selection=(),isolated=(),raw=False):
             first+=count
         for cue in group:
             cue.section_start=begin
-            cue.section_length=first/fps-begin
             result.append(cue)
     missing = set(isolated or ()) - {c.row["id"] for c in result}
     if not result or missing:

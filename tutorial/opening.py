@@ -24,7 +24,6 @@ def page(c,s,copy=False):
     lines=[chunks[0]+chunks[1],chunks[2]+"/",chunks[3][1:],chunks[4].strip()]
     x,y,w,h=panel(c,s,(98.,165.,1722.,718.),47.)
     label(c,PROJECT,x+68,y+86,36,630,BLUE)
-    label(c,"README.md" if z else "README.en.md",x+w-69,y+83,28,570,DIM,align=1)
     c.drawLine(x+68,y+125,x+w-68,y+125,paint(DIM,.24,1.5))
     label(c,heading,x+68,y+226,61,690,INK)
     left=x+71
@@ -46,10 +45,7 @@ def page(c,s,copy=False):
             pos=(xx+f*measure+1,yy+2)
             pointer(c,*pos,t,1.87,.9,1.-step(d*.52,d*.69,t))
     if copy:
-        tag="发给你的 Agent" if z else "Send to your agent"
-        a=step(d*.45,d*.65,t)
-        label(c,tag,1743,386,36,645,BLUE,a,1.,548)
-        guide(c,"check",(1650,740,62,57),t,d*.69,.67,3,size=7.)
+        guide(c,"check",(1650,740,62,57),t,d*.66,.6,3,size=7.)
 
 
 def results(c,s,step_name):
@@ -67,8 +63,9 @@ def results(c,s,step_name):
         # The color change is a line drawn beneath real output, never a
         # substitute success message or a made-up package version.
         for i,name in enumerate(["cyberhand","cyberhand-harness"]):
-            guide(c,"line",(234.,509.+245*i+15,len(name)*22.8,6.),s.sec,.42+2.5*i,.78,i,
-                  tip=s.sec<1.45+2.5*i,size=5.1,lift=.03)
+            at=.42+i*s.duration*.46
+            guide(c,"line",(234.,524.+245*i,len(name)*22.8,6.),s.sec,at,.74,i,
+                  tip=s.sec<at+1.,size=5.1,lift=.03)
 
 
 def teach(c,s,tutor):
@@ -79,15 +76,14 @@ def teach(c,s,tutor):
         words=TEACH[s.lang]
         a,b=words.split("。",1) if z else words.split(". ",1)
         panel(c,s,(201.,372.,1518.,403.),54)
-        label(c,"发给助手" if z else "Ask your agent",287,466,34,620,BLUE)
-        label(c,a+("。" if z else "."),286,583,53,617,INK,cap=1332)
-        w=label(c,b,287,685,45,532,DIM,cap=1312)
-        guide(c,"line",(282,705,w,6),t,d*.52,1.02,1,size=6.)
+        label(c,a+("。" if z else "."),286,539,53,617,INK,cap=1332)
+        w=label(c,b,287,652,45,532,DIM,cap=1312)
+        guide(c,"line",(282,672,w,6),t,d*.52,1.02,1,size=6.)
         return
     folio(c,s,"cyberhand-install","SKILL.md",
           ("安装或更新","检查命令和版本","解决找不到命令的问题") if z else
           ("Install or update","Check both commands","Fix a missing command"),
-          "打开安装指南" if z else "Open the skill",foot="项目里的安装指南" if z else "In the repository")
+          "安装 Skill" if z else "Install skill")
 
 def parts(c,s,end=False):
     z,t,d=s.zh,s.sec,s.duration
@@ -143,9 +139,9 @@ def draw(c,s,op):
     intro=s.row["shot"].startswith("open:")
     if intro:
         if op=="agent":
-            folio(c,s,"01","Agent",("读取网页","运行本地命令","帮你安装 CyberHand") if z else
+            folio(c,s,"","",("读取网页","运行本地命令","安装 CyberHand") if z else
                   ("Read web pages","Run local commands","Install CyberHand"),
-                  "已有助手" if z else "Use your agent",foot="第一种方法" if z else "Method one")
+                  "让助手代装" if z else "Use your agent")
         elif op in ("copy","paste"):
             page(c,s,op=="paste")
         elif op=="verify":
@@ -153,14 +149,13 @@ def draw(c,s,op):
         elif op in ("tutor","skill"):
             teach(c,s,op=="tutor")
         elif op=="learn":
-            editor_insert(c,s,"learn","也可以让 CyberHand 教你" if z else "Let CyberHand teach you",
-                          "配好模型后，直接在浮窗里提问" if z else "Ask in the floating window after setup")
+            editor_insert(c,s,"learn","让 CyberHand 教你" if z else "Ask CyberHand to teach you")
         elif op=="lesson":
-            spread(c,s,"接下来，从这里开始" if z else "Choose where to start",[
+            spread(c,s,"从哪一步开始" if z else "Choose where to start",[
                 ("第一次安装" if z else "New here","手动安装" if z else "Install the programs"),
                 ("已经装好" if z else "Already installed","接入模型" if z else "Connect a model"),
                 ("已经配置好" if z else "Model ready","发送第一条消息" if z else "Send your first message"),
-            ],1,small="按章节跳转" if z else "Jump by chapter")
+            ],1)
         else:
             raise KeyError(op)
         return
@@ -174,9 +169,9 @@ def draw(c,s,op):
     elif op in ("versions","verify","success"):
         results(c,s,op)
     elif op=="node":
-        folio(c,s,"Node.js","nodejs.org",("下载 LTS 版","按系统提示安装","重开终端，再查版本") if z else
+        folio(c,s,"Node.js","nodejs.org",("下载长期支持版（LTS）","按系统提示安装","重开终端，再查版本") if z else
               ("Download the LTS build","Install it","Reopen your terminal"),
-              "安装 npm" if z else "Get npm",foot="长期支持版" if z else "Long-term support")
+              "安装 npm" if z else "Get npm")
     elif op=="choice":
         spread(c,s,"选一种方法" if z else "Choose one method",[
             ("有 npm" if z else "Have npm","继续看这一节" if z else "Continue with this chapter"),
@@ -184,38 +179,37 @@ def draw(c,s,op):
     elif op in ("install","policy"):
         policy=op=="policy"
         title=("PowerShell 禁止运行脚本" if z else "PowerShell blocks the script") if policy else (
-            "复制完整命令" if z else "Copy the entire command")
-        note=("只把开头换成 npm.cmd" if z else "Change only the first word to npm.cmd") if policy else (
-            "粘贴，按 Enter，等终端重新出现提示符" if z else "Paste it, press Enter and wait for the prompt to return")
-        command(c,s,title,[(FALLBACK if policy else NPM,"")],note,
-                emphasis=(0,"npm.cmd" if policy else "--allow-scripts=cyberhand"),copy="PowerShell" if policy else "npm")
+            "用 npm 安装" if z else "Install with npm")
+        command(c,s,title,[(FALLBACK if policy else NPM,"")],
+                emphasis=(0,"npm.cmd" if policy else "--allow-scripts=cyberhand"))
     elif op=="skip":
-        folio(c,s,"npm","ch   +   chh",("跳过官方脚本","检查安装和启动") if z else
-              ("Skip release scripts","Check the install"),
-              "下一步" if z else "Next step",1,foot="按章节跳转" if z else "Chapter list")
+        # This is only a direction to the next chapter. Keep it one line,
+        # without another list of installation methods.
+        text="跳到「检查安装与启动」" if z else "Skip to the installation check"
+        tw=label(c,text,960,541,82,712,INK,align=.5,cap=1620)
+        guide(c,"line",(960-tw*.5,579,tw,8),t,d*.24,.94,2,size=6.4)
     elif op=="systems":
         spread(c,s,"选择官方安装脚本" if z else "Choose a release script",[
             ("Windows   ·   x64","install.ps1"),
             ("macOS 14+   ·   Apple Silicon / Intel","install.sh"),
             ("Linux   ·   x64  glibc","install.sh")],columns=940,terminal=True)
     elif op=="release":
-        spread(c,s,"发布页" if z else "Release assets",[
+        spread(c,s,"下载并检查脚本" if z else "Download and check the script",[
             ("GitHub",RELEASES),
             ("Windows","install.ps1"),
-            ("macOS  /  Linux","install.sh")],focus=0,columns=487,terminal=True,
-            small="下载后先检查脚本" if z else "Read the script first")
+            ("macOS  /  Linux","install.sh")],focus=0,columns=487,terminal=True)
     elif op=="folder":
         spread(c,s,"在脚本所在文件夹打开终端" if z else "Open a terminal in the script folder",[
             ("Windows","PowerShell    /    Get-Item .\\install.ps1"),
-            ("macOS  /  Linux","Terminal    /    ls ./install.sh")],small="只选一条" if z else "Choose one",terminal=True)
+            ("macOS  /  Linux","Terminal    /    ls ./install.sh")],terminal=True)
     elif op=="win":
-        command(c,s,"安装两个程序" if z else "Install both programs",[(WIN,"")],
+        command(c,s,"在 PowerShell 里安装" if z else "Install in PowerShell",[(WIN,"")],
                 "安装位置    "+WIN_PATH if z else "Install folder    "+WIN_PATH,
-                emphasis=(0,r'$HOME\.local\bin'),copy="Windows    /    PowerShell")
+                emphasis=(0,r'$HOME\.local\bin'))
     elif op=="unix":
-        command(c,s,"安装两个程序" if z else "Install both programs",[(UNIX,"")],
+        command(c,s,"在 macOS 或 Linux 上安装" if z else "Install on macOS or Linux",[(UNIX,"")],
                 "安装位置    "+UNIX_PATH if z else "Install folder    "+UNIX_PATH,
-                emphasis=(0,"both"),copy="macOS    /    Linux")
+                emphasis=(0,"both"))
     elif op=="path":
         spread(c,s,"把安装目录加入 PATH" if z else "Add the folder to PATH",[
             ("Windows",WIN_PATH),("macOS  /  Linux",UNIX_PATH)],terminal=True)
@@ -223,17 +217,17 @@ def draw(c,s,op):
         spread(c,s,"Windows 用户变量" if z else "Windows user variables",[
             ("开始菜单" if z else "Start","编辑账户的环境变量" if z else "Edit environment variables for your account"),
             ("用户变量" if z else "User variables","Path    /    新建" if z else "Path    /    New"),
-            ("安装目录" if z else "Install folder",WIN_PATH)],2,small="确定后重开终端" if z else "Click OK and reopen Terminal")
+            ("安装目录" if z else "Install folder",WIN_PATH)],2)
     elif op=="unixpath":
-        command(c,s,"当前终端生效" if z else "Update the current shell",[(EXPORT,"")],
+        command(c,s,"macOS 和 Linux 的 PATH" if z else "Set PATH on macOS or Linux",[(EXPORT,"")],
                 ("长期生效，把这一行写进启动文件，例如 ~/.zshrc 或 ~/.bashrc" if z else
                  "For future sessions, add this line to your shell profile, e.g. ~/.zshrc or ~/.bashrc"),
-                emphasis=(0,UNIX_PATH),copy="macOS    /    Linux")
+                emphasis=(0,UNIX_PATH))
     elif op=="fix":
         spread(c,s,"找不到命令" if z else "Command not found",[
             ("先试这一步" if z else "Start here","重开终端" if z else "Reopen the terminal"),
             ("PowerShell","Get-Command ch, chh"),
-            ("macOS  /  Linux","command -v ch chh")],0,small="检查安装目录和 PATH" if z else "Check the install folder and PATH")
+            ("macOS  /  Linux","command -v ch chh")],0)
     elif op=="start":
         # Scale down the command, then let the native editor rise into view.
         a=step(d*.23,d*.49,t)
@@ -245,20 +239,18 @@ def draw(c,s,op):
         editor(c,s,"welcome",(176,568+74*(1-a),1568,1568*640/3120),a)
         guide(c,"ring",(252,637,1415,185),t,d*.6,1.1,2,size=5.4)
     elif op=="mac":
-        spread(c,s,"隐私与安全性" if z else "Privacy and Security",[
+        spread(c,s,"macOS 隐私与安全性" if z else "Privacy and Security on macOS",[
             ("屏幕录制" if z else "Screen Recording","让应用看屏幕" if z else "See the screen"),
             ("辅助功能" if z else "Accessibility","让应用操作电脑" if z else "Control the computer")],
-            small="macOS    /    系统设置" if z else "macOS    /    System Settings",columns=750.)
+            columns=750.)
     elif op=="wayland":
-        spread(c,s,"屏幕共享" if z else "Screen sharing",[
+        spread(c,s,"Wayland 屏幕共享" if z else "Screen sharing on Wayland",[
             ("需要看屏幕" if z else "Screen tasks","按提示选择要共享的屏幕" if z else "Choose a screen when prompted"),
             ("文字对话" if z else "Text chat","可以先跳过" if z else "Skip sharing for now")],
-            1,small="Wayland")
+            1)
     elif op=="keys":
         keyboard(c,s)
     elif op=="tray":
-        command(c,s,"再次打开浮窗" if z else "Bring the window back",[("chh","")],
-                "点托盘图标，或重新运行这条命令" if z else "Click the tray icon or run the command again.",
-                copy="Wayland")
+        command(c,s,"在 Wayland 上唤出浮窗" if z else "Reopen the window on Wayland",[("chh","")])
     else:
         raise KeyError(op)

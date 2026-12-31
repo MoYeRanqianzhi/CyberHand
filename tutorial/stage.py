@@ -26,29 +26,6 @@ def wall(c, scene):
     c.drawPaint(paint(PAPER, shader=fog))
 
 
-def mast(c, scene):
-    z = scene.zh
-    # Deliberately separated from the product's controls: a folio,
-    # lesson number, chapter heading, bilingual edition and chapter index.
-    name = scene.chapter[scene.lang]
-    color1 = 0x0b2950
-    x = 91
-    a = label(c,"CyberHand",x,84,33,740,color1)
-    c.drawLine(x+a+27,59,x+a+27,86,paint(DIM,.52,1.45))
-    x += a+55
-    num = "01    安装与配置" if z else "01    Installation and setup"
-    x += label(c,num,x,83,25,620,color1)+37
-    c.drawCircle(x,74,3.8,paint(BLUE,.85))
-    label(c,name,x+27,83,25,545,DIM,cap=1375-x)
-    label(c,scene.name,1825,83,23,560,DIM,align=1.)
-    # The progress line is local to this chapter. It never doubles as a
-    # playback control in the product surface.
-    box(c,90,108,1738,2,1,PAPER,.68)
-    u=clamp(scene.section)
-    box(c,90,107,1738*max(u,.005),3.7,1.9,BLUE,.84,
-        shader=grad((90,106),(110+1738*u,106),[0x3467df,0x5486ff,0x00aede,0x7e50f7]))
-
-
 def sub(c, text):
     if not text:
         return
@@ -63,33 +40,30 @@ def sub(c, text):
     label(c,text,960,1000,size,560,INK,align=.5,cap=1680.)
 
 
-def section(c, scene, over, title, value="", note="", subtext="", line=False, x=94.):
-    """A short, fixed reading order. Use two text lines instead of badges."""
-    t = scene.sec
-    k = step(-.23,.74,t)
-    alpha = .32+.68*k
-    c.save()
-    c.translate(0,15*(1-k))
-    z=scene.zh
-    if over:
-        label(c, over, x, 309, 30, 645, BLUE, cap=503.)
+def section(c, scene, over, title, value="", note="", x=94.):
+    """Center the current action and its working value next to the lens.
+
+    Platform names identify look-alike forms when someone jumps to a
+    chapter. Let the actual field or the caption carry everything else.
+    Keep the same optical center for both a short command and a two-line
+    English heading, without reserving space for unused text.
+    """
     lines=title.split("\n")
-    y0=427. if len(lines)==1 else 402.
+    notes=note.split("\n") if note else []
+    blocks=[]
+    if over:
+        blocks.append((over,36,660,BLUE,0))
     for i,part in enumerate(lines):
-        label(c,part,x-3,y0+i*81,72 if z else 69,720,INK,alpha,cap=523)
-    yy=540. if len(lines)==1 else 583.
+        blocks.append((part,78 if scene.zh else 73,718,INK,87 if i else 114))
     if value:
-        tw=label(c,value,x,yy,43 if z else 42,605,0x133983,cap=528.)
-        if line:
-            guide(c,"line",(x-2,yy+12,min(tw+3,509),9),t,start=.59,duration=.87,
-                  size=4.8,cursor=1.5,variant=scene.seed%5)
-    if note:
-        y1=yy+(107. if value else 3.)
-        for i,part in enumerate(note.split("\n")):
-            label(c,part,x,y1+i*50,33,515,DIM,cap=515)
-    if subtext:
-        label(c,subtext,x,803.,27,605,TEAL,cap=525)
-    c.restore()
+        blocks.append((value,47,610,0x133983,105))
+    for i,part in enumerate(notes):
+        blocks.append((part,35,525,DIM,50 if i else 81))
+    y=529.+.35*blocks[0][1]-.5*sum(item[-1] for item in blocks)
+    k=step(-.17,.53,scene.sec)
+    for text,size,weight,rgb,gap in blocks:
+        y+=gap
+        label(c,text,x,y+10*(1-k),size,weight,rgb,.52+.48*k,cap=525.)
 
 
 def field(key, action):
@@ -184,15 +158,6 @@ def editor(c,scene,frame,rect=(417,347,1430,294),alpha=1.):
     c.drawImageRect(image,R(*rect),SAMPLE,paint(PAPER,alpha))
 
 
-def exposed(c, scene, closing):
-    """Keep the AI credit clear of the small glass cursors on the last print."""
-    words = "曼波  ·  AI 合成配音" if scene.zh else "Manbo  ·  AI-generated narration"
-    y = 779 if closing else 898
-    if closing:
-        box(c, 78, y-36, width(words,24,540)+39, 55, 27, PAPER, .84)
-    label(c, words, 97, y, 24, 540, DIM)
-
-
 def hero(c,scene,closing=False):
     t, z = scene.sec, scene.zh
     im = "orbit" if closing else "glass"
@@ -207,25 +172,25 @@ def hero(c,scene,closing=False):
     c.save()
     a=step(-.13,.64,t)
     c.translate(0.,36*(1-a))
-    label(c,"CyberHand",95,151,42,740,INK,a)
+    # Place the brand with the title. The hero artwork is also used on
+    # the poster, so no edition, lesson index or player UI is baked in.
     if not closing:
-        label(c, "第一课    /    中国话" if z else "LESSON  01    /    English",
-              98, 335, 32,630,BLUE,a)
+        label(c,"CyberHand",109,382 if z else 322,58,695,0x1b489c,a)
         words=["安装与配置"] if z else ["Install and","connect"]
-        h=151 if z else 118
         for i,word in enumerate(words):
-            q=step(-.05+i*.085,.89+i*.085,t)
-            x=90-19*(1-q)
-            label(c, word, x, (547 if z else 494)+i*127+31*(1-q),
-                  h,745,INK,q,cap=1025.,
-                  shader=grad((112.,320.),(972.,660.),[0x081434,0x112d64,0x2252ae]))
-        label(c,"从安装到第一句回复" if z else "From setup to your first reply",
-              98,684 if z else 728,52 if z else 43,520,DIM,step(.2,1.21,t))
-        guide(c,"line",(103,575,715,14) if z else (95,644,440,11),t,.93,1.18,0,size=7.8,cursor=2.35)
+            q=step(-.18+i*.085,.64+i*.085,t)
+            x=102-18*(1-q)
+            label(c,word,x,(593 if z else 484)+i*135+22*(1-q),
+                  158 if z else 128,746,INK,q,cap=971.,
+                  shader=grad((105.,318.),(958.,645.),[0x081434,0x112d64,0x2252ae]))
+        guide(c,"line",(112,630,767,14) if z else (112,655,497,11),
+              t,.72,1.02,0,size=7.8,cursor=2.35,lift=.56)
     else:
-        label(c,"已连接" if z else "Connected",92,540,146 if z else 132,755,INK,a,cap=820)
-        label(c,"接下来，让它教你。" if z else "Now ask it to show you how.",
-              98,641,48,535,DIM,a,cap=826)
-        guide(c,"check",(615 if z else 861,411,122,105),t,.91,.75,0,size=11,cursor=2.1)
+        label(c,"CyberHand",109,381,56,695,0x1b489c,a)
+        label(c,"已连接" if z else "Connected",103,566,
+              146 if z else 132,755,INK,a,cap=795)
+        guide(c,"check",(619 if z else 935,450,107,89),t,.63,.72,0,size=10,cursor=2.1)
+        # Credit the voice once, away from the moving logo and captions.
+        words="曼波 · AI 合成配音" if z else "Manbo · AI-generated narration"
+        label(c,words,111,716,27,540,DIM,step(.72,1.22,t))
     c.restore()
-    exposed(c,scene,closing)
