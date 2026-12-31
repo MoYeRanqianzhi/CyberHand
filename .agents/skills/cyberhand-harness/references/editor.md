@@ -19,7 +19,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
 | `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
-| `unsent` | Recover the oldest unaccepted local correction in the current conversation into an available editor. It never sends. Check `preparing_messages` and `unsent_drafts` in `status` |
+| `unsent` | Recover the oldest compatible local draft in the current conversation. Other recordings stay parked. Check `preparing_messages`, `unsent_drafts` (current conversation) and `total_unsent_drafts` in `status` |
 | `send --steer REQUEST_ID "Update"` | Send a correction to the active `request_id`. Repeat freely. The next inference reads the pending messages together, in send order. Check `queued_messages` in status |
 | `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |

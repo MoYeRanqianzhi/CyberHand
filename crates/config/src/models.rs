@@ -183,6 +183,23 @@ struct Provider {
 }
 
 impl Model {
+    /// Compare the wire destination for a draft that remains in memory
+    /// across a catalog reload. Display metadata and pricing may change.
+    /// This does not validate input modalities or grant access to a key.
+    pub fn same_destination(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.id == other.id
+            && self.kind == other.kind
+            && self.api == other.api
+            && self.base_url == other.base_url
+            && self.image_url == other.image_url
+            && self.skydive_url == other.skydive_url
+            && self.jpeg_stream_url == other.jpeg_stream_url
+            && self.api_key_env == other.api_key_env
+            && self.separate_auth == other.separate_auth
+            && self.session_header == other.session_header
+    }
+
     /// Narrow the protocol once at the boundary so language request and
     /// event codecs never need catch-all branches for audio-only services.
     pub fn language_api(&self) -> Result<LanguageApi> {

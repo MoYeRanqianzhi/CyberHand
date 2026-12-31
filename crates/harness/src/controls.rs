@@ -482,12 +482,19 @@ impl Controls {
             .bound_input
             .clone()
             .unwrap_or_else(|| self.chosen_input());
+        // Names, prices, cache duration and effort presets do not redirect
+        // audio. Compare the actual route and authentication selection so
+        // a harmless catalog edit cannot strand an otherwise usable take.
         current.model == previous.model
+            && current.voice == Voice::Native
+            && current.user_voice.is_some()
+            && current.user_voice == previous.user_voice
             && current
                 .loaded
                 .models
                 .get(&current.model)
-                .is_some_and(|model| Some(model) == previous.loaded.models.get(&previous.model))
+                .zip(previous.loaded.models.get(&previous.model))
+                .is_some_and(|(now, then)| now.same_destination(then))
     }
 
     pub(super) fn request_profile(&self, control: &cyberhand::agent::interaction::Control) {
@@ -1582,6 +1589,41 @@ mod tests {
             r#"{"exec":{"model":"a/main"}}"#,
         )?;
         assert!(read()?.exec.model.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_checks_the_audio_route_but_allows_catalog_metadata_edits() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let file = home.path().join("models.json");
+        let catalog = serde_json::json!({"providers":{"local":{"api":"openai-completions",
+            "base_url":"http://127.0.0.1:9/v1","models":[{"id":"voice","input":["text","audio"]}]}}});
+        std::fs::write(&file, catalog.to_string())?;
+        std::fs::write(home.path().join("app.json"), r#"{"model":"local/voice"}"#)?;
+        let mut controls = Controls::default();
+        controls.load(home.path())?;
+        let original = controls.chosen_input();
+        for (key, value, allowed) in [
+            ("name", serde_json::json!("New label"), true),
+            ("cache_ttl_minutes", serde_json::json!(60), true),
+            (
+                "base_url",
+                serde_json::json!("http://127.0.0.1:10/v1"),
+                false,
+            ),
+            ("api_key_env", serde_json::json!("NEW_KEY"), false),
+            ("input", serde_json::json!(["text"]), false),
+        ] {
+            let mut edit = catalog.clone();
+            edit["providers"]["local"]["models"][0][key] = value;
+            std::fs::write(&file, edit.to_string())?;
+            controls.load(home.path())?;
+            assert_eq!(
+                controls.same_recording_destination(&original),
+                allowed,
+                "{key}"
+            );
+        }
         Ok(())
     }
 

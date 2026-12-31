@@ -1602,7 +1602,12 @@ impl App {
             {
                 v.panel = Panel::notice(notice);
                 v.refresh = false;
-            } else if self.outbox.unsent() != 0 && !v.panel.active() {
+            } else if self
+                .outbox
+                .count_for(self.controls.app.pinned_session.as_deref())
+                != 0
+                && !v.panel.active()
+            {
                 v.notice(
                     "有未发出的输入，用 /unsent 取回",
                     "Unsent input. Use /unsent to recover",
@@ -1674,6 +1679,10 @@ impl App {
             hide: self.controls.available
                 && (dismiss
                     || self.shows_hidden()
+                    || self
+                        .providers
+                        .as_ref()
+                        .is_some_and(|editor| editor.visible())
                     || self.preview.is_some()
                     || self.menu.is_some()
                     || self.input().next_take_pending()),

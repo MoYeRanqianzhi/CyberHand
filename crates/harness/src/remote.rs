@@ -1101,7 +1101,8 @@ impl App {
         );
         status["reload_pending"] = json!(self.reload_later.is_some());
         status["preparing_messages"] = json!(self.outbox.loading());
-        status["unsent_drafts"] = json!(self.outbox.unsent());
+        status["unsent_drafts"] = json!(self.outbox.count_for(c.app.pinned_session.as_deref()));
+        status["total_unsent_drafts"] = json!(self.outbox.unsent());
         // Activity is a fixed, localized work phase. Session titles and
         // model-proposed pointer captions stay out of default status JSON.
         if let Some(run) = &self.engine.run {

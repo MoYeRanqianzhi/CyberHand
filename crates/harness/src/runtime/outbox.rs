@@ -32,6 +32,15 @@ impl Outbox {
         self.failed.len()
     }
 
+    // Exit protection counts every conversation. Local editing, the
+    // next microphone turn and IPC recovery belong to the current pin.
+    pub fn count_for(&self, pin: Option<&str>) -> usize {
+        self.failed
+            .values()
+            .filter(|b| b.pin.as_deref() == pin)
+            .count()
+    }
+
     fn capacity(&self, bytes: usize) -> Result<()> {
         // Waiting entries are bounded independently of the model inbox.
         // Keep enough room for a full ten-minute PCM take and clipboard
@@ -90,6 +99,42 @@ mod tests {
     }
 
     #[test]
+    fn another_pins_draft_and_an_incompatible_recording_do_not_block_text_recovery() {
+        let mut app = App::default();
+        let make = |pin: &str, voice| {
+            let mut input = Input::default();
+            assert!(input.insert_plain("still editable"));
+            Backup {
+                pin: Some(pin.into()),
+                editor: input.unsent(),
+                bytes: 0,
+                voice,
+            }
+        };
+        let voice = (Box::<Recorder>::default(), app.controls.chosen_input());
+        app.outbox
+            .failed
+            .insert(1, make("5812db44-b2a7-4b61-90a1-20d1fe21e868", None));
+        app.outbox
+            .failed
+            .insert(2, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", Some(voice)));
+        app.outbox
+            .failed
+            .insert(3, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", None));
+        assert_eq!(app.outbox.count_for(Some("fresh")), 0);
+        app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
+        app.restore_unsent().unwrap();
+        assert_eq!(app.input().value(), "still editable");
+        assert_eq!(
+            app.outbox
+                .count_for(Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e")),
+            1
+        );
+        assert_eq!(app.outbox.unsent(), 2);
+        assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
+    }
+
+    #[test]
     fn recovering_a_paused_take_preserves_the_current_parked_text() {
         let mut input = Input::default();
         input.task = Task::Running;
@@ -102,6 +147,9 @@ mod tests {
         let original = input.unsent();
         input.activate(false);
         assert!(input.insert_plain(" later"));
+        assert!(!original.can_auto_restore(&input));
+        assert!(!input.native());
+        assert_eq!(input.value(), "parked later");
         assert!(original.can_restore(&input));
         original.restore(&mut input);
         assert_eq!(input.recording(), crate::audio::State::Paused);
@@ -207,7 +255,12 @@ impl App {
             self.input_mut().disarm_next_take();
             // An editor the user has already moved on from must never
             // lose focus or be replaced by this older submission's error.
-            if self.preview.is_some() && self.try_restore(key) {
+            if self.preview.is_some()
+                && self.outbox.failed[&key]
+                    .editor
+                    .can_auto_restore(self.input())
+                && self.try_restore(key)
+            {
                 self.request_problem(events, error)?;
             } else {
                 self.hint_unsent();
@@ -255,7 +308,10 @@ impl App {
             || self.pasting.is_some()
             || self.selecting
             || self.user_voice.is_some()
-            || self.providers.is_some()
+            || self
+                .providers
+                .as_ref()
+                .is_some_and(|editor| editor.visible())
             || self.preview.as_ref().is_some_and(|v| {
                 v.picker.line.is_some()
                     || v.showcase.is_some()
@@ -289,21 +345,25 @@ impl App {
     /// Remote recovery acts only on the selected conversation. It never
     /// sends, switches pins, reads files again or interrupts a newer draft.
     pub(crate) fn restore_unsent(&mut self) -> Result<(), &'static str> {
-        let Some((&key, backup)) = self
+        // Never let a voice deployment that is no longer available hide
+        // subsequent text or files. Keep its recording in place so that
+        // switching back later restores the original order.
+        let mut matching = self
             .outbox
             .failed
             .iter()
-            .find(|(_, b)| b.pin == self.controls.app.pinned_session)
-        else {
+            .filter(|(_, b)| b.pin == self.controls.app.pinned_session)
+            .peekable();
+        if matching.peek().is_none() {
             return Err("no_unsent_draft");
-        };
-        if backup
-            .voice
-            .as_ref()
-            .is_some_and(|(_, p)| !self.controls.same_recording_destination(p))
-        {
-            return Err("recording_model_changed");
         }
+        let Some((&key, _)) = matching.find(|(_, b)| {
+            b.voice
+                .as_ref()
+                .is_none_or(|(_, p)| self.controls.same_recording_destination(p))
+        }) else {
+            return Err("recording_model_changed");
+        };
         if !self.try_restore(key) {
             return Err("draft_in_use");
         }
@@ -315,20 +375,21 @@ impl App {
         if self.preview.is_none() {
             self.show(events)?;
         }
+        let Err(issue) = self.restore_unsent() else {
+            return Ok(());
+        };
         let pin = &self.controls.app.pinned_session;
         let item = self.outbox.failed.iter().find(|(_, b)| &b.pin == pin);
         let c = &self.controls;
         let hint = if let Some((_, backup)) = item {
-            if let Some((_, profile)) = &backup.voice
-                && !c.same_recording_destination(profile)
+            if issue == "recording_model_changed"
+                && let Some((_, profile)) = &backup.voice
             {
                 format!(
                     "{}  {}",
                     c.tr("切换回原录音模型", "Return to the recording model"),
                     profile.model
                 )
-            } else if self.restore_unsent().is_ok() {
-                return Ok(());
             } else {
                 self.controls
                     .tr(

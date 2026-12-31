@@ -1025,8 +1025,12 @@ impl App {
                 // unaccepted snapshots now so late jobs cannot send to
                 // another turn, reopen it or clear its editor.
                 self.retire_guidance();
-                let next_take =
-                    self.input_mut().disarm_next_take() && can_record && self.outbox.unsent() == 0;
+                let next_take = self.input_mut().disarm_next_take()
+                    && can_record
+                    && self
+                        .outbox
+                        .count_for(self.controls.app.pinned_session.as_deref())
+                        == 0;
                 self.context.invalidate();
                 self.context.last = state.map(|state| match state {
                     s if s.active() && result.is_err() => CompactionState::Failed,

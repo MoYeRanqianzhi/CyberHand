@@ -270,7 +270,7 @@ chh tasks
 | --- | --- |
 | `send [文字] [--attach 文件]` | 发送独立的文字、附件或两者，浮窗中的草稿保持不变。多个文件重复写 `--attach`，用 `-` 从标准输入读取文字 |
 | `attach [--focus] 文件…`、`send --draft` | `attach` 在光标处添加文件，加 `--focus` 同时打开草稿，但不开麦、不发送。`send --draft` 明确提交文字草稿和附件；原声录音从录音界面或快捷键提交 |
-| `unsent` | 取回当前会话最早的一条未发草稿，不切换会话、不发送。`status.preparing_messages` 是本地插话仍在读取的条数，`unsent_drafts` 是仍待取回的条数 |
+| `unsent` | 取回当前会话中最早可恢复的一条草稿，暂时跳过录音模型不匹配的条目，不切换会话、不发送。`status.preparing_messages` 是本地插话仍在读取的条数，`unsent_drafts` 统计当前会话，`total_unsent_drafts` 统计所有会话 |
 | `send --steer 请求ID 文字` | 可向同一 `request_id` 连续发送补充，每条都可带附件。`status.queued_messages` 是仍在等待读取的消息数。省略 `--steer` 时不会向正在运行的任务追加内容 |
 | `send --live-screen "任务内容"` | 仅对新任务持续共享主屏，不能与 `--steer` 同用。`status` 中的 `live_screen` 表示任务级共享状态 |
 | `result 请求ID` | 按 `send` 返回的 `request_id` 获取最终结果。运行中返回 `active: true`，结束后检查 `result.status`、`message`、`files` 和 `sources`。下一条请求被接收、切换会话或退出后，旧 ID 失效 |

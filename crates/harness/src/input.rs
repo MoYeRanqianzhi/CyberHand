@@ -174,6 +174,15 @@ pub(super) struct Unsent {
 }
 
 impl Unsent {
+    // An explicit /unsent may park the current text behind a recovered
+    // recording. A late file error has no such permission. In particular,
+    // after Alt+V the next Enter must still send the new text the user sees.
+    pub fn can_auto_restore(&self, input: &Input) -> bool {
+        input.empty()
+            && input.native() == self.voice.is_some_and(|(_, once)| !once)
+            && self.can_restore(input)
+    }
+
     pub fn can_restore(&self, input: &Input) -> bool {
         input.pending.is_empty()
             && !input.hovering_files
