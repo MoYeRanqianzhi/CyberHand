@@ -430,6 +430,9 @@ pub(super) struct InputProfile {
     pub ultrahand: bool,
     pub persistent: bool,
     voice: Voice,
+    // Keep the recognizer and its catalog inseparable. Reusing the same
+    // ASR alias after a provider edit must not redirect buffered speech.
+    transcription: Option<Transcription>,
     live_audio: Option<crate::audio::Route>,
 }
 
@@ -472,6 +475,7 @@ impl Controls {
             ultrahand: self.ultrahand(),
             persistent: self.persistent(),
             voice: self.selected_voice(),
+            transcription: self.selected_transcription().cloned(),
             live_audio: profile.and_then(|p| p.live_audio.clone()),
         }
     }
@@ -756,11 +760,21 @@ impl Controls {
         self.app.speech.as_ref().filter(|_| self.speech)
     }
 
-    pub fn transcription(&self) -> Option<&Transcription> {
+    fn selected_transcription(&self) -> Option<&Transcription> {
         self.app
             .transcription
             .as_ref()
             .filter(|_| self.transcription)
+    }
+
+    pub fn transcription(&self) -> Option<(&Transcription, &Arc<LoadedModels>)> {
+        // A missing service stays absent until the old take is released.
+        // Falling through to the new settings here could upload a private
+        // recording that was made before that service was configured.
+        if let Some(bound) = &self.bound_input {
+            return Some((bound.transcription.as_ref()?, &bound.loaded));
+        }
+        Some((self.selected_transcription()?, &self.loaded))
     }
 
     // Expose only settings names, never a service URL or credential source.
@@ -852,7 +866,7 @@ impl Controls {
         if self.voice() != Voice::Dictation {
             return None;
         }
-        self.transcription()?.online()
+        self.transcription()?.0.online()
     }
 
     /// A menu choice is validated against the currently loaded catalog.
@@ -1893,6 +1907,47 @@ mod tests {
             };
             assert_eq!(app.validate().is_ok(), valid, "{address}");
         }
+    }
+
+    #[test]
+    fn a_bound_take_cannot_follow_a_replaced_transcription_alias() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let install = |port| {
+            fs::write(root.join("models.json"), serde_json::json!({
+            "providers":{"local":{"base_url":format!("http://127.0.0.1:{port}/v1"), "models":[
+                {"id":"text"},
+                {"id":"asr","type":"asr","api":"openai-asr","input":["audio"]}
+            ]}}
+        }).to_string())
+        };
+        install(11111)?;
+        fs::write(
+            root.join("app.json"),
+            r#"{"model":"local/text","transcription":{"model":"local/asr"}}"#,
+        )?;
+        let mut controls = Controls::default();
+        controls.load(root)?;
+        let original = controls.chosen_input();
+        install(22222)?;
+        controls.load(root)?;
+        controls.bound_input = Some(original);
+        let now = Config::read(root)?;
+        let (Transcription::Model { model }, bound) = controls.transcription().unwrap() else {
+            panic!("missing recorded service");
+        };
+        assert!(bound.check(&now, model).is_err());
+        assert!(controls.loaded.check(&now, model).is_ok());
+        // A replacement WebSocket URL must not become a live destination
+        // for a take originally made under an offline recognition profile.
+        controls.app.transcription = Some(Transcription::Endpoint {
+            url: "ws://127.0.0.1:33333".into(),
+            api_key_env: "TEST_ASR".into(),
+        });
+        assert!(controls.streaming_asr().is_none());
+        controls.bound_input = None;
+        assert!(controls.streaming_asr().is_some());
+        Ok(())
     }
 
     #[test]

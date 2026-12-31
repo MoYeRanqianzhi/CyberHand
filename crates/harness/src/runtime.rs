@@ -420,11 +420,11 @@ impl Engine {
         take: Recording,
         live: Option<crate::transcription::Live>,
     ) -> Result<u64> {
-        let service = controls
+        let (service, loaded) = controls
             .transcription()
-            .cloned()
             .context("no transcription service")?;
-        let loaded = controls.loaded.clone();
+        let service = service.clone();
+        let loaded = loaded.clone();
         let stop = controls.stop.clone();
         self.sequence += 1;
         let id = self.sequence;

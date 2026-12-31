@@ -3013,7 +3013,7 @@ impl App {
         }
         let old_voice = self.controls.voice();
         let old_live = self.controls.live_audio();
-        self.controls.bound_input = None;
+        let rebound = self.controls.bound_input.take().is_some();
         if let Some(pending) = self.reload_later.take()
             && let Err(error) = self.finish_reload(pending)
         {
@@ -3023,7 +3023,12 @@ impl App {
             }
         }
         let voice = self.controls.voice();
-        if voice != old_voice || self.controls.live_audio() != old_live {
+        // A streaming transcription URL or credential may have changed
+        // even though both profiles still present the same dictation UI.
+        if voice != old_voice
+            || self.controls.live_audio() != old_live
+            || (rebound && voice == input::Voice::Dictation)
+        {
             self.clear_listener();
             self.voice_failed = false;
             self.input_mut().set_voice(voice);
