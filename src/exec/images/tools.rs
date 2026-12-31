@@ -243,7 +243,8 @@ pub(super) async fn dispatch(
                 );
                 let count = batch.actions.len();
                 for (index, action) in batch.actions.into_iter().enumerate() {
-                    let summary = match super::super::deliver(operator, action).await {
+                    let summary = match super::super::deliver(operator, action, turn.gesture).await
+                    {
                         Ok(summary) => summary,
                         Err(error) => {
                             // Only a known, non-sensitive input failure is

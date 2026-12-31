@@ -1223,6 +1223,70 @@ async fn harness_workflow_exception_drains_siblings_but_not_other_groups() -> Re
 
 #[tokio::test]
 #[ignore = "requires the active desktop for a read-only coordinate lease"]
+async fn questions_do_not_wait_on_a_delegated_network_request() -> Result<()> {
+    use cyberhand::agent::interaction::{Answer, Event, Interaction};
+    let peer = Peer::new().await?;
+    peer.write(
+        "config.json",
+        json!({
+            "agent":{"model":"local/main"}, "cursor":{"enabled":false},
+            "exec":{"model":"local/limited","vision":"on-demand"}
+        }),
+    )?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (_, ui) = Interaction::new(false, move |event| {
+        match event {
+            Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
+            other => tx.send(other).unwrap(),
+        }
+        Ok(())
+    });
+    let run = peer.harness_request(ui)?;
+    let model = async {
+        peer.request()
+            .await?
+            .calls(&[(
+                "computer_exec",
+                json!({"task":"wait once","input":"coordinate","background":true}),
+            )])
+            .await?;
+        let (one, two) = (peer.request().await?, peer.request().await?);
+        let (parent, worker) = if one.body["model"] == "main" {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        assert_eq!(worker.body["model"], "limited");
+        worker
+            .calls(&[("computer", json!({"actions":[{"type":"wait","ms":1}]}))])
+            .await?;
+        // Do not answer this inference. The completed wait must survive
+        // the yield and a second desktop action must never be attempted.
+        let pending = peer.request().await?;
+        assert_eq!(pending.body["model"], "limited");
+        parent
+            .calls(&[("show", json!({"text":"Choose", "wait_for_reply":true}))])
+            .await?;
+        let Some(Event::Present(card)) = timeout(Duration::from_secs(3), events.recv()).await?
+        else {
+            anyhow::bail!("question was not presented")
+        };
+        assert!(card.reply.send(Ok(Answer::Text("yes".into()))).is_ok());
+        let next = peer.request().await?;
+        let body = next.body.to_string();
+        assert!(body.contains("user_question"), "{body}");
+        assert!(body.contains(r#"\"actions\":1"#), "{body}");
+        next.handoff("done").await
+    };
+    timeout(Duration::from_secs(12), async {
+        tokio::try_join!(run, model)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the active desktop for a read-only coordinate lease"]
 async fn a_workflow_question_holds_child_desktop_calls_and_restores_script_activity() -> Result<()>
 {
     use cyberhand::agent::interaction::{Answer, Event, Interaction};
@@ -1259,7 +1323,19 @@ async fn a_workflow_question_holds_child_desktop_calls_and_restores_script_activ
         // An empty wait uses the real coordinate lease but never moves the
         // system pointer. A caller must not acquire it behind the question.
         worker
-            .calls(&[("computer_use", json!({"actions":[{"type":"wait","ms":0}]}))])
+            .calls(&[
+                ("computer_use", json!({"actions":[{"type":"wait","ms":0}]})),
+                // The impossible point also prevents any delivery should
+                // the handover check regress. Normal batch validation
+                // would report invalid_action, never desktop_changed.
+                (
+                    "computer_use",
+                    json!({"actions":[
+                        {"type":"move","at":[2147483647,2147483647]},
+                        {"type":"text","text":"stale input"}
+                    ]}),
+                ),
+            ])
             .await?;
         while !control.tasks().iter().any(|t| t.tool == "computer_use") {
             tokio::task::yield_now().await;
@@ -1271,7 +1347,15 @@ async fn a_workflow_question_holds_child_desktop_calls_and_restores_script_activ
         );
         assert!(display.reply.send(Ok(Answer::Text("yes".into()))).is_ok());
         let child = peer.request().await?;
-        assert_eq!(child.last()?["status"], "ok", "{}", child.last()?);
+        let tools = child
+            .items()
+            .iter()
+            .filter(|item| item["role"] == "tool")
+            .map(|item| serde_json::from_str::<Value>(item["content"].as_str().unwrap()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(tools[0]["status"], "ok", "{tools:?}");
+        assert_eq!(tools[1]["error_code"], "desktop_changed", "{tools:?}");
+        assert_eq!(tools[1]["executed"], 0);
         assert_eq!(control.activity().summary, "Running script");
         child.handoff("done").await?;
         let parent = peer.request().await?;

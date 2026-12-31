@@ -22,7 +22,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedRwLockWriteGuard, RwLock, mpsc, oneshot, watch};
 
 /// The capture reader is thread-affine. A slow connection never creates
 /// a backlog of old frames. Dropping the request closes the worker queue,
@@ -214,7 +214,6 @@ impl Claim {
 /// Shared by the main agent and all its children on the local executor.
 /// Reserve before spawning so a newly polled job cannot overtake an
 /// earlier conflicting caller. The core still owns cross-process locks.
-#[derive(Default)]
 pub(super) struct Queue {
     claims: RefCell<Vec<Rc<Claim>>>,
     changed: Notify,
@@ -222,6 +221,33 @@ pub(super) struct Queue {
     // have returned their pointer. Independent desktop readers still run
     // together. Tokio's fair queue fences later batches behind the user.
     foreground: Arc<RwLock<()>>,
+    // Unlike a boolean, watch versions remember even a question that
+    // opened and closed while a child was waiting for its model.
+    changes: watch::Sender<()>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            claims: RefCell::default(),
+            changed: Notify::new(),
+            foreground: Arc::default(),
+            changes: watch::channel(()).0,
+        }
+    }
+}
+
+/// Invalidate decisions made both before and during a handover. Notify
+/// before dropping the write permit so an old click cannot win the race.
+pub(super) struct Handover {
+    changes: watch::Sender<()>,
+    permit: Option<OwnedRwLockWriteGuard<()>>,
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        self.changes.send_replace(());
+    }
 }
 
 struct Reservation {
@@ -231,8 +257,20 @@ struct Reservation {
 }
 
 impl Queue {
-    pub(super) async fn hand_to_user(&self) -> OwnedRwLockWriteGuard<()> {
-        self.foreground.clone().write_owned().await
+    pub(super) fn observation(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    pub(super) async fn hand_to_user(&self) -> Handover {
+        let mut handover = Handover {
+            changes: self.changes.clone(),
+            permit: None,
+        };
+        // Wake delegations that are waiting for a remote model. Acquiring
+        // the writer first would make the question wait for that network.
+        self.changes.send_replace(());
+        handover.permit = Some(self.foreground.clone().write_owned().await);
+        handover
     }
 
     fn reserve(self: &Rc<Self>, claim: Claim) -> Reservation {
@@ -531,6 +569,9 @@ impl Host {
             };
         // Own the request state so cancellation drops the real desktop lease
         // before the job receipt. The computer cache survives the operation.
+        // Snapshot the model's observation, not just job admission. A
+        // child may still be deciding while the parent asks its question.
+        let observation = self.desktop_observation.clone();
         let progress = self.script_context.as_ref().map(|run| run.delivery.clone());
         let activity = self.naming.live.clone();
         let label_id = pointer.clone();
@@ -548,6 +589,17 @@ impl Host {
                 && (delegate || batch.iter().any(|a| {
                     matches!(a, Action::Coordinate(gesture) if !matches!(gesture, Gesture::Wait { .. }))
                 }));
+            if (delegate || physical || reservation.as_ref().is_some_and(|r| r.claim.focus))
+                && observation.has_changed().unwrap_or(true)
+            {
+                // Only fresh observations, waits and operations bound to
+                // verified semantic targets can safely cross a question.
+                // An IPC answer may leave a different application focused.
+                return Ok(Output::data(json!({
+                    "status":"skipped", "executed":0, "error_code":"desktop_changed",
+                    "error":"The desktop was handed to the user. Observe the current target before sending input."
+                })));
+            }
             if physical && blocked.get() {
                 return Ok(Output::data(json!({"status":"skipped","executed":0,
                     "error_code":"skipped_after_input_failure",
@@ -621,12 +673,16 @@ impl Host {
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every
                 // main-agent and child future when no delegation is in progress.
-                Box::pin(req.with_activity(step.worker()).run(
-                    lease,
-                    &env.config.stop,
-                    exec::StopRecipient::MainAgent,
-                    delivery.info,
-                ))
+                Box::pin(
+                    req.with_activity(step.worker())
+                        .until_question(observation)
+                        .run(
+                            lease,
+                            &env.config.stop,
+                            exec::StopRecipient::MainAgent,
+                            delivery.info,
+                        ),
+                )
                 .await
                 .map(|_| None)
             } else if let Some(live) = live {
@@ -805,6 +861,7 @@ mod tests {
     #[tokio::test]
     async fn a_question_drains_only_active_batches_and_holds_every_new_pointer() {
         let queue = Rc::new(Queue::default());
+        let old = queue.observation();
         let active = queue.reserve(claim("child", None));
         active.acquire().await;
         let queued = queue.reserve(claim("next", None));
@@ -817,11 +874,15 @@ mod tests {
         assert!(futures_util::poll!(&mut later).is_pending());
         drop(active);
         let guard = user.await;
+        let during = queue.observation();
+        assert!(old.has_changed().unwrap());
         assert!(futures_util::poll!(&mut next).is_pending());
         assert!(futures_util::poll!(&mut later).is_pending());
         drop(guard);
         next.await;
         later.await;
+        assert!(during.has_changed().unwrap());
+        assert!(!queue.observation().has_changed().unwrap());
         // Abandoning a question before it can open must not strand the
         // next caller, even if the old batches are still in progress.
         let mut cancelled = Box::pin(queue.hand_to_user());

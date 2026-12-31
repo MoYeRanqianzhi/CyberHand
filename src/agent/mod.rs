@@ -328,6 +328,9 @@ struct Host {
     // and the execution model have their own clients and observation rules.
     live_observation: Option<cyberhand_model_api::LiveObservation>,
     started: Instant,
+    // A decision made from an older view must not type into a window the
+    // user focused while replying to the main agent or another workflow.
+    desktop_observation: tokio::sync::watch::Receiver<()>,
     pointers: BTreeMap<String, String>,
     mcp: BTreeMap<String, mcp::Connection>,
     // An in-flight retrieval can outlive a borrow of the host. Its page
@@ -348,6 +351,7 @@ impl Host {
         let pointers = desktop::pointers(&log);
         Self {
             naming: Default::default(),
+            desktop_observation: env.desktop_queue.observation(),
             browser: env
                 .browsers
                 .client(&env.home, &log.id, log.id != env.main_session),
@@ -960,6 +964,7 @@ impl Runtime for Host {
             "agent turn limit reached without handoff"
         );
         self.naming.live.phase(crate::activity::Phase::Thinking);
+        self.desktop_observation.borrow_and_update();
         let text = self.runtime_status(turn);
         let mut parts = self.next_media.clone();
         parts.push(Arc::new(Part::Text { text }));

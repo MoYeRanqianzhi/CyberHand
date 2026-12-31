@@ -349,7 +349,7 @@ struct Question {
     // Keep the handover on the host, not on a future polled by a script.
     // Sibling launch/stop calls can drop that future while the same
     // question is still being answered.
-    _foreground: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _foreground: super::desktop::Handover,
     _activity: crate::activity::QuestionStatus,
     ids: Vec<String>,
     options: Vec<String>,

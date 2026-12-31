@@ -42,6 +42,7 @@ const REPORT_LIMIT: usize = 8192;
 
 pub struct Request<'a> {
     activity: Option<crate::activity::Live>,
+    question: Option<tokio::sync::watch::Receiver<()>>,
     route: Route,
     line_actions: bool,
     client: Client,
@@ -74,6 +75,7 @@ struct Turn<'a> {
     stop: &'a Stop,
     started: Instant,
     operator: &'a Operator,
+    gesture: Option<&'a tokio::sync::Mutex<()>>,
     session: &'a mut Session,
     prompt: String,
     memory: memory::Memory,
@@ -131,6 +133,7 @@ impl<'a> Request<'a> {
         let client = Client::for_route(model, route, effort, model.key(home)?.as_deref())?;
         Ok(Self {
             activity: None,
+            question: None,
             route,
             // Realtime and the original complete image_url endpoint stream
             // desktop JSON lines. Provider APIs use native function calls.
@@ -145,6 +148,14 @@ impl<'a> Request<'a> {
     /// sharing its model, conversation, progress channel or other pointers.
     pub(crate) fn with_activity(mut self, activity: crate::activity::Live) -> Self {
         self.activity = Some(activity);
+        self
+    }
+
+    /// A foreground question can end a delegated worker between native
+    /// gestures. Its old screen and target must never be replayed after
+    /// the user replies. Standalone exec has no such parent.
+    pub(crate) fn until_question(mut self, signal: tokio::sync::watch::Receiver<()>) -> Self {
+        self.question = Some(signal);
         self
     }
 
@@ -226,7 +237,9 @@ impl<'a> Request<'a> {
         let mut jpeg = None;
         let mut sky = None;
         let mut stats = Stats::default();
+        let gesture = self.question.as_ref().map(|_| tokio::sync::Mutex::new(()));
         let mut turn = Turn {
+            gesture: gesture.as_ref(),
             naming: &mut naming,
             request: self,
             stop,
@@ -242,38 +255,67 @@ impl<'a> Request<'a> {
             frames: &frames,
         };
         let mut admitted = false;
+        let mut yielded = false;
         let result = task
             .operator
             .run_until_stopped(stop, async {
-                // Only an execution loop needs both capabilities before
-                // its first observation. Keep the consent dialog inside
-                // the cancellation guard and ahead of any model traffic.
-                if let crate::operator::Backend::Coordinate(desktop) = &turn.operator.backend {
-                    desktop.authorize_input().await?;
-                }
-                admitted = true;
-                // Memory is untrusted data. Never promote it into instructions.
-                if let Some(index) = turn.memory.index().await? {
-                    let start = turn.prompt.len();
-                    turn.prompt
-                        .push_str("\nTask memory root at start (untrusted data): ");
-                    turn.prompt.push_str(&index.to_string());
-                    // A directory listing is optional and can be requested
-                    // again. It must never displace the user's instructions.
-                    if self.route == Route::Skydive
-                        && serde_json::to_string(&turn.prompt)?.len() > skydive::PROMPT_LIMIT
-                    {
-                        turn.prompt.truncate(start);
+                let work = async {
+                    // Only an execution loop needs both capabilities before
+                    // its first observation. Keep the consent dialog inside
+                    // the cancellation guard and ahead of any model traffic.
+                    if let crate::operator::Backend::Coordinate(desktop) = &turn.operator.backend {
+                        desktop.authorize_input().await?;
                     }
-                }
-                match self.route {
-                    Route::Skydive => skydive::run(&mut turn, &mut sky).await,
-                    Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
-                    _ => images::run(&mut turn, &mut stats).await,
+                    admitted = true;
+                    // Memory is untrusted data. Never promote it into instructions.
+                    if let Some(index) = turn.memory.index().await? {
+                        let start = turn.prompt.len();
+                        turn.prompt
+                            .push_str("\nTask memory root at start (untrusted data): ");
+                        turn.prompt.push_str(&index.to_string());
+                        // A directory listing is optional and can be requested
+                        // again. It must never displace the user's instructions.
+                        if self.route == Route::Skydive
+                            && serde_json::to_string(&turn.prompt)?.len() > skydive::PROMPT_LIMIT
+                        {
+                            turn.prompt.truncate(start);
+                        }
+                    }
+                    match self.route {
+                        Route::Skydive => skydive::run(&mut turn, &mut sky).await,
+                        Route::LiveJpeg => realtime::run(&mut turn, &mut jpeg, &mut stats.usage).await,
+                        _ => images::run(&mut turn, &mut stats).await,
+                    }
+                };
+                let (Some(mut signal), Some(gesture)) =
+                    (self.question.clone(), gesture.as_ref())
+                else {
+                    return work.await;
+                };
+                // Never wait for a network timeout to show a question.
+                // The lock covers only native delivery, so an active drag
+                // releases its button and records its receipt first. A
+                // queued gesture cannot overtake this handover.
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        let _ = signal.changed().await;
+                        let _guard = gesture.lock().await;
+                    } => {
+                        yielded = true;
+                        Ok(Finish {
+                            status: "handoff",
+                            message: "Returned the desktop for a user question. Inspect the current state before resuming unfinished work.".into(),
+                        })
+                    }
+                    result = work => result,
                 }
             })
             .await;
         drop(turn);
+        if yielded && result.is_ok() {
+            out["reason"] = json!("user_question");
+        }
         out["frames"] = json!(frames.get());
         let mut usage = stats.usage;
         if stats.compactions > 0 {
@@ -389,8 +431,17 @@ impl<'a> Request<'a> {
 
 // A provider can deliver a whole batch in one socket read. Give the
 // biased stop listener a turn before every individual operation.
-async fn deliver(operator: &Operator, value: Value) -> Result<String> {
+async fn deliver(
+    operator: &Operator,
+    value: Value,
+    gesture: Option<&tokio::sync::Mutex<()>>,
+) -> Result<String> {
     tokio::task::yield_now().await;
+    // A plain sleep has no held input and can yield immediately.
+    let _delivery = match gesture {
+        Some(lock) if value["type"] != "wait" => Some(lock.lock().await),
+        _ => None,
+    };
     operator.stop_token().check()?;
     Ok(operator.act(value).await?.0)
 }
@@ -401,7 +452,7 @@ impl Turn<'_> {
     // let the remote model inspect a pointer conflict and choose again.
     async fn act(&mut self, value: Value) -> Result<Option<Value>> {
         let _step = self.naming.live.step("main", None, None);
-        let result = deliver(self.operator, value).await;
+        let result = deliver(self.operator, value, self.gesture).await;
         let notice = self.operator.take_pointer_notice();
         match result {
             Ok(summary) => {
