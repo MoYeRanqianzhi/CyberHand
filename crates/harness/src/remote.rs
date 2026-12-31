@@ -960,7 +960,9 @@ impl App {
         if self.engine.preparing
             || self.engine.dictation.is_some()
             || self.context.busy()
-            || self.pending_question()
+            // A correction targets a request ID. It does not consume
+            // or answer the separate question channel on that request.
+            || (self.pending_question() && mode != Submission::Steer)
             || self.input().device_state() != audio::State::Off
         {
             return Err("busy");
@@ -988,6 +990,12 @@ impl App {
                 || self.query_line().is_some()
             {
                 return Err("draft_unavailable");
+            }
+            // Mirror Enter before allocating a backup: activate() also
+            // refuses this draft. Enqueuing it first would keep the same
+            // audio in both the editor and /unsent after a rejected read.
+            if input.unsupported_audio() {
+                return Err("unsupported_audio");
             }
             input.fragments()
         } else {
@@ -2256,6 +2264,20 @@ mod tests {
         .await??;
         assert_eq!(reply["visible"], false);
         Ok(())
+    }
+
+    #[test]
+    fn rejecting_unsupported_audio_keeps_a_single_editor_copy() {
+        let mut app = App::default();
+        assert!(app.input_mut().attach_files(vec!["untouched.wav".into()]));
+        for _ in 0..2 {
+            assert_eq!(
+                app.submit_message(None, vec![], true, None, false, &mut None),
+                Err("unsupported_audio")
+            );
+            assert_eq!(app.input().fragments().len(), 1);
+            assert_eq!(app.outbox.unsent(), 0);
+        }
     }
 
     #[test]

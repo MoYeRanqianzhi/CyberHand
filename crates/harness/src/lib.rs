@@ -3075,10 +3075,23 @@ impl App {
         self.change_profile(Command::Reload)?;
         let wake_unchanged =
             pending.reconcile_wake(previous.as_ref(), self.controls.app.voice_wake.as_ref());
+        let restored = self.restore_preferences(pending);
+        if let Some(v) = &mut self.preview {
+            v.profile_changed(&self.controls);
+        }
+        self.sync_shortcuts();
+        anyhow::ensure!(
+            wake_unchanged && restored,
+            "some temporary settings are no longer available"
+        );
+        Ok(())
+    }
+
+    fn restore_preferences(&mut self, mut pending: settings::PendingReload) -> bool {
         // Restore the selection first so a temporary effort is applied
         // to the right model. A removed model or shortcut conflict must
         // not prevent independent overrides (including mute) from landing.
-        let mut failed = !wake_unchanged;
+        let mut failed = false;
         pending
             .overrides
             .sort_by_key(|s| !matches!(s, Setting::Model(_)));
@@ -3086,16 +3099,18 @@ impl App {
             let result = match setting {
                 Setting::Model(_) => self.change_profile(Command::Apply(setting, false)).is_ok(),
                 Setting::Effort(id, level) => self.controls.restore_level(&id, level).is_ok(),
+                // The model ID guards the original menu click. The
+                // preference itself is global and already validated.
+                // Keep it even while an unsupported model hides the UI.
+                Setting::Persistent(_, enabled) => {
+                    self.controls.app.persistent = Some(enabled);
+                    true
+                }
                 _ => self.apply(setting, false).is_ok(),
             };
             failed |= !result;
         }
-        if let Some(v) = &mut self.preview {
-            v.profile_changed(&self.controls);
-        }
-        self.sync_shortcuts();
-        anyhow::ensure!(!failed, "some temporary settings are no longer available");
-        Ok(())
+        !failed
     }
 
     fn release_profile(&mut self) {

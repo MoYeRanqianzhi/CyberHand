@@ -1808,9 +1808,17 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         turn.call("show", text="Another?", wait_for_reply=True)
         until(lambda: control("status")["waiting_for_reply"], "second question missing")
         control("answer", question["id"], "late", error="stale_question")
-        control("answer", control("question")["id"], "remote-answer-473")
+        waiting = control("question")["id"]
+        # The editor still holds the original private draft. Only this
+        # explicit correction may take it, leaving the question untouched.
+        control("send", "--draft", "--steer", "old", error="stale_request")
+        queued = control("send", "--draft", "--steer", receipt["request_id"])
+        assert queued["queued_messages"] == 1 and not queued["attachments"]
+        assert control("question")["id"] == waiting
+        control("answer", waiting, "remote-answer-473")
         turn = next_request()
-        assert "remote-answer-473" in turn.text
+        assert "remote-answer-473" in turn.text and turn.text.count("local-only-1732") == 1
+        assert control("attach", str(draft))["attachments"] == 1
         turn.call("show", text="Skip this?", options=["one", "two"], wait_for_reply=True)
         until(lambda: focused(card), "skip question missing")
         # Status and control requests synchronize contextual hotkeys.

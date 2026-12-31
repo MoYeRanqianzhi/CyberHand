@@ -698,6 +698,45 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn deferred_reload_keeps_the_persistent_preference_across_models() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"p":{
+            "api":"openai-responses","base_url":"http://127.0.0.1:9/v1",
+            "models":[{"id":"a","supports_persistent":true},{"id":"b","supports_persistent":true},{"id":"c"}]
+        }}}"#,
+        )?;
+        fs::write(
+            home.path().join("app.json"),
+            r#"{"model":"p/a","persistent":true}"#,
+        )?;
+        for alternate in ["p/b", "p/c"] {
+            let mut app = crate::App::default();
+            app.controls.load(home.path())?;
+            assert!(app.controls.persistent());
+            app.reload_later = Some(PendingReload::default());
+            assert!(
+                app.apply(Setting::Persistent("p/a".into(), false), false)
+                    .is_ok()
+            );
+            app.change_profile(Command::Apply(Setting::Model(alternate.into()), false))?;
+            let pending = app.reload_later.take().unwrap();
+            app.controls.load(home.path())?;
+            assert!(app.restore_preferences(pending));
+            assert_eq!(app.controls.selected, alternate);
+            assert!(!app.controls.persistent());
+            assert!(
+                app.apply(Setting::Persistent("p/a".into(), true), false)
+                    .is_err()
+            );
+            app.change_profile(Command::Apply(Setting::Model("p/a".into()), false))?;
+            assert!(!app.controls.persistent());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deferred_reload_keeps_only_newer_temporary_fields() {
         let mut reload = PendingReload::default();
         for _ in 0..100 {
