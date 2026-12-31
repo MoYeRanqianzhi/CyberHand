@@ -881,6 +881,13 @@ impl Preview {
             // Enter and leave affect only visual feedback. A drop can
             // deliver a batch of paths, so shape the final line once
             // at the next paint instead of once for every file.
+            // A file is not a command argument. Inserting it into a
+            // slash command would make Enter send private command text.
+            WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_)
+                if self.input.editing_command() || self.picker.line.is_some() =>
+            {
+                self.input.hovering_files = false;
+            }
             WindowEvent::HoveredFile(_) if !self.input.hovering_files => {
                 self.input.hovering_files = true;
                 self.frame.hovered = None;

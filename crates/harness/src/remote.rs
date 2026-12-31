@@ -963,7 +963,7 @@ impl App {
             if text.is_some()
                 || !files.is_empty()
                 || input.native()
-                || input.command().is_some()
+                || input.editing_command()
                 || input.intent(true).is_none()
                 || self
                     .preview
@@ -1355,13 +1355,13 @@ impl App {
                 Err(reason) => error(reason),
             }),
             Operation::Attach { files, focus } => {
-                let editing = self.preview.as_ref().is_some_and(|v| {
-                    v.picker.line.is_some()
-                        || !v.input.pending.is_empty()
-                        || v.input.command().is_some()
-                        || v.panel.settings
-                        || (focus && v.showcase.is_some())
-                });
+                let editing = self.input().editing_command()
+                    || !self.input().pending.is_empty()
+                    || self.preview.as_ref().is_some_and(|v| {
+                        v.picker.line.is_some()
+                            || v.panel.settings
+                            || (focus && v.showcase.is_some())
+                    });
                 if self.engine.duplex().is_some()
                     || self.engine.preparing
                     || self.engine.dictation.is_some()

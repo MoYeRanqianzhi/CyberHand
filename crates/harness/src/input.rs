@@ -312,6 +312,9 @@ impl Input {
     /// before replacing the selected text, even when paths repeat.
     pub fn attach_files(&mut self, paths: Vec<PathBuf>) -> bool {
         self.hovering_files = false;
+        if self.editing_command() {
+            return false;
+        }
         let insert = self.attachment_range();
         let replaced = self.file_range(&insert);
         let mut additions: Vec<Rc<Attachment>> = Vec::new();
@@ -372,6 +375,9 @@ impl Input {
     // undoable until the next insertion, without retaining a succession
     // of large, unrelated snapshots in the undo stack.
     fn attach_memory(&mut self, file: Attachment) -> bool {
+        if self.editing_command() {
+            return false;
+        }
         let insert = self.attachment_range();
         let replaced = self.file_range(&insert);
         if self.files.len() - replaced.len() >= MAX_FILES {
@@ -777,13 +783,24 @@ impl Input {
     /// first token because command arguments can contain provider/model IDs.
     pub fn command(&self) -> Option<&str> {
         if !self.inline_commands()
-            || self.literal
             || !self.pending.is_empty()
-            || !self.files.is_empty()
             || self.hovering_files
             || self.overflow
-            || self.text.starts_with("//")
         {
+            return None;
+        }
+        self.command_text()
+    }
+
+    // Drag hover, IME preedit and a hidden window temporarily suppress
+    // suggestions. They cannot turn a local /rename or /stop into a model
+    // message by adding an attachment. Recalled literal text stays valid.
+    pub(super) fn editing_command(&self) -> bool {
+        self.command_text().is_some()
+    }
+
+    fn command_text(&self) -> Option<&str> {
+        if self.literal || !self.files.is_empty() || self.text.starts_with("//") {
             return None;
         }
         let query = self.text.strip_prefix('/')?;
@@ -2408,6 +2425,29 @@ mod tests {
         for locale in ["en-US", "en_CN.UTF-8", "ja-JP", "C", ""] {
             assert!(!prefers_chinese(locale));
         }
+    }
+
+    #[test]
+    fn attachments_cannot_turn_local_commands_into_model_messages() {
+        let mut input = Input::default();
+        input.replace("/rename private title");
+        input.hovering_files = true;
+        assert!(input.command().is_none());
+        assert!(input.editing_command());
+        assert!(!input.attach("notes.txt".into()));
+        input.pending = "字".into();
+        assert!(!input.paste_image(Arc::from(&b"image"[..])));
+        input.pending.clear();
+        assert_eq!(input.command(), Some("rename private title"));
+        assert!(input.files.is_empty());
+
+        // A recalled user message and an ordinary absolute path are
+        // explicit content. They can still be sent alongside files.
+        input.fill_text("/rename literal");
+        assert!(input.attach("notes.txt".into()));
+        let mut path = Input::default();
+        path.replace("/tmp/data");
+        assert!(path.attach("notes.txt".into()));
     }
 
     #[test]
