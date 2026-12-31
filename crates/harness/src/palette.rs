@@ -2798,11 +2798,20 @@ mod tests {
         input.pending = "中".into();
         assert!(input.command().is_none());
         input.pending.clear();
-        input.attach("notice.pdf".into());
-        assert!(input.command().is_none());
-        input.set_command("");
-        assert_eq!(input.files.len(), 1);
-        input.undo();
+        // Adding a file cannot silently turn an active /quit into
+        // guidance. With the file already in a draft, typing /quit
+        // before it must be ordinary text and survive menu cleanup.
+        assert!(!input.attach("notice.pdf".into()));
+        assert_eq!(input.command(), Some("quit"));
+        let mut draft = Input::default();
+        assert!(draft.attach("notice.pdf".into()));
+        draft.place(0, false);
+        draft.replace("/quit");
+        assert!(draft.command().is_none());
+        draft.set_command("");
+        assert_eq!(draft.files.len(), 1);
+        draft.undo();
+        assert_eq!(draft.files.len(), 1);
         input.set_command("/model x\u{1a}y");
         assert_eq!(input.command(), Some("quit"));
         input.set_command("//home");
