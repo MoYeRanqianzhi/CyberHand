@@ -580,6 +580,9 @@ impl Host {
                 reservation.acquire().await;
             }
             ensure!(!env.user_stopped(), "user_stop");
+            // Show real concurrency. Jobs waiting for a physical lease
+            // have not started, and background tasks own only their badge.
+            let working = (!background).then(|| activity.working(kind));
             // Check only after acquiring the reservation. A previous
             // gesture may still be in flight when this job is created.
             // Leave observations and independent semantic actions usable.
@@ -675,16 +678,16 @@ impl Host {
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every
                 // main-agent and child future when no delegation is in progress.
-                Box::pin(
-                    req.with_activity(step.worker())
-                        .until_question(observation)
-                        .run(
-                            lease,
-                            &env.config.stop,
-                            exec::StopRecipient::MainAgent,
-                            delivery.info,
-                        ),
-                )
+                let worker = step.worker();
+                if let Some(working) = &working {
+                    working.follow(&worker);
+                }
+                Box::pin(req.with_activity(worker).until_question(observation).run(
+                    lease,
+                    &env.config.stop,
+                    exec::StopRecipient::MainAgent,
+                    delivery.info,
+                ))
                 .await
                 .map(|_| None)
             } else if let Some(live) = live {

@@ -26,8 +26,16 @@ pub struct Activity {
     pub summary: String,
 }
 
+type Caption = (&'static str, &'static str);
+
 #[derive(Default)]
 struct Display {
+    // Keep the surrounding phase while foreground operations overlap.
+    // Jobs enter on dispatch, not when planned. A blocked second write
+    // is not parallel work and a detached job does not own the tray.
+    base: Caption,
+    foreground: BTreeMap<u64, Caption>,
+    serial: u64,
     activity: Activity,
     // The host bounds the number of allocated pointer IDs. Only allocate
     // presentation data when a real desktop lease is about to be opened.
@@ -247,6 +255,31 @@ mod tests {
     }
 
     #[test]
+    fn parallel_steps_restore_the_actual_survivor_and_ignore_late_worker_updates() {
+        let live = Live::default();
+        live.tool("run");
+        let direct = live.working("computer_use");
+        let delegated = live.working("computer_exec");
+        let worker = Live::default();
+        delegated.follow(&worker);
+        worker.phase(Phase::Observing);
+        assert_eq!(live.snapshot().summary, "Working in parallel");
+        drop(direct);
+        assert_eq!(live.snapshot().summary, "Observing desktop");
+        let question = live.yielding_desktop();
+        worker.phase(Phase::Retrying);
+        assert_eq!(live.snapshot().summary, "Releasing desktop");
+        drop(question);
+        assert_eq!(live.snapshot().summary, "Retrying request");
+        let file = live.working("read");
+        drop(delegated);
+        worker.phase(Phase::Finishing);
+        assert_eq!(live.snapshot().summary, "Reading files");
+        drop(file);
+        assert_eq!(live.snapshot().summary, "Running script");
+    }
+
+    #[test]
     fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
         let live = Live::default();
         let count = Arc::new(AtomicUsize::new(0));
@@ -362,6 +395,7 @@ struct Shared {
     display: Mutex<Display>,
     cancelled: AtomicBool,
     title_saved: OnceLock<TitleSink>,
+    progress: OnceLock<(Weak<Shared>, u64)>,
     changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -397,6 +431,31 @@ type TitleSink = Box<dyn Fn(String, String) + Send + Sync>;
 /// no copies of text and never hold a UI or desktop lock while posting.
 #[derive(Clone, Default)]
 pub(crate) struct Live(Arc<Shared>);
+
+/// The lifetime of a foreground operation, including error and cancellation.
+/// A delegated executor reports fixed phases through the same slot as its
+/// caller. Never forward user content or a model-supplied cursor caption.
+pub(crate) struct Work {
+    live: Live,
+    id: u64,
+}
+
+impl Work {
+    pub fn follow(&self, worker: &Live) {
+        let _ = worker
+            .0
+            .progress
+            .set((Arc::downgrade(&self.live.0), self.id));
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.live.update(|display| {
+            display.foreground.remove(&self.id);
+        });
+    }
+}
 
 /// A question temporarily covers the activity of the calling tool. A
 /// script can keep running after a reply, or abandon the question without
@@ -483,11 +542,28 @@ impl Live {
     }
 
     pub fn phase(&self, phase: Phase) {
-        self.describe(phase.label());
+        self.update(|d| d.base = phase.label());
     }
 
     pub fn tool(&self, name: &str) {
-        self.describe(match name {
+        self.update(|d| d.base = Self::tool_caption(name));
+    }
+
+    pub fn working(&self, name: &str) -> Work {
+        let mut id = 0;
+        self.update(|d| {
+            d.serial += 1;
+            id = d.serial;
+            d.foreground.insert(id, Self::tool_caption(name));
+        });
+        Work {
+            live: self.clone(),
+            id,
+        }
+    }
+
+    fn tool_caption(name: &str) -> Caption {
+        match name {
             "read" => ("正在读取文件", "Reading files"),
             "glob" | "grep" => ("正在查找文件", "Searching files"),
             "edit" | "write" => ("正在编辑文件", "Editing files"),
@@ -505,12 +581,30 @@ impl Live {
             "handoff" => Phase::Finishing.label(),
             "screenshot" => Phase::Observing.label(),
             _ => ("正在使用工具", "Using tools"),
+        }
+    }
+
+    fn worker_phase(&self, id: u64, caption: Caption) {
+        self.update(|state| {
+            if let Some(slot) = state.foreground.get_mut(&id) {
+                *slot = caption;
+            }
         });
     }
 
-    fn describe(&self, (zh, en): (&str, &str)) {
+    fn update(&self, edit: impl FnOnce(&mut Display)) {
         let mut display = self.0.display.lock().unwrap();
-        let text = if display.chinese { zh } else { en };
+        edit(&mut display);
+        let caption = match display.foreground.len() {
+            0 => display.base,
+            1 => *display.foreground.values().next().unwrap(),
+            _ => ("正在并行处理", "Working in parallel"),
+        };
+        let text = if display.chinese {
+            caption.0
+        } else {
+            caption.1
+        };
         if display.activity.summary == text {
             return;
         }
@@ -527,6 +621,14 @@ impl Live {
             }
         }
         drop(display);
+        // The worker and the owner each have a separate display lock.
+        // Do not hold either while notifying the other, and never revive
+        // an expired slot when a late worker callback arrives.
+        if let Some((parent, id)) = self.0.progress.get()
+            && let Some(parent) = parent.upgrade()
+        {
+            Self(parent).worker_phase(*id, caption);
+        }
         self.notify();
     }
 

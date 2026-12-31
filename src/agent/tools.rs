@@ -502,7 +502,11 @@ impl Host {
                     let root = self.env.root.clone();
                     let access = self.env.config.agent.file_access;
                     let client = client.clone();
-                    async move { super::browser::execute(client, root, access, args?).await }
+                    let live = self.naming.live.clone();
+                    async move {
+                        let _working = live.working("browser");
+                        super::browser::execute(client, root, access, args?).await
+                    }
                 })
                 .collect();
             return Some(Box::pin(async move {
@@ -530,7 +534,11 @@ impl Host {
         }
         if first.name == "annotate" {
             let edits = self.annotate(arguments(first));
-            return Some(Box::pin(async move { Ok(vec![edits.await]) }));
+            let live = self.naming.live.clone();
+            return Some(Box::pin(async move {
+                let _working = live.working("annotate");
+                Ok(vec![edits.await])
+            }));
         }
         // File writes depend on all earlier file operations. Web tools
         // can overlap them. Each operation keeps the original agent's
@@ -574,19 +582,20 @@ impl Host {
         let mut results = Vec::with_capacity(calls.len());
         while !calls.is_empty() {
             self.check()?;
-            self.naming.live.tool(&calls[0].name);
             let mut group = if let Some(work) = self.begin_tools(calls, input_blocked.clone(), None)
             {
                 work.await?
             } else if matches!(calls[0].name.as_str(), "show" | "speak")
                 && self.interaction.is_some()
             {
+                self.naming.live.tool(&calls[0].name);
                 let pair = calls
                     .get(1)
                     .is_some_and(|call| self.pair_presentation(&calls[0].name, &call.name));
                 self.dispatch_presentation(&calls[..if pair { 2 } else { 1 }])
                     .await
             } else {
+                self.naming.live.tool(&calls[0].name);
                 vec![self.exclusive(&calls[0]).await]
             };
             self.finish_tools(calls, &mut group).await?;
@@ -758,7 +767,9 @@ impl Host {
         let search = setup.external_search();
         let scope = setup.skill_scope();
         let log = self.log.log_path().to_owned();
+        let live = self.naming.live.clone();
         async move {
+            let _working = live.working(&name);
             let args = args?;
             match name.as_str() {
                 "webfetch" => pages.fetch(env.config.agent.fetch.as_ref(), &args).await,
