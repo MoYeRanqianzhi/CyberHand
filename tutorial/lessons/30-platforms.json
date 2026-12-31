@@ -1,0 +1,223 @@
+[
+  {
+    "id": "claude",
+    "zh": "Anthropic · Claude",
+    "en": "Anthropic and Claude",
+    "beats": [
+      {
+        "id": "claude-card",
+        "shot": "claude:card",
+        "zh": "使用 Claude，先打开 Anthropic 控制台。选工作区，进入 API Keys，创建密钥。",
+        "say": "使用 Claude，先打开 Anthropic 控制台。选工作区，进入 A P I Keys，创建密钥。",
+        "en": "For Claude, open the Anthropic console. Choose a workspace and create an API key.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "For Claude, open the Anthropic console. Choose a workspace and create an API key."
+      },
+      {
+        "id": "claude-channel",
+        "shot": "claude:channel",
+        "zh": "添加渠道。协议选 Anthropic Messages，粘贴官网的服务地址。",
+        "say": "添加渠道。协议选 Anthropic Messages，粘贴官网的服务地址。",
+        "en": "Add a provider. Select Anthropic Messages and paste this address.",
+        "hold": 1.16,
+        "take_en": 2,
+        "rate_en": 1.16,
+        "voice_en": "Add a provider. Select Anthropic Messages and paste this address."
+      },
+      {
+        "id": "claude-path",
+        "shot": "claude:path",
+        "zh": "这里用根地址。后面的版本号和 messages，CyberHand 会帮你补上。",
+        "say": "这里用根地址。后面的版本号和 Messages，赛博汉德会帮你补上。",
+        "en": "Use just the domain. CyberHand adds the version and the messages path.",
+        "voice_en": "Use just the domain. Cyber Hand adds the version and the messages path."
+      },
+      {
+        "id": "claude-deployed",
+        "shot": "claude:deployed",
+        "zh": "粘贴密钥，保存，添加模型。这里用 Sonnet，注意版本号之间的短横线。",
+        "say": "粘贴密钥，保存，添加模型。这里用 Sonnet，注意版本号之间的短横线。",
+        "en": "Paste the key, save, and add a model. For this version of Sonnet, keep the dashes in the ID.",
+        "hold": 0.94,
+        "take_en": 2,
+        "rate_en": 1.16,
+        "voice_en": "Paste the key, save, and add a model. For this version of Sonnet, keep the dashes in the ID."
+      },
+      {
+        "id": "claude-done",
+        "shot": "claude:done",
+        "zh": "保存模型，点「设为主模型」。发送消息时，它会用这把密钥访问 Claude。",
+        "say": "保存模型，点「设为主模型」。发送消息时，它会用这把密钥访问 Claude。",
+        "en": "Click Save and then Use model. Your next message will go to Claude.",
+        "take_en": 3,
+        "rate_en": 1.085,
+        "voice_en": "Click Save and then Use model. Your next message will go to Claude."
+      }
+    ]
+  },
+  {
+    "id": "relay",
+    "zh": "第三方中转 · OpenRouter",
+    "en": "Third-party gateways and OpenRouter",
+    "beats": [
+      {
+        "id": "relay-card",
+        "shot": "relay:card",
+        "zh": "通过第三方中转，先看中转站的接入文档。准备好它给你的地址、密钥和模型 ID。",
+        "say": "通过第三方中转，先看中转站的接入文档。准备好它给你的地址、密钥和模型 I D。",
+        "en": "For a gateway, start with its setup guide. Get the gateway address, key, and model ID.",
+        "take_en": 1,
+        "rate_en": 1.13,
+        "voice_en": "For a gateway, start with its setup guide. Get the gateway address, key, and model ID."
+      },
+      {
+        "id": "relay-types",
+        "shot": "relay:types",
+        "zh": "协议跟着接口走。看到这三个路径结尾，就选右边对应的选项。",
+        "say": "协议跟着接口走。看到这三个路径结尾，就选右边对应的选项。",
+        "en": "Match the end of the request path to the protocol on the right.",
+        "min": 8.3,
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Match the end of the request path to the protocol on the right."
+      },
+      {
+        "id": "relay-channel",
+        "shot": "relay:channel",
+        "zh": "拿 OpenRouter 举例。在 Keys 页面创建密钥，选聊天补全，服务地址保留中间的 api。",
+        "say": "拿 Open Router 举例。在 Keys 页面创建密钥，选聊天补全，服务地址保留中间的 A P I。",
+        "en": "Here’s an OpenRouter example. Create a key on the Keys page. Choose Chat Completions and keep the API prefix.",
+        "hold": 1.15,
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Here’s an OpenRouter example.   Create a key on the Keys page.   Choose Chat Completions and keep the API prefix."
+      },
+      {
+        "id": "relay-deployed",
+        "shot": "relay:deployed",
+        "zh": "模型 ID 从它的模型页复制。这条里面有斜杠，左右两段都要保留。",
+        "say": "模型 I D 从它的模型页复制。这条里面有斜杠，左右两段都要保留。",
+        "en": "Copy the model ID from the gateway’s model page. Keep both parts, including the slash.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Copy the model ID from the gateway’s model page.   Keep both parts, including the slash."
+      },
+      {
+        "id": "relay-done",
+        "shot": "relay:done",
+        "zh": "选支持工具调用的模型，再设为主模型。消息和附件会经过中转站，只用你信任的服务。",
+        "say": "选支持工具调用的模型，再设为主模型。消息和附件会经过中转站，只用你信任的服务。",
+        "en": "Choose a model with tool support. Your messages and files pass through this service, so use a gateway you trust.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Choose a model with tool support. Your messages and files pass through this service, so use a gateway you trust."
+      }
+    ]
+  },
+  {
+    "id": "deepseek",
+    "zh": "DeepSeek",
+    "en": "DeepSeek",
+    "beats": [
+      {
+        "id": "deepseek-card",
+        "shot": "deepseek:card",
+        "zh": "打开 DeepSeek 开放平台，在 API Keys 里创建密钥，复制刚生成的这一把。",
+        "say": "打开 Deep Seek 开放平台，在 A P I Keys 里创建密钥，复制刚生成的这一把。",
+        "en": "On the DeepSeek platform, open API keys. Create a key and copy it.",
+        "take_en": 3,
+        "rate_en": 1.085,
+        "voice_en": "On the DeepSeek platform, open API keys. Create a key and copy it."
+      },
+      {
+        "id": "deepseek-channel",
+        "shot": "deepseek:channel",
+        "zh": "回到添加渠道。默认的聊天补全协议就能用。把这个地址和密钥分别粘进去。",
+        "say": "回到添加渠道。默认的聊天补全协议就能用。把这个地址和密钥分别粘进去。",
+        "en": "Add a provider. Keep the default Chat Completions protocol. Paste the address and key in their own fields.",
+        "hold": 0.95,
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Add a provider.   Keep the default Chat Completions protocol.   Paste the address and key in their own fields."
+      },
+      {
+        "id": "deepseek-deployed",
+        "shot": "deepseek:deployed",
+        "zh": "保存渠道，添加模型。这里用 Flash，照着屏幕填完整的模型 ID。",
+        "say": "保存渠道，添加模型。这里用 Flash，照着屏幕填完整的模型 I D。",
+        "en": "Save the provider and add a model. For Flash, enter the full name on screen.",
+        "hold": 0.85,
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Save the provider and add a model. For Flash, enter the full name on screen."
+      },
+      {
+        "id": "deepseek-done",
+        "shot": "deepseek:done",
+        "zh": "保持工具调用开启，保存，再设为主模型。",
+        "say": "保持工具调用开启，保存，再设为主模型。",
+        "en": "Keep tool calling on. Save the model and select it for the desktop app."
+      }
+    ]
+  },
+  {
+    "id": "bailian",
+    "zh": "阿里云百炼 · 按量计费",
+    "en": "Alibaba Cloud Model Studio API",
+    "beats": [
+      {
+        "id": "bailian-card",
+        "shot": "bailian:card",
+        "zh": "百炼按量计费，先看控制台上方的地域和业务空间。到 API Key 管理，创建这个地域的密钥。",
+        "say": "百炼按量计费，先看控制台上方的地域和业务空间。到 A P I Key 管理，创建这个地域的密钥。",
+        "en": "In Model Studio, choose your region and workspace. Open API key management and create a key for that region.",
+        "take_en": 6,
+        "rate_en": 1.18,
+        "voice_en": "In Model Studio, choose your region and workspace. Open API key management and create a key for that region."
+      },
+      {
+        "id": "bailian-channel",
+        "shot": "bailian:channel",
+        "zh": "这是北京地域的写法。选聊天补全，地址末尾保留兼容模式和版本号。",
+        "say": "这是北京地域的写法。选聊天补全，地址末尾保留兼容模式和版本号。",
+        "en": "This is the Beijing address. Choose Chat Completions. Keep the compatible mode path and version.",
+        "hold": 1.47,
+        "take_en": 2,
+        "rate_en": 1.16,
+        "voice_en": "This is the Beijing address. Choose Chat Completions. Keep the compatible mode path and version."
+      },
+      {
+        "id": "bailian-region",
+        "shot": "bailian:region",
+        "zh": "用业务空间专属地址，直接从控制台复制。看这里，北京和新加坡用的是不同地域。",
+        "say": "用业务空间专属地址，直接从控制台复制。看这里，北京和新加坡用的是不同地域。",
+        "en": "For a workspace address, copy the full base URL from your console. Beijing and Singapore use different regions.",
+        "hold": 1.18,
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "For a workspace address, copy the full base URL from your console. Beijing and Singapore use different regions."
+      },
+      {
+        "id": "bailian-deployed",
+        "shot": "bailian:deployed",
+        "zh": "保存，再添加模型。这里用通义千问 Plus。模型列表也要看当前地域。",
+        "say": "保存，再添加模型。这里用通义千问 Plus。模型列表也要看当前地域。",
+        "en": "Save and add Qwen Plus. Check the model list for the region you selected.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Save and add Qwen Plus. Check the model list for the region you selected."
+      },
+      {
+        "id": "bailian-done",
+        "shot": "bailian:done",
+        "zh": "用的是订阅套餐，继续看下一段，密钥和地址要成对换。",
+        "say": "用的是订阅套餐，继续看下一段，密钥和地址要成对换。",
+        "en": "If you have a subscription, keep watching. Use the plan key and the plan address together.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "If you have a subscription, keep watching. Use the plan key and the plan address together."
+      }
+    ]
+  }
+]

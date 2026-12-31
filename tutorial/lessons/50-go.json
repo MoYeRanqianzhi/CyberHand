@@ -10,44 +10,58 @@
         "zh": "用 OpenCode Go，先在控制台切到订阅所在的工作区。",
         "say": "用 Open Code Go，先在控制台切到订阅所在的工作区。",
         "en": "For OpenCode Go, open the console and select the workspace with your subscription.",
-        "voice_en": "For Open Code Go, open the console and select the workspace with your subscription."
+        "voice_en": "For open code, go, open the console and select the workspace with your subscription.",
+        "take_en": 5,
+        "rate_en": 1.12
       },
       {
         "id": "go-make",
         "shot": "go:access",
         "zh": "点头像，打开 API Keys，新建一把密钥，复制好。",
-        "say": "点头像，打开诶披爱 Keys，新建一把密钥，复制好。",
+        "say": "点头像，打开 A P I Keys，新建一把密钥，复制好。",
         "en": "Open the account menu, choose API keys, and create a key. Copy it now.",
-        "voice_en": "Open the account menu, choose A P I keys, and create a key. Copy it now."
+        "voice_en": "Open the account menu, choose API keys, and create a key. Copy it now.",
+        "take_en": 4,
+        "rate_en": 1.145
       },
       {
         "id": "go-base",
         "shot": "go:address",
         "zh": "给渠道起名叫 go。选聊天补全协议，粘贴讲义里的订阅地址。",
         "say": "给渠道起名叫 Go。选聊天补全协议，粘贴讲义里的订阅地址。",
-        "en": "Name the provider go. Choose Chat Completions and paste the Go address from your notes."
+        "en": "Enter go. Select Chat Completions. Copy this address from your notes.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Enter go. Select Chat Completions. Copy this address from your notes."
       },
       {
         "id": "go-path",
         "shot": "go:path",
         "zh": "地址中间这段 go，决定走的是订阅额度。",
         "say": "地址中间这段 Go，决定走的是订阅额度。",
-        "en": "See the word go in the middle? That routes your request to the subscription."
+        "en": "See the word go in the middle? That routes your request to the subscription.",
+        "take_en": 1,
+        "rate_en": 1.13,
+        "voice_en": "See the word go in the middle? That routes your request to the subscription."
       },
       {
         "id": "go-miss",
         "shot": "go:missing",
         "zh": "粘贴密钥，先别保存。遇到缺少请求头的报错，就看最下面这一栏。",
         "say": "粘贴密钥，先别保存。遇到缺少请求头的报错，就看最下面这一栏。",
-        "en": "Paste your key. Before you save, look at the last field. This is where you fix a missing session header."
+        "en": "Now paste the key. See the last box? This is where you fix the missing header error."
       },
       {
         "id": "go-header",
         "shot": "go:header",
         "zh": "这里虽然写着可选，但用 Go 必须填。把这行请求头的名字粘进去。",
-        "say": "这里虽然写着可选，但用 Go 必须填。把请求头的名字，照着屏幕粘进去。",
-        "en": "It says optional, but Go needs it. Paste the header name shown here.",
-        "hold": 1.35
+        "say": "这里虽然写着可选，但用 Go 必须填。把这行请求头的名字粘进去。",
+        "en": "Go requires this field. Copy this name into the box.",
+        "hold": 1.35,
+        "min": 7.6,
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Go requires this field. Copy this name into the box."
       },
       {
         "id": "go-value",
@@ -55,22 +69,30 @@
         "zh": "只填名字。每次对话要用的标识，CyberHand 会自动带上。",
         "say": "只填名字。每次对话要用的标识，赛博汉德会自动带上。",
         "en": "Just the name. CyberHand supplies the value for you.",
-        "voice_en": "Just the name. Cyber Hand supplies the value for you."
+        "voice_en": "Just the name.   cyber hand supplies the value for you.",
+        "take_en": 5,
+        "rate_en": 1.12
       },
       {
         "id": "go-model",
         "shot": "go:deployed",
         "zh": "保存渠道，再添加模型。这里用 Kimi K3，直接填模型 ID。",
-        "say": "保存渠道，再添加模型。这里用基米 K 三，直接填模型爱低。",
-        "en": "Save the provider and add a model. For Kimi K3, enter just the model ID.",
-        "voice_en": "Save the provider and add a model. For Kimmy kay three, enter just the model I D."
+        "say": "保存渠道，再添加模型。这里用基米 K 三，直接填模型 I D。",
+        "en": "Save the provider. Click Add model. Enter the model ID from the Go list.",
+        "take_en": 3,
+        "rate_en": 1.085,
+        "voice_en": "Save the provider. Click Add model. Enter the model ID from the Go list."
       },
       {
         "id": "go-use",
         "shot": "go:active",
+        "min": 6.0,
         "zh": "保存，再点设为主模型。现在就可以发消息了。",
         "say": "保存，再点设为主模型。现在就可以发消息了。",
-        "en": "Save, then click Use model. You’re ready to send a message."
+        "en": "Click Save, then Use model. Now send a message.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Click Save, then Use model.   Now send a message."
       }
     ]
   }

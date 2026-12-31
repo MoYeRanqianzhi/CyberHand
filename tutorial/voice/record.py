@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from pathlib import Path
 import os
 import random
+import re
 import sys
 
 from prepare import CODE, verify
@@ -37,6 +38,24 @@ def record(args):
     torch.set_num_threads(4)
     model = BertVITS2ppInference(CODE / "outputs/曼波.pt", dictionary_path=LEXICON,
                                 bert_model_path=CODE / "pretrained/ModernBERT-CJE-large")
+    # A forced Chinese pass in upstream fast mode can silently discard
+    # Latin words. Split the *reading copy* into explicit language spans,
+    # so the model hears both "Go" and the syllables either side of it.
+    # This needs no probabilistic language detector or extra model.
+    from tokenizer.gpt_sovits_tokenizer import GptSovitsTokenizer
+    from tokenizer.gpt_sovits_tokenizer.schema import LanguageSegment
+
+    class LessonText(GptSovitsTokenizer):
+        def segment(self, text, language="auto", *, exclude_languages=()):
+            if language in {"zh", "chinese"} and re.search("[a-zA-Z]", text):
+                words = r"([a-zA-Z]+(?:[ '-][a-zA-Z]+)*)"
+                spans = re.split(words, text)
+                return [LanguageSegment("en" if i % 2 else "zh", token.strip())
+                        for i, token in enumerate(spans) if token.strip()]
+            return super().segment(text, language, exclude_languages=exclude_languages)
+
+    model.frontend.frontend = LessonText(fast_mode=True,
+                                        pronunciations=model.frontend.frontend.pronunciations)
     print(model.device, model.speakers, len(pending), "takes", flush=True)
     for i, (beat, lang, target) in enumerate(pending):
         target.parent.mkdir(exist_ok=True, parents=True)

@@ -1,0 +1,161 @@
+[
+  {
+    "id": "cloud",
+    "zh": "Ollama 订阅 · 云端模型",
+    "en": "Ollama subscriptions and cloud models",
+    "beats": [
+      {
+        "id": "cloud-billing",
+        "shot": "cloud:card",
+        "zh": "用 Ollama 订阅，先分清两条路。可以直接连云端，也可以通过电脑上的 Ollama 转发。",
+        "say": "用欧拉玛订阅，先分清两条路。可以直接连云端，也可以通过电脑上的欧拉玛转发。",
+        "en": "With an Ollama plan, you can connect to the cloud directly, or through the app on your computer.",
+        "take_en": 6,
+        "rate_en": 1.18,
+        "voice_en": "With an Ollama plan, you can connect to the cloud directly, or through the app on your computer."
+      },
+      {
+        "id": "cloud-key",
+        "shot": "cloud:access",
+        "zh": "直接连云端，登录订阅账号。到设置里的 Keys 页面，创建并复制密钥。",
+        "say": "直接连云端，登录订阅账号。到设置里的 Keys 页面，创建并复制密钥。",
+        "en": "For direct access, sign in with your subscription account. Open Keys in Settings. Create and copy a new key.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "For direct access, sign in with your subscription account.   Open Keys in Settings.   Create and copy a new key."
+      },
+      {
+        "id": "cloud-base",
+        "shot": "cloud:channel",
+        "zh": "在 CyberHand 里添加渠道。选聊天补全，填官网的地址和刚才的密钥。",
+        "say": "在赛博汉德里添加渠道。选聊天补全，填官网的地址和刚才的密钥。",
+        "en": "Add a provider. Choose Chat Completions. Paste the cloud address and your new key.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Add a provider. Choose Chat Completions. Paste the cloud address and your new key."
+      },
+      {
+        "id": "cloud-model",
+        "shot": "cloud:deployed",
+        "zh": "保存，添加模型。直连时，复制云端模型列表里的名字。这里用 Gemma，结尾不用加 cloud。",
+        "say": "保存，添加模型。直连时，复制云端模型列表里的名字。这里用杰玛，结尾不用加 cloud。",
+        "en": "Save and add a model. Copy the name from the cloud catalog. For this direct connection, leave off the cloud suffix."
+      },
+      {
+        "id": "cloud-signin",
+        "shot": "local:signin",
+        "zh": "电脑上装了 Ollama，也可以用第二种方法。运行这条命令，在浏览器里登录订阅账号。",
+        "say": "电脑上装了欧拉玛，也可以用第二种方法。运行这条命令，在浏览器里登录订阅账号。",
+        "en": "If you have the Ollama app, here is the second option. Run this command and sign in with your account.",
+        "take_en": 2,
+        "rate_en": 1.16,
+        "voice_en": "If you have the Ollama app, here is the second option. Run this command and sign in with your account."
+      },
+      {
+        "id": "cloud-proxy",
+        "shot": "local:proxy",
+        "zh": "把服务地址换成本机地址，密钥留空。在模型名末尾加上这段，推理仍然在云端完成。",
+        "say": "把服务地址换成本机地址，密钥留空。在模型名末尾加上这段，推理仍然在云端完成。",
+        "en": "Use the local address and leave the key blank. Add this suffix to the model name. The model still runs in the cloud.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Use the local address and leave the key blank.   Add this suffix to the model name.   The model still runs in the cloud."
+      },
+      {
+        "id": "cloud-done",
+        "shot": "local:pair",
+        "zh": "两种写法选一种。保存模型，设为主模型，就能用订阅账号对话了。",
+        "say": "两种写法选一种。保存模型，设为主模型，就能用订阅账号对话了。",
+        "en": "Pick one of these two setups. Save the model and select it for your desktop app.",
+        "min": 7.2,
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "Pick one of these two setups. Save the model and select it for your desktop app."
+      }
+    ]
+  },
+  {
+    "id": "local",
+    "zh": "Ollama · 本地模型",
+    "en": "Run a local model with Ollama",
+    "beats": [
+      {
+        "id": "local-install",
+        "shot": "local:install",
+        "zh": "想让模型在自己的电脑上运行，先去 Ollama 官网，按系统下载安装，打开它。",
+        "say": "想让模型在自己的电脑上运行，先去欧拉玛官网，按系统下载安装，打开它。",
+        "en": "To run a model on your own computer, download Ollama for your system. Install it and open the app.",
+        "take_en": 4,
+        "rate_en": 1.145,
+        "voice_en": "To run a model on your own computer, download Ollama for your system. Install it and open the app."
+      },
+      {
+        "id": "local-pull",
+        "shot": "local:pull",
+        "zh": "打开终端，用这条命令下载模型。我们用千问三的四十亿参数版，它支持工具调用。",
+        "say": "打开终端，用这条命令下载模型。我们用千问三的四十亿参数版，它支持工具调用。",
+        "en": "Open a terminal and run this command to download the model. This four billion parameter model supports tools.",
+        "take_en": 1,
+        "rate_en": 1.13,
+        "voice_en": "Open a terminal and run this command to download the model. This four billion parameter model supports tools."
+      },
+      {
+        "id": "local-list",
+        "shot": "local:list",
+        "zh": "下载结束再运行第二条。看第一列，复制完整的模型名，冒号和后面的内容都要带上。",
+        "say": "下载结束再运行第二条。看第一列，复制完整的模型名，冒号和后面的内容都要带上。",
+        "en": "After the download, run the second command. Copy the name in the first column. Include the colon and the size.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "After the download, run the second command.   Copy the name in the first column.   Include the colon and the size."
+      },
+      {
+        "id": "local-channel",
+        "shot": "local:channel",
+        "zh": "回到模型配置，添加渠道，取名叫 studio。默认协议选聊天补全。",
+        "say": "回到模型配置，添加渠道，取名叫 studio。默认协议选聊天补全。",
+        "en": "Back in model settings, add a provider. Name it studio. Select Chat Completions."
+      },
+      {
+        "id": "local-address",
+        "shot": "local:address",
+        "zh": "服务地址填这一条。开头是 HTTP，端口是 11434，最后别漏掉版本号。",
+        "say": "服务地址填这一条。开头是 H T T P，端口是一一四三四，最后别漏掉版本号。",
+        "en": "Paste this address. It starts with HTTP. Keep the port number and the version at the end.",
+        "take_en": 1,
+        "rate_en": 1.13,
+        "voice_en": "Paste this address. It starts with HTTP. Keep the port number and the version at the end."
+      },
+      {
+        "id": "local-empty",
+        "shot": "local:empty",
+        "zh": "本机默认不用密钥。下面这几栏都留空，点保存，再点添加模型。",
+        "say": "本机默认不用密钥。下面这几栏都留空，点保存，再点添加模型。",
+        "en": "The local server needs no key. Leave these fields blank. Click Save, then Add model.",
+        "take_en": 1,
+        "rate_en": 1.13,
+        "voice_en": "The local server needs no key. Leave these fields blank. Click Save, then Add model."
+      },
+      {
+        "id": "local-model",
+        "shot": "local:model",
+        "zh": "把刚才复制的模型名粘进来。保留文字输入、文字输出和工具调用，点保存。",
+        "say": "把刚才复制的模型名粘进来。保留文字输入、文字输出和工具调用，点保存。",
+        "en": "Paste the model name. Leave text input, text output and tool calling on. Click Save.",
+        "take_en": 5,
+        "rate_en": 1.12,
+        "voice_en": "Paste the model name.   Leave text input, text output and tool calling on.   Click Save."
+      },
+      {
+        "id": "local-use",
+        "shot": "local:active",
+        "zh": "点设为主模型。对话时保持 Ollama 运行，第一次加载模型需要一点时间。",
+        "say": "点设为主模型。对话时保持欧拉玛运行，第一次加载模型需要一点时间。",
+        "en": "Click Use model. Keep Ollama running while you chat. The first load takes a moment.",
+        "take_en": 3,
+        "rate_en": 1.085,
+        "voice_en": "Click Use model. Keep Ollama running while you chat. The first load takes a moment."
+      }
+    ]
+  }
+]

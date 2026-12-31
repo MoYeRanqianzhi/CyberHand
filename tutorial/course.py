@@ -56,6 +56,8 @@ def signature(beat, lang):
     opts = settings(beat, lang)
     opts["input"] = spoken(beat, lang)
     if lang == "zh":
+        if re.search("[A-Za-z]", opts["input"]):
+            opts["segments"] = "zh-en-v1"
         # Unrelated new readings do not invalidate existing takes.
         opts["overrides"] = [e for e in map(json.loads, LEXICON.read_text(encoding="utf-8").splitlines())
                              if e["word"] in opts["input"]]
