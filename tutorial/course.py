@@ -50,7 +50,9 @@ def settings(beat, lang):
         "seed": seed + beat.get("take_" + lang, 0),
         "language": {"zh": "chinese", "en": "english"}[lang],
         "noise_scale": .47, "noise_scale_w": .43, "sdp_ratio": .27,
-        "length_scale": beat.get("rate_" + lang, 1.055 if lang == "zh" else 1.045),
+        # This is VITS duration, so a lower number means faster speech.
+        # The two language fronts predict different syllable lengths.
+        "length_scale": beat.get("rate_" + lang, .835 if lang == "zh" else .98),
         "max_chars": 168, "sentence_pause": .23, "clause_pause": .11,
     }
 
@@ -58,6 +60,11 @@ def settings(beat, lang):
 def signature(beat, lang):
     opts = settings(beat, lang)
     opts["input"] = spoken(beat, lang)
+    if "|" in opts["input"]:
+        # English letters can run together even across punctuation.
+        # A bar in the pronunciation copy requests separate performances.
+        # Only these takes depend on the spelling edit in voice/record.py.
+        opts["delivery"] = "separate-letters-v1"
     if lang == "zh":
         if re.search("[A-Za-z]", opts["input"]):
             opts["segments"] = "zh-en-v1"

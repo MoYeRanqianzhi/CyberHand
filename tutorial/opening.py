@@ -2,8 +2,8 @@
 import skia as sk
 
 from art import (BLUE, DIM, INK, PAPER, R, SAMPLE, TEAL, VIOLET, box, clamp,
-                 grad, label, lerp, paint, photo, pointer, step, width)
-from board import command, editor_insert, folio, mono, panel, spread
+                 gloss, grad, label, lerp, paint, photo, pointer, step, width)
+from board import command, editor_insert, folio, mono, panel, spread, terminal_font
 from guidebook import (CHECK, EXPORT, FALLBACK, NPM, PROJECT, RELEASES, REQUEST,
                        RESULTS, SKILL, TEACH, UNIX, UNIX_PATH, WIN, WIN_PATH)
 from ink import click, guide, travel
@@ -85,32 +85,145 @@ def teach(c,s,tutor):
           ("Install or update","Check both commands","Fix a missing command"),
           "安装 Skill" if z else "Install skill")
 
+
+def command_letters(c, word, events, x, y, size, t, *, waiting=.29, hint=0.):
+    """Read left to right at the pace of the actual spelled performance.
+
+    A new letter has a short blue highlight. Positions come from the
+    complete, fixed-pitch word, so the first h stays still as the second
+    appears. Only the extra h retains the accent in the resting picture.
+    """
+    font=terminal_font(size)
+    cell=font.measureText("M")
+    pen=x
+    for index,(letter,at) in enumerate(zip(word,events,strict=True)):
+        reveal=lerp(waiting,1.,step(at-.066,at+.064,t))
+        lift=step(at-.12,at+.035,t)*(1.-step(at+.13,at+.41,t))
+        extra=index==2
+        if extra:
+            # "One more h" precedes the full spelling in the Chinese edit.
+            # Give that first, isolated sound its own visual attack.
+            lift=max(lift,hint)
+            reveal=max(reveal,hint)
+        box(c,pen-.03*cell,y-.868*size,1.06*cell,1.042*size,.155*size,BLUE,.145*lift)
+        ink=BLUE if extra else INK
+        c.drawString(letter,pen,y-.042*size*lift,font,paint(ink,reveal))
+        if not extra and lift:
+            c.drawString(letter,pen,y-.042*size*lift,font,paint(BLUE,lift))
+        pen+=cell
+    return pen-x
+
+
 def parts(c,s,end=False):
+    """Move from the terminal to the window by adding one letter.
+
+    Start with one centered example. Its neighbor enters as the narrator
+    introduces a second h. On the installation result shot show the binary
+    names once, without replaying the spelling lesson.
+    """
     z,t,d=s.zh,s.sec,s.duration
-    label(c,("一次装好两个程序" if end else "先分清这两个名字") if z else
-          ("One install, two programs" if end else "Meet the two programs"),
-          97,258,69,720,INK,cap=1558)
+    if end:
+        label(c,"一次装好两个程序" if z else "One install, two programs",
+              960,234,72,720,INK,align=.5)
+    else:
+        starts=s.letters
+        move=step(s.subs[0][1]-.38,s.subs[0][1]+.43,t)
     for i,(name,role,desc) in enumerate([
             ("ch","命令行" if z else "Terminal","cyberhand"),
             ("chh","桌面浮窗" if z else "Floating window","cyberhand-harness")]):
-        x=95+895*i
-        y=342+24*(1-step(-.2+.18*i,1.+.18*i,t))
-        panel(c,s,(x,y,834,474),51,warm=bool(i))
-        label(c,name,x+59,y+147,117,740,INK)
-        label(c,role,x+767,y+127,40,590,BLUE,align=1.,cap=447)
-        label(c,desc,x+66,y+224,33,580,DIM)
+        x=95.+895.*i
+        if end:
+            panel(c,s,(x,319.,834.,504.),51,warm=bool(i))
+            label(c,role,x+417,432,44,615,BLUE,align=.5)
+            label(c,name,x+417,605,140,730,INK,align=.5)
+            w=mono(c,desc,x+417-terminal_font(40).measureText(desc)/2,735,40,rgb=DIM)
+            at=d*(.17+.43*i)
+            guide(c,"line",(x+417-w/2,757,w,6),t,at,.63,4-i,tip=t<at+1.2,size=5.8)
+            continue
+        if i==1 and not move:
+            continue
+        x+=(1-move)*(982. if i else 447.5)
+        panel(c,s,(x,204.,834.,646.),53,warm=bool(i))
+        label(c,role,x+417,326,48,650,INK,align=.5)
+        h=180.
+        cell=terminal_font(h).measureText("M")
+        left=x+417-len(name)*cell*.5
+        events=starts[-3:] if i else starts[:2]
+        # On the first mention the new h is already shown as a hint,
+        # then each character lights up again during the full spelling.
+        hint=0.
+        if i and z:
+            hint=step(starts[2]-.16,starts[2]+.08,t)*(1-step(starts[2]+.28,starts[2]+.61,t))
+        command_letters(c,name,events,left,552,h,t,hint=hint)
         if not i:
-            box(c,x+48,y+298,729,114,26,0xd9ebff,.61)
-            label(c,"›",x+84,y+376,54,600,BLUE)
-            mono(c,"ch --version",x+145,y+371,40,alpha=.98,fraction=step(.59,1.78,t))
+            box(c,x+48,660,738,119,27,0xd9ebff,.64)
+            label(c,"›",x+89,741,58,610,BLUE)
+            mono(c,"ch --version",x+155,733,47,fraction=step(events[-1]+.07,events[-1]+.92,t))
+            guide(c,"line",(left-2.,592.,2*cell,8.),t,events[-1]+.17,.58,
+                  1,tip=t<events[-1]+1.28,size=6.8,lift=.04)
         else:
-            editor(c,s,"welcome",(x+14,y+277,806,806*640/3120))
-        start=d*(.17+.44*i)
-        guide(c,"line",(x+62,y+176,width(name,117,740)-3,6),t,start,.69,
-              4-i,tip=t<start+1.93,size=6.)
-    if end:
-        label(c,"按系统与处理器自动选择" if z else "Matched to your OS and CPU",
-              960,895,34,547,DIM,align=.5)
+            editor(c,s,"welcome",(x+8,637,818,818*640/3120))
+            guide(c,"line",(left+2*cell,592.,cell,8.),t,events[-1]+.08,.52,4,size=7.6,lift=.21)
+
+
+def launch_keys(c,s,after):
+    """Count the keys, press them to the recorded spelling, then clear the desk.
+
+    The first Chinese clause already tells the viewer how many keys
+    to expect. One c appears first, followed by the pair of h's. The
+    English introduction points to the terminal, so show all keys there.
+    """
+    t=s.sec
+    leave=step(after-.29,after+.08,t)
+    if leave>=1.:
+        return
+    for i,(letter,at) in enumerate(zip("chh",s.letters,strict=True)):
+        arrive=s.lead+((.27,1.02,1.13) if s.zh else (.03,.13,.23))[i]
+        fade=step(arrive-.21,arrive+.18,t)
+        opacity=fade*(1.-leave)
+        if not opacity:
+            continue
+        press=step(at-.13,at+.046,t)*(1.-step(at+.15,at+.39,t))
+        x=960.+(i-1)*202.-84.
+        y=642.+(1.-fade)*21.-leave*17.
+        # A narrow fixed edge stays put while the key face moves down.
+        box(c,x,y+12.,168.,152.,32.,0x375b9c,.29*opacity)
+        y+=10.*press
+        gloss(c,x,y,168.,152.,32.,opacity,warm=i==2)
+        box(c,x,y,168.,152.,32.,BLUE,.17*press*opacity)
+        label(c,letter,x+84.,y+105.,83,650,BLUE if i==2 else INK,opacity,align=.5)
+
+
+def launch(c,s,tray=False):
+    """Type chh on three distinct sounds and show the window after Enter."""
+    z,t=s.zh,s.sec
+    keys=s.letters
+    after=keys[-1]+.53
+    top="在 Wayland 上唤出浮窗" if z else "Reopen the window on Wayland"
+    title=top if tray else ("启动桌面浮窗" if z else "Launch the floating window")
+    label(c,title,100,246,70,718,INK,cap=1700)
+    panel(c,s,(100.,317.,1710.,225.),46.)
+    label(c,"›",165,467,78,577,BLUE)
+    n=sum(at<=t for at in keys)
+    h=89.
+    x=250.
+    cell=terminal_font(h).measureText("M")
+    command_letters(c,"chh",keys,x,467,h,t,waiting=.82 if tray else 0.)
+    if not tray:
+        launch_keys(c,s,after)
+        box(c,x+n*cell+2,391,4,89,2,BLUE,1-step(after-.15,after,t))
+        label(c,"Enter",1705,454,44,623,TEAL,step(after-.21,after+.12,t),align=1.)
+        a=step(after+.06,after+.56,t)
+    else:
+        a=1.
+    editor(c,s,"welcome",(176,568+66*(1-a),1568,1568*640/3120),a)
+    if tray:
+        guide(c,"line",(x+2*cell,492,cell,5),t,keys[-1]-.055,.35,2,size=5.9,lift=.05)
+    else:
+        # The command does not open a window before Enter. Shorter takes
+        # finish their pen stroke faster, keeping the final frame readable.
+        start=after+.53
+        guide(c,"ring",(252,637,1415,185),t,start,min(.95,s.duration-start-.08),2,size=5.4)
 
 
 def keyboard(c,s):
@@ -229,15 +342,7 @@ def draw(c,s,op):
             ("PowerShell","Get-Command ch, chh"),
             ("macOS  /  Linux","command -v ch chh")],0)
     elif op=="start":
-        # Scale down the command, then let the native editor rise into view.
-        a=step(d*.23,d*.49,t)
-        label(c,"启动桌面浮窗" if z else "Launch the floating window",100,259,70,718,INK)
-        panel(c,s,(100.,344.,1710.,199.),44.)
-        label(c,"›",164,469,65,577,BLUE)
-        mono(c,"chh",238,463,63.,fraction=step(.34,1.23,t),caret=t<1.5)
-        label(c,"Enter",1713,457,38,623,TEAL,step(1.,1.52,t),align=1.)
-        editor(c,s,"welcome",(176,568+74*(1-a),1568,1568*640/3120),a)
-        guide(c,"ring",(252,637,1415,185),t,d*.6,1.1,2,size=5.4)
+        launch(c,s)
     elif op=="mac":
         spread(c,s,"macOS 隐私与安全性" if z else "Privacy and Security on macOS",[
             ("屏幕录制" if z else "Screen Recording","让应用看屏幕" if z else "See the screen"),
@@ -251,6 +356,6 @@ def draw(c,s,op):
     elif op=="keys":
         keyboard(c,s)
     elif op=="tray":
-        command(c,s,"在 Wayland 上唤出浮窗" if z else "Reopen the window on Wayland",[("chh","")])
+        launch(c,s,tray=True)
     else:
         raise KeyError(op)

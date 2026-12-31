@@ -10,11 +10,11 @@
         "zh": "用 OpenCode Go，先在控制台切到订阅所在的工作区。",
         "say": "用 Open Code Go，先在控制台切到订阅所在的工作区。",
         "en": "For OpenCode Go, open the console and select the workspace with your subscription.",
-        "voice_en": "For open code, go, open the console and select the workspace with your subscription.",
-        "take_zh": 22,
-        "rate_zh": 1.095,
-        "take_en": 5,
-        "rate_en": 1.12,
+        "voice_en": "For Open Code Go, open the console and select the workspace with your subscription.",
+        "take_zh": 256,
+        "rate_zh": 0.88,
+        "take_en": 254,
+        "rate_en": 0.98,
         "sub_en": [
           "For OpenCode Go, open the console",
           "and select the workspace with your subscription."
@@ -23,14 +23,14 @@
       {
         "id": "go-make",
         "shot": "go:access",
-        "zh": "点头像，打开密钥管理页。新建密钥，复制好。",
-        "say": "点头像，打开密钥管理页。新建密钥，复制好。",
+        "zh": "点开头像，进入密钥管理，创建一把新密钥，再复制出来。",
+        "say": "点开头像，进入密钥管理，创建一把新密钥，再复制出来。",
         "en": "Open the account menu, choose API keys, and create a key. Copy it now.",
         "voice_en": "Open the account menu, choose A P I keys, and create a key. Copy it now.",
-        "take_zh": 52,
-        "rate_zh": 1.18,
+        "take_zh": 702,
+        "rate_zh": 0.821,
         "take_en": 3,
-        "rate_en": 1.085
+        "rate_en": 0.965
       },
       {
         "id": "go-base",
@@ -40,22 +40,23 @@
         "en": "Enter go. Select Chat Completions. Copy this address from your notes.",
         "voice_en": "Enter go. Select Chat Completions. Copy this address from your notes.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 2,
-        "rate_en": 1.16
+        "rate_zh": 0.86,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "min": 4.79
       },
       {
         "id": "go-path",
         "shot": "go:path",
         "zh": "看地址中间的 go。有了这一段，走的就是订阅额度。",
-        "say": "看地址中间的 Go。有了这一段，走的就是订阅额度。",
+        "say": "看地址中间的 go。有了这一段，走的就是订阅额度。",
         "en": "Look for go in the middle. This part of the address uses your subscription.",
-        "voice_en": "Look for go in the middle. This part of the address uses your subscription.",
-        "take_zh": 50,
-        "rate_zh": 1.11,
-        "take_en": 32,
-        "rate_en": 1.16,
-        "min": 5.1
+        "voice_en": "Look for go in the middle.   This part of the address uses your subscription.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 252,
+        "rate_en": 0.94,
+        "min": 3.83
       },
       {
         "id": "go-miss",
@@ -65,62 +66,62 @@
         "en": "Enter your API key. Before you save, look at this last box. It fixes the missing header error.",
         "voice_en": "Enter your API key. Before you save, look at this last box. It fixes the missing header error.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 32,
-        "rate_en": 1.16,
-        "min": 5.1
+        "rate_zh": 0.815,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "min": 4.12
       },
       {
         "id": "go-header",
         "shot": "go:header",
         "zh": "这里虽然写着可选，但用 Go 必须填。把这行请求头的名字粘进去。",
         "say": "这里虽然写着可选。但用 Go。必须填。把这行请求头的名字。粘进去。",
-        "en": "Go requires this field. Copy this name into the box.",
-        "voice_en": "Go requires this field.   Copy this name into the box.",
-        "take_zh": 54,
-        "rate_zh": 1.13,
-        "take_en": 5,
-        "rate_en": 1.12,
-        "min": 7.6,
-        "hold": 1.35
+        "en": "This is required for Go. Enter the name you see on the screen.",
+        "voice_en": "This is required for Go. Enter the name you see on the screen.",
+        "take_zh": 82,
+        "rate_zh": 0.805,
+        "take_en": 713,
+        "rate_en": 0.99,
+        "min": 4.45,
+        "hold": 0.54
       },
       {
         "id": "go-value",
         "shot": "go:value",
-        "zh": "只填名字。每次对话要用的标识，CyberHand 会自动带上。",
-        "say": "只填名字。每次对话要用的标识，赛博汉德，会自动带上。",
+        "zh": "只需要填名称。每个任务都有自己的编号，CyberHand 会自动填好。",
+        "say": "只需要填名称。每个任务都有自己的编号，赛博憨豆会自动填好。",
         "en": "Just the name. CyberHand supplies the value for you.",
-        "voice_en": "Just the name. cyber hand supplies the value for you.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 2,
-        "rate_en": 1.16,
-        "min": 5.1
+        "voice_en": "Just the name. Cyber Hand supplies the value for you.",
+        "take_zh": 716,
+        "rate_zh": 0.949,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "min": 3.8
       },
       {
         "id": "go-model",
         "shot": "go:deployed",
-        "zh": "保存渠道，再添加模型。这里用 Kimi K3，直接填模型 ID。",
-        "say": "保存渠道，再添加模型。这里用基米 K 三，直接填模型 I D。",
+        "zh": "先保存渠道，再添加模型。这里用 Kimi K3，直接填模型 ID。",
+        "say": "先保存渠道，再添加模型。这里用基米 K 三，直接填模型 I D。",
         "en": "Now save the provider and add a model. Copy the name from the list for your plan.",
         "voice_en": "Now save the provider and add a model. Copy the name from the list for your plan.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 51,
-        "rate_en": 1.155
+        "take_zh": 702,
+        "rate_zh": 0.821,
+        "take_en": 251,
+        "rate_en": 0.91
       },
       {
         "id": "go-use",
         "shot": "go:active",
         "zh": "保存，再点设为主模型。现在就可以发消息了。",
-        "say": "保存，再点设为主模型。 现在就可以发消息了。 ",
+        "say": "保存，再点设为主模型。现在就可以发消息了。",
         "en": "Save your changes. Select Use model. You can now send a message.",
-        "voice_en": "Save your changes. Select Use model. You can now send a message.",
-        "take_zh": 24,
-        "rate_zh": 1.19,
-        "take_en": 32,
-        "rate_en": 1.16,
-        "min": 6.0
+        "voice_en": "Save your changes.   Select Use model.   You can now send a message.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 256,
+        "rate_en": 1.02,
+        "min": 4.4
       }
     ]
   }

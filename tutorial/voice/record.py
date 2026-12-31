@@ -12,6 +12,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from course import BUILD, LANG, LEXICON, chapters, settings, spoken, take  # noqa: E402
 
 
+def spell(model, text, opts):
+    """Keep a distinct vowel and final consonant for each command letter.
+
+    The voice can collapse two H sounds into one when it predicts the
+    sentence as a whole. Record the letters independently. Punctuation
+    alone has no reliable control over the silence the model generates.
+    Each part uses the same voice and the same deterministic random stream.
+    """
+    import torch
+    waves = []
+    previous = False
+    for portion in text.split("|"):
+        phrase = portion.strip()
+        letter = phrase in ("C.", "H.")
+        options = dict(opts)
+        if letter:
+            options["language"] = "english"
+            options["length_scale"] = 1.065
+        wave, hz = model.synthesize(phrase, **options)
+        samples = wave.reshape(-1)
+        # The first frication of C and release of H are quieter than their
+        # vowels. Keep both intact and fade just the outside of the margin.
+        active = torch.nonzero(samples.abs() > .006 * samples.abs().max()).flatten()
+        if not active.numel():
+            raise ValueError("Missing sound in: " + phrase)
+        cushion = round(.026 * hz)
+        a = max(0, int(active[0]) - cushion)
+        b = int(active[-1]) + cushion + 1
+        samples = samples[a:b].clone()
+        n = min(len(samples) // 4, round(.005 * hz))
+        ramp = torch.linspace(0., 1., n)
+        samples[:n] *= ramp
+        samples[-n:] *= ramp.flip(0)
+        if waves:
+            pause = .098 if previous and letter else .182
+            waves.append(samples.new_zeros(round(pause * hz)))
+        waves.append(samples)
+        previous = letter
+    return torch.cat(waves), hz
+
+
 def record(args):
     pending = [(b, language, take(b, language)) for chapter in chapters(args.chapter)
                for b in chapter["beats"] for language in args.lang
@@ -65,7 +106,11 @@ def record(args):
         np.random.seed(seed)
         torch.manual_seed(seed)
         with torch.inference_mode():
-            wave, hz = model.synthesize(spoken(beat, lang), **opts)
+            text = spoken(beat, lang)
+            if "|" in text:
+                wave, hz = spell(model, text, opts)
+            else:
+                wave, hz = model.synthesize(text, **opts)
         pcm = wave.detach().cpu().numpy().squeeze()
         if pcm.ndim != 1 or not np.isfinite(pcm).all() or np.max(abs(pcm)) < .01:
             raise ValueError(f"Check {target.name}")

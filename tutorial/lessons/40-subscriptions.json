@@ -12,21 +12,21 @@
         "en": "Start with your receipt. A Qwen chat membership, a Token Plan, and a Model Studio plan use different sign-ins.",
         "voice_en": "Start with your receipt. A Qwen chat membership, a Token Plan, and a Model Studio plan use different sign-ins.",
         "take_zh": 20,
-        "rate_zh": 1.115,
+        "rate_zh": 0.86,
         "take_en": 2,
-        "rate_en": 1.16
+        "rate_en": 0.965
       },
       {
         "id": "qwen-access",
         "shot": "qwen:access",
         "zh": "网页的 Plus 和 Pro 可以在千问自己的工具里登录。给 CyberHand 配模型，要用开发平台提供的密钥。",
-        "say": "网页的 Plus 和 Pro 可以在千问自己的工具里登录。给赛博汉德配模型，要用开发平台提供的密钥。",
+        "say": "网页的 Plus 和 Pro 可以在千问自己的工具里登录。给赛博憨豆配模型，要用开发平台提供的密钥。",
         "en": "A chat plan works in the official apps. For CyberHand, use an API key from the developer platform.",
         "voice_en": "A chat plan works in the official apps. For Cyber Hand, use an API key from the developer platform.",
         "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 32,
-        "rate_en": 1.16
+        "rate_zh": 0.86,
+        "take_en": 257,
+        "rate_en": 1.04
       },
       {
         "id": "qwen-channel",
@@ -36,10 +36,10 @@
         "en": "Go to the Beijing region on this platform. Use the API key for your plan with this address.",
         "voice_en": "Go to the Beijing region on this platform. Use the API key for your plan with this address.",
         "take_zh": 21,
-        "rate_zh": 1.17,
-        "take_en": 32,
-        "rate_en": 1.16,
-        "hold": 1.45
+        "rate_zh": 0.86,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 1.04
       },
       {
         "id": "qwen-deployed",
@@ -49,21 +49,21 @@
         "en": "Save the provider with Chat Completions. Now add a model from your plan. Here we use Flash.",
         "voice_en": "Save the provider with Chat Completions.   Now add a model from your plan.   Here we use Flash.",
         "take_zh": 23,
-        "rate_zh": 1.14,
+        "rate_zh": 0.815,
         "take_en": 33,
-        "rate_en": 1.21
+        "rate_en": 1.0
       },
       {
         "id": "qwen-done",
         "shot": "qwen:done",
         "zh": "套餐用来交互式工作。配置好之后，直接在浮窗里提问。",
-        "say": "套餐用来交互式工作。配置好之后，直接在浮窗里提问。",
+        "say": "套餐用来交互式工作。配置好之后。直接在浮窗里提问。",
         "en": "Use your plan interactively. Select the model and ask a question in the floating window.",
         "voice_en": "Use your plan interactively. Select the model and ask a question in the floating window.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
+        "take_zh": 257,
+        "rate_zh": 0.906,
         "take_en": 6,
-        "rate_en": 1.18
+        "rate_en": 0.965
       }
     ]
   },
@@ -80,35 +80,35 @@
         "en": "For a subscription on this site, open the Token Plan page. Copy your API key.",
         "voice_en": "For a subscription on this site, open the Token Plan page. Copy your API key.",
         "take_zh": 20,
-        "rate_zh": 1.115,
+        "rate_zh": 0.86,
         "take_en": 30,
-        "rate_en": 1.13
+        "rate_en": 0.965
       },
       {
         "id": "qwencloud-channel",
         "shot": "qwencloud:channel",
         "zh": "协议用聊天补全。注意看中间这段域名，和刚才的平台不同。照着这一行，完整复制。",
-        "say": "协议用聊天补全。注意看中间这段域名，和刚才的平台不同。照着这一行，完整复制。",
+        "say": "协议用聊天补全。注意看中间这段域名。和刚才的平台不同。照着这一行。完整复制。",
         "en": "Select Chat Completions. Notice the new domain. Copy the whole address.",
         "voice_en": "Select Chat Completions. Notice the new domain. Copy the whole address.",
-        "take_zh": 50,
-        "rate_zh": 1.11,
-        "take_en": 32,
-        "rate_en": 1.16,
-        "hold": 1.24
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 0.89
       },
       {
         "id": "qwencloud-deployed",
         "shot": "qwencloud:deployed",
         "zh": "保存后，添加套餐里支持的模型，再设为主模型。订阅额度用在交互式对话里。",
-        "say": "保存后，添加套餐里支持的模型，再设为主模型。订阅额度用在交互式对话里。",
+        "say": "保存后。添加套餐里支持的模型。再设为主模型。订阅额度用在交互式对话里。",
         "en": "Save, add a model on your plan, and select it. Use your subscription for interactive requests.",
         "voice_en": "Save, add a model on your plan, and select it.   Use your subscription for interactive requests.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 5,
-        "rate_en": 1.12,
-        "min": 8.3
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 256,
+        "rate_en": 1.02,
+        "min": 6.4
       }
     ]
   },
@@ -123,9 +123,11 @@
         "zh": "接着看百炼的 Token Plan。个人版在套餐页取密钥，团队版先请管理员分配席位。",
         "say": "接着看百炼的 Token Plan。个人版在套餐页取密钥，团队版先请管理员分配席位。",
         "en": "For a Model Studio Token Plan, get your personal key on the plan page. Team members need an assigned seat.",
-        "voice_en": "For a Model Studio Token Plan, get your personal key on the plan page. Team members need an assigned seat.",
-        "take_en": 1,
-        "rate_en": 1.13
+        "voice_en": "For a Model Studio Token Plan, get your personal key on the plan page.   Team members need an assigned seat.",
+        "take_en": 252,
+        "rate_en": 0.94,
+        "take_zh": 254,
+        "rate_zh": 0.835
       },
       {
         "id": "token-channel",
@@ -134,11 +136,11 @@
         "say": "协议，选聊天补全，粘贴百炼套餐专属的北京地址和密钥。",
         "en": "Select Chat Completions. Use this address and the API key from your plan.",
         "voice_en": "Select chat completions. Use this address and the API key from your plan.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
+        "take_zh": 254,
+        "rate_zh": 0.835,
         "take_en": 30,
-        "rate_en": 1.13,
-        "hold": 1.48
+        "rate_en": 0.965,
+        "hold": 1.07
       },
       {
         "id": "token-deployed",
@@ -148,21 +150,21 @@
         "en": "Add a model from the list for your plan. Here we use Flash. Save and select the model.",
         "voice_en": "Add a model from the list for your plan. Here we use Flash. Save and select the model.",
         "take_zh": 23,
-        "rate_zh": 1.14,
+        "rate_zh": 0.86,
         "take_en": 32,
-        "rate_en": 1.16
+        "rate_en": 1.0
       },
       {
         "id": "token-done",
         "shot": "token:done",
         "zh": "用浮窗和它交互。自动化脚本、后台服务这类调用，走按量计费的接口。",
         "say": "用浮窗和它交互。自动化脚本、后台服务这类调用，走按量计费的接口。",
-        "en": "Use the plan for interactive work. For scripts and back end services, use the standard API.",
-        "voice_en": "Use the plan for interactive work. For scripts and back end services, use the standard API.",
+        "en": "Use this plan for interactive work. For scripts and background tasks, use the standard API.",
+        "voice_en": "Use this plan for interactive work. For scripts and background tasks, use the standard API.",
         "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 3,
-        "rate_en": 1.085
+        "rate_zh": 0.815,
+        "take_en": 702,
+        "rate_en": 0.972
       }
     ]
   },
@@ -179,22 +181,22 @@
         "en": "Look for Coding Plan on your order. Open the page for that plan and copy the API key.",
         "voice_en": "Look for Coding Plan on your order. Open the page for that plan and copy the API key.",
         "take_zh": 20,
-        "rate_zh": 1.115,
+        "rate_zh": 0.86,
         "take_en": 32,
-        "rate_en": 1.16
+        "rate_en": 0.965
       },
       {
         "id": "coding-channel",
         "shot": "coding:channel",
         "zh": "打开聊天补全，服务地址换成这条。开头是 coding，结尾是 v1。",
-        "say": "打开聊天补全，服务地址换成这条。开头是 Coding，结尾是 V 一。",
+        "say": "打开聊天补全。服务地址换成这条。开头是 Coding。结尾是 V 一。",
         "en": "For Chat Completions, use this address. Look for coding at the start and v1 at the end.",
-        "voice_en": "For Chat Completions, use this address.   Look for coding at the start and V one at the end.",
-        "take_zh": 22,
-        "rate_zh": 1.095,
-        "take_en": 5,
-        "rate_en": 1.12,
-        "hold": 1.16
+        "voice_en": "For Chat Completions, use this address.     Look for coding at the start and V one at the end.",
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 252,
+        "rate_en": 0.94,
+        "hold": 0.84
       },
       {
         "id": "coding-deployed",
@@ -203,11 +205,11 @@
         "say": "模型名也要换成这个套餐支持的版本。点保存，设为主模型，就能交互使用。",
         "en": "Add the exact model version listed on your plan. Save and select it for interactive use.",
         "voice_en": "Add the exact model version listed on your plan. Save and select it for interactive use.",
-        "take_zh": 22,
-        "rate_zh": 1.095,
+        "take_zh": 254,
+        "rate_zh": 0.835,
         "take_en": 4,
-        "rate_en": 1.145,
-        "min": 8.3
+        "rate_en": 1.0,
+        "min": 6.4
       }
     ]
   },
@@ -222,54 +224,49 @@
         "zh": "打开 MiniMax 开放平台，进入密钥管理，新建一把 API 密钥。",
         "say": "打开 Mini Max 开放平台，进入密钥管理，新建一把 A P I 密钥。",
         "en": "Go to the MiniMax developer platform. Open the page for API keys and create a new one.",
-        "voice_en": "Go to the MiniMax developer platform. Open the page for API keys and create a new one.",
+        "voice_en": "go to the MiniMax developer platform.   Open the page for A P I keys and create a new one.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 32,
-        "rate_en": 1.16
+        "rate_zh": 0.86,
+        "take_en": 256,
+        "rate_en": 1.02
       },
       {
         "id": "minimax-channel",
         "shot": "minimax:channel",
         "zh": "这里用聊天补全协议。国内站复制这条地址，国际站用下面这一条。",
-        "say": "这里用聊天补全协议。 国内站复制这条地址，国际站用下面这一条。 ",
-        "en": "Choose Chat Completions. Use the first address for China and the second for the international platform.",
-        "voice_en": "Choose Chat Completions.   Use the first address for China and the second for the international platform.",
-        "take_zh": 24,
-        "rate_zh": 1.19,
-        "take_en": 5,
-        "rate_en": 1.12,
-        "hold": 1.42,
-        "sub_en": [
-          "Choose Chat Completions.",
-          "Use the first address for China",
-          "and the second for the international platform."
-        ]
+        "say": "这里用聊天补全协议。国内站复制这条地址，国际站用下面这一条。",
+        "en": "Use Chat Completions. Copy the first address in China. For the international platform, use the second address.",
+        "voice_en": "Use Chat Completions. Copy the first address in China. For the international platform, use the second address.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 702,
+        "rate_en": 0.972,
+        "hold": 1.02
       },
       {
         "id": "minimax-deployed",
         "shot": "minimax:deployed",
         "zh": "创建密钥的平台和地址要配套。保存以后，按原来的大小写填模型名。",
         "say": "创建密钥的平台和地址要配套。保存以后，按原来的大小写填模型名。",
-        "en": "Match the address to the platform that issued your key. Save and keep the capital letters in the model name.",
-        "voice_en": "Match the address to the platform that issued your key. Save and keep the capital letters in the model name.",
+        "en": "Use the same platform for the address and the key. Now save and copy the exact model name.",
+        "voice_en": "Use the same platform for the address and the key. Now save and copy the exact model name.",
         "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 3,
-        "rate_en": 1.085
+        "rate_zh": 0.86,
+        "take_en": 702,
+        "rate_en": 0.972
       },
       {
         "id": "minimax-done",
         "shot": "minimax:done",
         "zh": "这里填的是 M4。打开工具调用，保存，设为主模型。",
-        "say": "这里填的是 M 四。 打开工具调用，保存，设为主模型。 ",
+        "say": "这里填的是 M 四。打开工具调用。保存。设为主模型。",
         "en": "Here we use M4. Keep this option on. Now save the model and select it.",
-        "voice_en": "Here we use M four.   Keep this option on.   Now save the model and select it.",
-        "take_zh": 24,
-        "rate_zh": 1.19,
-        "take_en": 53,
-        "rate_en": 1.2,
-        "min": 6.9
+        "voice_en": "Here we use M four.     Keep this option on.     Now save the model and select it.",
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 252,
+        "rate_en": 0.94,
+        "min": 5.56
       }
     ]
   },
@@ -283,25 +280,25 @@
         "shot": "glm:card",
         "zh": "智谱的 GLM，先到开放平台的密钥管理页创建密钥。",
         "say": "智谱的 G L M，先到开放平台的密钥管理页创建密钥。",
-        "en": "For GLM, create a key in the developer console.",
-        "voice_en": "For G L M, create a key in the developer console.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 6,
-        "rate_en": 1.18
+        "en": "Open the developer console for GLM. Create a new API key.",
+        "voice_en": "Open the developer console for G L M. Create a new API key.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 702,
+        "rate_en": 0.972
       },
       {
         "id": "glm-channel",
         "shot": "glm:channel",
         "zh": "按量计费选聊天补全。国内用第一条地址。海外的 Z.ai 用户用第二条。",
-        "say": "按量计费，选聊天补全。 国内用第一条地址。 海外的 Z，点 A I，用户用第二条。 ",
+        "say": "按量计费，选聊天补全。国内用第一条地址。海外的 Z，点 A I，用户用第二条。",
         "en": "For the standard API, choose Chat Completions. Use the address that matches your platform.",
         "voice_en": "For the standard API, choose Chat Completions. Use the address that matches your platform.",
-        "take_zh": 54,
-        "rate_zh": 1.13,
-        "take_en": 4,
-        "rate_en": 1.145,
-        "hold": 1.5
+        "take_zh": 256,
+        "rate_zh": 0.88,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 1.08
       },
       {
         "id": "glm-region",
@@ -310,11 +307,11 @@
         "say": "订了智谱国内站的编程套餐。就换成这一条专用地址。注意中间多了这段。",
         "en": "For the coding plan on the China platform, switch to the address with coding in the path.",
         "voice_en": "For the coding plan on the China platform, switch to the address with coding in the path.",
-        "take_zh": 54,
-        "rate_zh": 1.13,
-        "take_en": 2,
-        "rate_en": 1.16,
-        "hold": 1.37
+        "take_zh": 252,
+        "rate_zh": 0.79,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 0.99
       },
       {
         "id": "glm-deployed",
@@ -324,8 +321,10 @@
         "en": "Save the provider. Use the model name in your catalog. Here we use version 5.4. Save it and select it.",
         "voice_en": "Save the provider.   Use the model name in your catalog.   Here we use version 5.4.   Save it and select it.",
         "take_en": 35,
-        "rate_en": 1.17,
-        "min": 8.3
+        "rate_en": 1.0,
+        "min": 6.4,
+        "take_zh": 256,
+        "rate_zh": 0.88
       }
     ]
   },
@@ -338,26 +337,26 @@
         "id": "kimi-card",
         "shot": "kimi:card",
         "zh": "用 Kimi，打开它的开发者平台，在 API 密钥页面新建密钥。",
-        "say": "用基米，打开它的开发者平台，在 A P I 密钥页面新建密钥。",
+        "say": "用基米，打开它的开发者平台，在 API 密钥页面新建密钥。",
         "en": "Open the developer console shown here. Use the API key page to create a new one.",
         "voice_en": "Open the developer console shown here. Use the A P I key page to create a new one.",
-        "take_zh": 22,
-        "rate_zh": 1.095,
+        "take_zh": 251,
+        "rate_zh": 0.76,
         "take_en": 51,
-        "rate_en": 1.155
+        "rate_en": 0.965
       },
       {
         "id": "kimi-channel",
         "shot": "kimi:channel",
         "zh": "选聊天补全。国内平台的地址用点 cn，国际平台用点 ai。",
-        "say": "选聊天补全。国内平台的地址用点 C N，国际平台用点 A I。",
+        "say": "选聊天补全。国内平台的地址用点 C N。国际平台用点 A I。",
         "en": "Use Chat Completions. Pick the first address for China. Use the second one for the international site.",
-        "voice_en": "Use Chat Completions.   Pick the first address for China.   Use the second one for the international site.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 35,
-        "rate_en": 1.17,
-        "hold": 1.12
+        "voice_en": "Use Chat Completions. Pick the first address for China. Use the second one for the international site.",
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 0.81
       },
       {
         "id": "kimi-deployed",
@@ -366,22 +365,22 @@
         "say": "添加模型。这里用基米 K 三点一 Pro，注意模型名里的小数点和短横线。",
         "en": "Add this model. Copy the entire name. Include all the punctuation.",
         "voice_en": "Add this model.   Copy the entire name.   Include all the punctuation.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
+        "take_zh": 256,
+        "rate_zh": 0.88,
         "take_en": 53,
-        "rate_en": 1.2
+        "rate_en": 0.965
       },
       {
         "id": "kimi-done",
         "shot": "kimi:done",
         "zh": "把它设为主模型。这里用的是开发者平台的额度，网页会员单独计算。",
         "say": "把它设为主模型。这里用的是开发者平台的额度，网页会员单独计算。",
-        "en": "Select the model. This connection uses your developer account balance. A chat membership is separate.",
-        "voice_en": "Select the model. This connection uses your developer account balance. A chat membership is separate.",
+        "en": "Use this model. It has its own developer balance, separate from the chat subscription.",
+        "voice_en": "Use this model. It has its own developer balance, separate from the chat subscription.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 6,
-        "rate_en": 1.18
+        "rate_zh": 0.815,
+        "take_en": 703,
+        "rate_en": 0.99
       }
     ]
   },
@@ -398,32 +397,34 @@
         "en": "On the Xiaomi platform, create an API key for the standard service.",
         "voice_en": "On the Xiaomi platform, create an API key for the standard service.",
         "take_en": 52,
-        "rate_en": 1.18
+        "rate_en": 0.965,
+        "take_zh": 254,
+        "rate_zh": 0.835
       },
       {
         "id": "mimo-channel",
         "shot": "mimo:channel",
         "zh": "点添加渠道，协议用聊天补全。把这条地址完整复制过来，下面填刚才的密钥。",
         "say": "点添加渠道，协议用聊天补全。把这条地址完整复制过来，下面填刚才的密钥。",
-        "en": "Add a provider. Choose Chat Completions. Copy this entire address, then paste your key.",
-        "voice_en": "Add a provider. Choose Chat Completions. Copy this entire address, then paste your key.",
+        "en": "Create a provider. Select Chat Completions. Enter the address you see here and your new key.",
+        "voice_en": "Create a provider.   Select Chat Completions.   Enter the address you see here and your new key.",
         "take_zh": 51,
-        "rate_zh": 1.155,
-        "take_en": 6,
-        "rate_en": 1.18,
-        "hold": 1.4
+        "rate_zh": 0.815,
+        "take_en": 704,
+        "rate_en": 1.015,
+        "hold": 1.01
       },
       {
         "id": "mimo-deployed",
         "shot": "mimo:deployed",
         "zh": "点保存，再添加模型。这里用 Pro 版，模型 ID 按列表里的小写形式填写。",
         "say": "点保存，再添加模型。这里用 Pro 版，模型 I D 按列表里的小写形式填写。",
-        "en": "Save the provider and add a model. Use the lowercase name for this Pro model.",
-        "voice_en": "Save the provider and add a model. Use the lowercase name for this Pro model.",
+        "en": "Save your changes. Then add a model. Copy the name in lowercase, just like this.",
+        "voice_en": "Save your changes. Then add a model. Copy the name in lowercase, just like this.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 32,
-        "rate_en": 1.16
+        "rate_zh": 0.86,
+        "take_en": 702,
+        "rate_en": 0.972
       },
       {
         "id": "mimo-done",
@@ -432,11 +433,11 @@
         "say": "保持文字输入、文字输出和工具调用开启。保存模型，选它做主模型。",
         "en": "Check these three settings before you save. Select this model for the floating window.",
         "voice_en": "Check these three settings before you save. Select this model for the floating window.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 61,
-        "rate_en": 1.155,
-        "min": 6.9
+        "take_zh": 256,
+        "rate_zh": 0.88,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "min": 5.56
       }
     ]
   }

@@ -65,8 +65,8 @@ def docs(ch,lang):
         link("项目首页","Project page","https://"+PROJECT+("" if z else "/blob/main/README.en.md"))
         link("安装 Skill","Installation skill",SKILL)
     elif ch=="npm":
-        intro("npm 和官方脚本选一种。npm 会安装命令行 ch 和桌面浮窗 chh。",
-              "Choose npm or the release scripts. The npm package installs both ch and chh.")
+        intro("npm 和官方脚本选一种。ch 是命令行工具。多加一个 h，运行 chh 就能打开桌面浮窗。",
+              "Choose npm or the release scripts. Use ch on the command line. Add one more h to open the floating window with chh.")
         for name in ("node","npm"):
             field("检查版本","Check the version",name+" --version")
         field("安装两个程序","Install both",NPM)
@@ -93,7 +93,7 @@ def docs(ch,lang):
               "Check both names and versions, then run chh. Reopen the terminal if the commands are missing.")
         field("命令行","Command line","ch --version")
         field("桌面浮窗","Floating window","chh --version")
-        field("启动浮窗","Start the app","chh")
+        field("启动浮窗（一个 c，两个 h）","Open the floating window (one c, two h’s)","chh")
         field("Windows 查找程序","Locate the programs in PowerShell","Get-Command ch, chh")
         field("macOS 或 Linux 查找程序","Locate the programs in your shell","command -v ch chh")
         field("npm 全局目录","Find the global npm prefix","npm prefix -g")

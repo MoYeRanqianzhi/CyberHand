@@ -94,17 +94,21 @@ def go(c,s,op):
     elif op=="header":
         section(c,s,name,"会话请求头" if z else "Session\nheader",
                 GO_KEY,"只填名称" if z else "Enter the name only.")
-        split=at*.54
-        cam=show("missing" if t<split else "channel",track(SESSION,(482.,478.,2.12),step(0,1.42,t)))
+        # Paste on the second phrase in each language. The English line
+        # and the pen path for "Go!" are shorter. Reserve a small rest
+        # after the last stroke, then carry its ink into the next shot.
+        split=at*(.535 if z else .475)
+        pace=(at-split)/3.12
+        cam=show("missing" if t<split else "channel",track(SESSION,(482.,478.,2.12),step(0,min(1.42,split*.56),t)))
         x,y,w,h=cam.hit("session_header")
         if t<split:
-            guide(c,"ring",(x-15,y-75,246 if z else 407,70),t,.48,.9,3,tip=t<2.11,
+            guide(c,"ring",(x-15,y-75,246 if z else 407,70),t,split*.12,split*.29,3,tip=t<split-.96,
                   size=5.,opacity=1.-step(split-.4,split,t))
             if t>split-1.:
                 cam.tap("session_header",t,split-.18,.115)
         else:
-            dt=t-split
-            cam.underline("session_header",t,125.,split+.16,.78,1,tip=dt<.94)
+            dt=(t-split)/pace
+            cam.underline("session_header",t,125.,split+.16*pace,.78*pace,1,tip=dt<.94)
             at=(x+(376 if z else 490),y-72)
             if .94 <= dt <= 1.33:
                 start=(x+140*cam.scale,y+.82*h)
@@ -319,8 +323,13 @@ def selection(c,s,cam,start=.67):
     t,z=s.sec,s.zh
     added=cam.key.removesuffix("-active")+"-added"
     x,y,w,h=field(added,"Use")
+    # Some chapters compress both Save and Use into the end of a single
+    # shot. Finish the ring before the cut even in that shorter tail.
+    stroke=min(.92,s.duration-start-.18)
+    if stroke<.43:
+        raise ValueError("Leave time to mark the selected model: "+s.row["id"])
     guide(c,"ring",cam.coords((x-5,y-5,92 if z else 65,h+10.)),
-          t,start,.92,variant=3,size=5.2)
+          t,start,stroke,variant=3,size=5.2)
 
 
 def save_use(c,s,route,origin=CAPS,form="deployed",finish=True):

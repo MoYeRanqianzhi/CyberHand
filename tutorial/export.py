@@ -105,7 +105,8 @@ def write_notes(folder,cues,edition):
     credit=("曼波 · AI 合成配音" if z else "Manbo · AI-generated narration")
     talk=[f"# {title}", "", credit, ""]
     tts=["# CyberHand 01  ·  TTS 读音稿","",
-         "录制时逐段读取下方文本。字幕、讲义和屏幕拼写以正字讲稿为准。", ""]
+         "CyberHand 读作「赛博憨豆」。竖线分隔单独录制的片段，竖线本身不发音。",
+         "字幕、讲义和屏幕拼写以正字讲稿为准。", ""]
     aid=[f"# {title}","",credit,"",
          ("安装方式选一种，模型配置选一家。配置后跳到「发送第一条消息」。" if z else
           "Pick one installation method and one provider. Finish at Send your first message."),""]
@@ -132,7 +133,9 @@ def write_notes(folder,cues,edition):
             flat.append({"id":c.row["id"],"at":round(c.start,4),
                          "seconds":round(c.duration,4),"copy":c.row[lang]})
             talk.extend([c.row[lang],""])
-            tts.extend([f"### {c.row['id']}","",spoken(c.row,"zh"),""])
+            # A tail space in a take can tune phrasing. Do not let the
+            # Markdown reader turn those spaces into stray line breaks.
+            tts.extend([f"### {c.row['id']}","",spoken(c.row,"zh").strip(),""])
     aid.extend(["---","",("配音使用 KdaiP 的 BertVITS2pp 曼波权重。制作时合成并剪辑，公开发布请保留 AI 合成说明。"
                          if z else "AI speech made with KdaiP’s BertVITS2pp Manbo weights. Keep the AI disclosure when publishing."),
                 "", "[BertVITS2pp](https://github.com/KdaiP/BertVITS2pp) · "

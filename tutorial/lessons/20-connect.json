@@ -11,22 +11,22 @@
         "say": "点一下输入框。输入斜杠，和 providers。按回车。",
         "en": "Start in the floating window. Enter this command, including the slash. Hit Enter.",
         "voice_en": "Start in the floating window. Enter this command, including the slash. Hit Enter.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 30,
-        "rate_en": 1.13
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 254,
+        "rate_en": 0.98
       },
       {
         "id": "connect-command",
         "shot": "setup:command",
-        "zh": "也可以在终端运行这条命令，直接打开「模型配置」。",
-        "say": "也可以在终端运行这条命令，直接打开「模型配置」。",
+        "zh": "想从终端打开模型配置，直接运行这条命令。",
+        "say": "想从终端打开模型配置，直接运行这条命令。",
         "en": "Or run this command in a terminal to open model settings directly.",
         "voice_en": "Or run this command in a terminal to open model settings directly.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
+        "take_zh": 716,
+        "rate_zh": 0.949,
         "take_en": 4,
-        "rate_en": 1.145
+        "rate_en": 1.0
       },
       {
         "id": "connect-how",
@@ -36,21 +36,21 @@
         "en": "The provider is where we send the request. The model is what gives us the answer.",
         "voice_en": "The provider is where we send the request. The model is what gives us the answer.",
         "take_zh": 20,
-        "rate_zh": 1.115,
+        "rate_zh": 0.815,
         "take_en": 32,
-        "rate_en": 1.16
+        "rate_en": 0.965
       },
       {
         "id": "connect-keys",
         "shot": "setup:key",
         "zh": "要用云端模型，先到服务商的开发者控制台创建密钥，再确认账户有可用额度。",
-        "say": "要用云端模型，先到服务商的开发者控制台创建密钥，再确认账户有可用额度。",
+        "say": "要用云端模型。先到服务商的开发者控制台创建密钥。再确认账户有可用额度。",
         "en": "For a cloud model, create an API key in the developer console and check your available credit.",
         "voice_en": "For a cloud model, create an API key in the developer console and check your available credit.",
-        "take_zh": 51,
-        "rate_zh": 1.155,
-        "take_en": 5,
-        "rate_en": 1.12,
+        "take_zh": 257,
+        "rate_zh": 0.906,
+        "take_en": 254,
+        "rate_en": 0.98,
         "sub_en": [
           "For a cloud model, create an API key",
           "in the developer console and check your available credit."
@@ -63,10 +63,10 @@
         "say": "密钥跟密码一样。别贴进聊天，也别发截图。待会儿，只填到密钥栏。",
         "en": "Your API key is private. Only enter it here. Never share it in a message or a screenshot.",
         "voice_en": "Your API key is private. Only enter it here. Never share it in a message or a screenshot.",
-        "take_zh": 22,
-        "rate_zh": 1.095,
+        "take_zh": 254,
+        "rate_zh": 0.835,
         "take_en": 32,
-        "rate_en": 1.16
+        "rate_en": 0.965
       },
       {
         "id": "connect-road",
@@ -74,24 +74,24 @@
         "zh": "接下来只看自己用的那一节。用本地模型，可以直接跳到最后的 Ollama。",
         "say": "接下来只看自己用的那一节。用本地模型，可以直接跳到最后的欧拉马。",
         "en": "Jump to your provider in the chapter list. For a local model, go to the Ollama section near the end.",
-        "voice_en": "Jump to your provider in the chapter list. For a local model, go to the oh llama section near the end.",
+        "voice_en": "Jump to your provider in the chapter list.   For a local model, go to the oh llama section near the end.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 6,
-        "rate_en": 1.18,
-        "min": 7.2
+        "rate_zh": 0.815,
+        "take_en": 252,
+        "rate_en": 0.94,
+        "min": 5.45
       },
       {
         "id": "connect-shared",
         "shot": "setup:shared",
         "zh": "我们先用 OpenAI 走一遍完整流程。其他渠道也按这个顺序填。",
-        "say": "我们先用 Open A I 走一遍完整流程。其他渠道也按这个顺序填。",
-        "en": "We'll use OpenAI for the full walkthrough. The same steps work for the other providers.",
-        "voice_en": "We'll use open A I for the full walk through. The same steps work for the other providers.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 1,
-        "rate_en": 1.13
+        "say": "我们先用 Open AI 走一遍完整流程。其他渠道也按这个顺序填。",
+        "en": "We will start with OpenAI. The other providers follow the same steps.",
+        "voice_en": "We will start with Open A I. The other providers follow the same steps.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 713,
+        "rate_en": 0.99
       }
     ]
   },
@@ -104,75 +104,76 @@
         "id": "openai-key",
         "shot": "openai:card",
         "zh": "打开 OpenAI 开发者平台，选好项目。进入密钥页面，创建一把新密钥。",
-        "say": "打开 Open A I 开发者平台，选好项目。 进入密钥页面，创建一把新密钥。 ",
+        "say": "打开 Open AI 开发者平台，选好项目。进入密钥页面，创建一把新密钥。",
         "en": "In the OpenAI developer platform, pick your project. Open API keys and create a new key.",
         "voice_en": "On the open A I developer platform, pick your project. Open API keys and create a new key.",
-        "take_zh": 54,
-        "rate_zh": 1.13,
+        "take_zh": 254,
+        "rate_zh": 0.835,
         "take_en": 6,
-        "rate_en": 1.18
+        "rate_en": 1.0
       },
       {
         "id": "openai-billing",
         "shot": "openai:access",
-        "zh": "ChatGPT 会员和 API 分开计费。去开发者平台，查看账单和剩余额度。",
-        "say": "Chat G P T 会员，和 A P I，分开计费。去开发者平台，查看账单和剩余额度。",
-        "en": "ChatGPT and the API have separate billing. Check your balance on the developer platform.",
-        "voice_en": "Chat G P T and the API have separate billing.   Check your balance on the developer platform.",
-        "take_zh": 52,
-        "rate_zh": 1.18,
-        "take_en": 5,
-        "rate_en": 1.12
+        "zh": "ChatGPT 会员和 API 是分开计费的。到开发者平台，查看账单和可用额度。",
+        "say": "Chat G P T 会员和 API 是分开计费的。  到开发者平台，查看账单和可用额度。  ",
+        "en": "Your chat plan does not cover the API. Check the billing page on the developer platform.",
+        "voice_en": "Your chat plan does not cover the API. Check the billing page on the developer platform.",
+        "take_zh": 704,
+        "rate_zh": 0.879,
+        "take_en": 712,
+        "rate_en": 0.972
       },
       {
         "id": "openai-add",
         "shot": "openai:add",
-        "zh": "回到 CyberHand，点「添加渠道」。",
-        "say": "回到Cyber Hand。 点，添加渠道。 ",
-        "en": "In the app, use this button to add a provider.",
-        "voice_en": "In the app, use this button to add a provider.",
-        "take_zh": 24,
-        "rate_zh": 1.19,
-        "take_en": 51,
-        "rate_en": 1.155,
-        "min": 5.1
+        "zh": "回到 CyberHand，点击这里的「添加渠道」。",
+        "say": "回到赛博憨豆，点击这里的添加渠道。",
+        "en": "Back in the app, select Add provider.",
+        "voice_en": "Back in the app, select Add provider.",
+        "take_zh": 712,
+        "rate_zh": 0.821,
+        "take_en": 722,
+        "rate_en": 0.972,
+        "min": 3.35
       },
       {
         "id": "openai-name",
         "shot": "openai:name",
         "zh": "渠道 ID 就是你给这条连接起的名字。这里填小写的 openai。名字里别加斜杠。",
-        "say": "渠道 I D，就是你给这条连接起的名字。这里填小写的 Open A I。名字里别加斜杠。",
+        "say": "渠道 ID，就是你给这条连接起的名字。这里填小写的 Open AI。名字里别加斜杠。",
         "en": "Choose a short provider ID. Here we use openai in lowercase, without a slash.",
         "voice_en": "Choose a short provider ID. Here we use openai in lowercase, without a slash.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 6,
-        "rate_en": 1.18
+        "take_zh": 251,
+        "rate_zh": 0.76,
+        "take_en": 254,
+        "rate_en": 0.98
       },
       {
         "id": "openai-api",
         "shot": "openai:protocol",
-        "zh": "展开默认协议，选名字里带 responses 的这一项。",
-        "say": "展开默认协议，选名字里带 responses 的这一项。",
+        "zh": "打开「默认协议」，选第二项。名字的结尾是 responses。",
+        "say": "打开默认协议。选第二项。名字的结尾是 responses。",
         "en": "Open Default protocol. Pick the option ending in responses.",
         "voice_en": "Open Default protocol. Pick the option ending in responses.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
+        "take_zh": 705,
+        "rate_zh": 0.911,
         "take_en": 1,
-        "rate_en": 1.13
+        "rate_en": 0.965,
+        "min": 4.3
       },
       {
         "id": "openai-url",
         "shot": "openai:address",
-        "zh": "在服务地址里粘贴这一行，到 v1 为止。程序会自动补上后面的请求路径。",
-        "say": "在服务地址里粘贴这一行，到 V 一为止。程序会自动补上后面的请求路径。",
+        "zh": "服务地址，粘贴这一行，写到 v1 就可以了。剩下的路径，程序会帮你补上。",
+        "say": "服务地址，粘贴这一行，写到 V 一就可以了。剩下的路径，程序会帮你补上。",
         "en": "Copy this address into the box. Stop after the number one. The rest is automatic.",
-        "voice_en": "Copy this address into the box. Stop after the number one. The rest is automatic.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 51,
-        "rate_en": 1.155,
-        "hold": 1.4
+        "voice_en": "Copy this address into the box.   Stop after the number one.   The rest is automatic.",
+        "take_zh": 702,
+        "rate_zh": 0.821,
+        "take_en": 256,
+        "rate_en": 1.02,
+        "hold": 1.01
       },
       {
         "id": "openai-secret",
@@ -181,10 +182,10 @@
         "say": "把刚才创建的密钥填在这里。看到一排圆点，就填好了。",
         "en": "Paste the key you just created. These dots show that the field is filled.",
         "voice_en": "Paste the key you just created. These dots show that the field is filled.",
-        "take_zh": 51,
-        "rate_zh": 1.155,
-        "take_en": 3,
-        "rate_en": 1.085
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 257,
+        "rate_en": 1.04
       },
       {
         "id": "openai-env",
@@ -192,9 +193,11 @@
         "zh": "如果你已经设置了密钥环境变量，就把变量名填在下一栏。两种方法用一种就够了。",
         "say": "如果你已经设置了密钥环境变量，就把变量名填在下一栏。两种方法用一种就够了。",
         "en": "Already have an environment variable? Enter its name in the next box. Use only one method.",
-        "voice_en": "Already have an environment variable? Enter its name in the next box. Use only one method.",
-        "take_en": 32,
-        "rate_en": 1.16
+        "voice_en": "Already have an environment variable? Enter its name in the next box.   Use only one method.",
+        "take_en": 252,
+        "rate_en": 0.94,
+        "take_zh": 254,
+        "rate_zh": 0.835
       },
       {
         "id": "openai-save",
@@ -203,10 +206,10 @@
         "say": "两栏都填时，已设置的环境变量优先。现在点右下角的「保存」。",
         "en": "An existing variable has priority. Now save the provider in the bottom right corner.",
         "voice_en": "An existing variable has priority. Now save the provider in the bottom right corner.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
+        "take_zh": 254,
+        "rate_zh": 0.835,
         "take_en": 31,
-        "rate_en": 1.19
+        "rate_en": 0.965
       },
       {
         "id": "openai-new",
@@ -216,32 +219,33 @@
         "en": "Your provider is ready. Click Add model in the top right corner.",
         "voice_en": "Your provider is ready. Click Add model in the top right corner.",
         "take_en": 1,
-        "rate_en": 1.13
+        "rate_en": 1.0,
+        "rate_zh": 0.815
       },
       {
         "id": "openai-model",
         "shot": "openai:deployed",
-        "zh": "模型 ID 要从服务商的模型列表原样复制。看这里，连字符和小数点都保留。",
-        "say": "模型 I D 要从服务商的模型列表原样复制。看这里，连字符和小数点都保留。",
+        "zh": "打开服务商的模型列表，复制完整的模型 ID。保留中间的短横线和小数点。",
+        "say": "打开服务商的模型列表，复制完整的模型 ID。  保留中间的短横线和小数点。  ",
         "en": "Copy the ID from the list of models. Keep all the punctuation.",
-        "voice_en": "Copy the I D from the list of models. Keep all the punctuation.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 61,
-        "rate_en": 1.155,
-        "hold": 1.12
+        "voice_en": "Copy the ID from the list of models. Keep all the punctuation.",
+        "take_zh": 704,
+        "rate_zh": 0.879,
+        "take_en": 254,
+        "rate_en": 0.98,
+        "hold": 0.81
       },
       {
         "id": "openai-cap",
         "shot": "openai:tools",
         "zh": "主模型要能读写文字，还要会调用工具。先保留这三项。",
-        "say": "主模型要能读写文字，还要会调用工具。先保留这三项。",
+        "say": "主模型要能读写文字。还要会调用工具。先保留这三项。",
         "en": "Check these three options. The main model needs to read text, write text and use tools.",
         "voice_en": "Check these three options.   The main model needs to read text, write text and use tools.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
+        "take_zh": 252,
+        "rate_zh": 0.79,
         "take_en": 54,
-        "rate_en": 1.13
+        "rate_en": 0.965
       },
       {
         "id": "openai-img",
@@ -251,22 +255,22 @@
         "en": "If the model supports images, select Image under Input to send it pictures.",
         "voice_en": "If the model supports images, select Image under Input to send it pictures.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 6,
-        "rate_en": 1.18
+        "rate_zh": 0.815,
+        "take_en": 254,
+        "rate_en": 0.98
       },
       {
         "id": "openai-store",
         "shot": "openai:store",
         "zh": "点保存。回到列表，点这张模型卡片上的「设为主模型」。",
-        "say": "点保存。回到列表，点这张模型卡片上的「设为主模型」。",
+        "say": "点保存。回到列表。点这张模型卡片上的「设为主模型」。",
         "en": "Save your changes. On the model card, select Use model.",
-        "voice_en": "Save your changes.   On the model card, select Use model.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 35,
-        "rate_en": 1.17,
-        "min": 6.9
+        "voice_en": "Save your changes. On the model card, select Use model.",
+        "take_zh": 252,
+        "rate_zh": 0.79,
+        "take_en": 257,
+        "rate_en": 1.04,
+        "min": 4.65
       },
       {
         "id": "openai-use",
@@ -274,11 +278,11 @@
         "zh": "看到「当前主模型」，浮窗就选好了。跳到「发送第一条消息」检查连接。",
         "say": "看到「当前主模型」，浮窗就选好了。跳到「发送第一条消息」检查连接。",
         "en": "When you see In use, the desktop app is ready. Jump to the first message chapter to check your connection.",
-        "voice_en": "When you see In use, the desktop app is ready. Jump to the first message chapter to check your connection.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 1,
-        "rate_en": 1.13
+        "voice_en": "When you see In use, the desktop app is ready.   Jump to the first message chapter to check your connection.",
+        "take_zh": 254,
+        "rate_zh": 0.835,
+        "take_en": 252,
+        "rate_en": 0.94
       }
     ]
   }

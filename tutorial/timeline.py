@@ -156,7 +156,16 @@ def subtitles(cue,track):
         return sum(.78+.085*len(w) for w in part.split())
     frac=np.cumsum([units(p) for p in parts])
     times=[cue.lead-.065]
-    if len(parts)>1:
+    # Spelling three letters takes much longer than a three-character
+    # word. The editorial marks are seconds into the trimmed voice, so
+    # changing the pre-roll doesn't shift a subtitle through the final H.
+    breaks=cue.row.get("breaks_"+cue.lang)
+    if breaks is not None:
+        if (len(breaks)+1!=len(parts) or
+                not all(a<b for a,b in zip([0.,*breaks],[*breaks,length]))):
+            raise ValueError("Check caption marks for "+cue.row["id"])
+        times.extend(cue.lead+t for t in breaks)
+    elif len(parts)>1:
         factor=RATE//100
         rms=np.sqrt(np.mean(track[:len(track)//factor*factor].reshape(-1,factor)**2,axis=1))
         level=np.convolve(rms,np.ones(8)/8,mode="same")
@@ -210,6 +219,11 @@ class Cue:
     def caption(self):
         return next((v for a,b,v in self.subs if a<=self.sec<b),"")
 
+    @property
+    def letters(self):
+        """Audible starts of the spelled letters in this edit, in seconds."""
+        return tuple(self.lead+t for t in self.row["letters_"+self.lang])
+
     def at(self,secs):
         return replace(self,sec=secs)
 
@@ -225,8 +239,11 @@ def cut(lang,fps,selection=(),isolated=(),raw=False):
             if isolated and r["id"] not in isolated:
                 continue
             pcm=voice(r,lang,raw)
-            lead=r.get("lead",.48 if idx==0 else .27)
-            hang=r.get("hold",.64 if idx==len(chapter["beats"])-1 else .37)
+            # Keep a short chapter breath for the camera dissolve. Between
+            # two actions in one form, let speech resume as the nib lands.
+            # Copyable commands and multi-click shots have authored holds.
+            lead=r.get("lead",.345 if idx==0 else .17)
+            hang=r.get("hold",.45 if idx==len(chapter["beats"])-1 else .22)
             minimum=r.get("min",0.)
             count=ceil(max(minimum,lead+len(pcm)/RATE+hang)*fps)
             cue=Cue(chapter,r,lang,fps,first,count,lead,int(hashlib.sha256(r["id"].encode()).hexdigest()[:5],16),raw)

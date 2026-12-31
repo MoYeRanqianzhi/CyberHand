@@ -1,712 +1,712 @@
 {
   "bailian-card": {
-    "samples": 425280,
-    "sha256": "22c499c0186d37817da9f4e74240c7d37d1d39e7b19d2ccc980945c05f02da58",
-    "signature": "8d42ba33e7bf5c"
+    "samples": 325440,
+    "sha256": "11a4764da1455cf732415b24bfa86d3f97e6b8b14205d70bcf758ae63253a18b",
+    "signature": "d7c04eb4186608"
   },
   "bailian-channel": {
-    "samples": 307920,
-    "sha256": "1b23d3239e919e88654cf87ff77d692733c1817ac5dac3096645770356a1ee1c",
-    "signature": "a2217812b3d84f"
+    "samples": 256560,
+    "sha256": "953d8bafdb8760d03d420261c3b216dd57545a4e0024824b5c0a78ad44037c02",
+    "signature": "511bb05d9eaac3"
   },
   "bailian-deployed": {
-    "samples": 345600,
-    "sha256": "e8617df51da5c1d26a0af241b156f5936627b8b6d5651ea339d297ed4e8d2a8f",
-    "signature": "e59731ace7ecd2"
+    "samples": 258960,
+    "sha256": "119844030766ab4067c9a70999e241d9c8d88c9d1d7078e2b01b11c3911bff99",
+    "signature": "3239d33982b68f"
   },
   "bailian-done": {
-    "samples": 264480,
-    "sha256": "4fc87d08b9d606fc4a67575c1e1c9338fd7614193d0385386d85c751d4a8c6f8",
-    "signature": "9ba104eb23170d"
+    "samples": 225360,
+    "sha256": "00a774924e41d7f1a9ae4170385cbcac27f80e12032fcc43deb7d7e21df41ed4",
+    "signature": "c7c18aaacfbd0f"
   },
   "bailian-region": {
-    "samples": 417840,
-    "sha256": "5b1bcfe9a91811ce1e84c03f2a6bbb7075b1027484325d5e5f107cb9dff4cd7f",
-    "signature": "002efe1d780c67"
+    "samples": 317280,
+    "sha256": "65adf3cda4314a5e8fca65e0414292004c68eda1447759ff4582e6a919aa4e20",
+    "signature": "37efde84549edb"
   },
   "check-fix": {
-    "samples": 357120,
-    "sha256": "be6eaa65ddefa95ac4bcda2e0f56f98b4e813e0c17be9dae8d3031357f9edc2d",
-    "signature": "cdc1e153e5642c"
+    "samples": 272640,
+    "sha256": "443e8eaac9f74194f077d79014d9adf68e43d91f66c1a7bac9eb7fd4e37ddddc",
+    "signature": "b1820d8f153c94"
   },
   "check-key": {
-    "samples": 407760,
-    "sha256": "4b0bdfaeaadc70355a52cdb91852a0a19ca8892b62a957d8fe55f104b01c1737",
-    "signature": "931275da36e09a"
+    "samples": 265200,
+    "sha256": "71c987a528d3ace511f186bbd0dfcc174f06f6a09411e02399866056f3dbfe7e",
+    "signature": "432864a49b710a"
   },
   "check-linux": {
-    "samples": 366720,
-    "sha256": "3ff87a9effe9def18fe577bdf760c4d415b9c6e74661e18f890e08a04947efee",
-    "signature": "18723b383c1fd6"
+    "samples": 271440,
+    "sha256": "f4f2b1b4e69596ac8c54199b5be1cb20e63acf69119603ae47064de9891545fa",
+    "signature": "adedcdb47cb716"
   },
   "check-mac": {
-    "samples": 420720,
-    "sha256": "ebf6faf945856c58a702c3fcd72cb8b9a099bc535943da2942ef085f51dad992",
-    "signature": "87b0f066cd33e3"
+    "samples": 314640,
+    "sha256": "d547b463f1b5a91c20a141eab58f186b06d6be3885bcbc23e4b45f703411f7de",
+    "signature": "0ce6800a6183cf"
   },
   "check-start": {
-    "samples": 355680,
-    "sha256": "e2388dcaea722814ea72bbd9bdd7873721fb11f49aea4dcc3f194010dd3c68c0",
-    "signature": "62e3210b25c4af"
+    "samples": 298453,
+    "sha256": "fabc7dbe8b22250970ab7a37b27e8e2f854b4d9a4481ad69cba53918cfe2ca50",
+    "signature": "85a7b9db925a15"
   },
   "check-success": {
-    "samples": 286560,
-    "sha256": "3d6e37cd1fb05d59c4a5b347f883dfbe0e08c96353acc64b662f53e55a2a79a8",
-    "signature": "7f6f3866d42f7b"
+    "samples": 220800,
+    "sha256": "119ca573bcd093e07f47b928ec7b28a394360c2f2204998af0a85381330b7fa0",
+    "signature": "628d2dbfc70409"
   },
   "check-tray": {
-    "samples": 246480,
-    "sha256": "32c3bf1a769291839c12f61b52ca38a9e872c9e5ed3f2aeaf2f41051078a92d5",
-    "signature": "862202e4a4d898"
+    "samples": 222188,
+    "sha256": "5e869371427e7b17e8c55019ebebdb48f2543bf66e9968204985f7c703975168",
+    "signature": "59c68f612ea460"
   },
   "check-verify": {
-    "samples": 225120,
-    "sha256": "ddb3a55fb53e74f04afa6e5a86e9e5d68b042962effa6ed668371efd0e95f2e1",
-    "signature": "d3a8c56a3826cb"
+    "samples": 187920,
+    "sha256": "342eb8b1beda5b0e4092de110d41b38e748104ec26a4ece750c94e5a1551ac06",
+    "signature": "245b47794a4204"
   },
   "claude-card": {
-    "samples": 348000,
-    "sha256": "45d4dc26bb5d41d0371136314a0975d425eb652cd615f21fd4949d6916535a9c",
-    "signature": "895ea515bf5cb1"
+    "samples": 266160,
+    "sha256": "021d3b3c1a468dac88bbb918d21bb7dc5c42db01dfbc1cdf2d6b151ce7945091",
+    "signature": "5d27dbce280675"
   },
   "claude-channel": {
-    "samples": 290160,
-    "sha256": "9c4d9c14da4c0860c793190bbbdc26d893392609edf2136ce5fa92ef68784494",
-    "signature": "4160868dcf0da6"
+    "samples": 232560,
+    "sha256": "c98025cc0809c694800bddb7d9c6f196da9df329ec44bfc2054d6f10c074645a",
+    "signature": "dd7214e10f8a85"
   },
   "claude-deployed": {
-    "samples": 316560,
-    "sha256": "1f0c885ed6a4551d7bd590901d40857ea566fbf7e7db6203986d278023d2f236",
-    "signature": "f7288f18af1b15"
+    "samples": 272160,
+    "sha256": "804e3844324053a97dc5f406e34577e50e6db2372ca87bb4aecd70942b4a4cf2",
+    "signature": "b43188ff844c47"
   },
   "claude-done": {
-    "samples": 327840,
-    "sha256": "bccf26798b6ffdcec125c75769dce14d443687e1e21e59c4bf55f5c80401869e",
-    "signature": "9093b19b8aae09"
+    "samples": 247920,
+    "sha256": "dddf7f7ff6cb4f86554c0eede6092a203f740307e60e7afa7bd59f2b07ab6cd4",
+    "signature": "29d17b8caed43c"
   },
   "claude-path": {
-    "samples": 282720,
-    "sha256": "ff97d746e81f49c0670f0eed463fd9a4ba1f1ab84335e6886508d0336e2e6716",
-    "signature": "f9a9a2e02fbe2d"
+    "samples": 220800,
+    "sha256": "09f05ccb49e0ff1fef55316b0ee0657cc6be180618e8f7faa91a12a77d3c4fe9",
+    "signature": "31ab47e131240c"
   },
   "cloud-base": {
-    "samples": 322560,
-    "sha256": "9ac63ffe0c5a706720a7b620c88929501cd6097d22c0d0a065ed8cfe94ecdb0f",
-    "signature": "0e015c5b27f15b"
+    "samples": 312720,
+    "sha256": "8e0ac72cd6e8df815bbd6c519dd1615e429478e067b083e49fbc2fdaacd4f30a",
+    "signature": "61834253034feb"
   },
   "cloud-billing": {
-    "samples": 391200,
-    "sha256": "7a960e4b432e664e21233e4e4d4fa9b0ff22c8c2140b1f3c4f87afe7cc1e1c52",
-    "signature": "79fe2528b7889e"
+    "samples": 288480,
+    "sha256": "664f0ff49813478c433eff5308883bc15ecb5272934fd032d2fa291b87ce8149",
+    "signature": "112276bb6824ac"
   },
   "cloud-done": {
-    "samples": 311760,
-    "sha256": "59341e74b479e250dd81b48cafd264faac857dd35966b1fe3683e714af4f9258",
-    "signature": "9ee243a014c2cd"
+    "samples": 245520,
+    "sha256": "8fb876cfa907e14a729f0dfd0baa0a68a03242cea09fdd327f739df5c5ce5b3c",
+    "signature": "3e734a8954c0c8"
   },
   "cloud-key": {
-    "samples": 392160,
-    "sha256": "f3aca06ae8c5b22db461345388928be8681b989071b49f920ab8ced563859896",
-    "signature": "4ade533cd691ff"
+    "samples": 228720,
+    "sha256": "e59d3b05c32a8a817abd6b7979a3a486bce9235f2664826fe061094c6bbf0ea7",
+    "signature": "6e49a26ee939c3"
   },
   "cloud-model": {
-    "samples": 453120,
-    "sha256": "03dd34298a315ddc9995a127217f5063c03cfb6c7c9fe2d42ac1c51bb3905530",
-    "signature": "23150f55ed791c"
+    "samples": 318480,
+    "sha256": "ea049c901f449eb0cdd0013391cc1a500972a1a75bac7c75164bea0ce4a30b7e",
+    "signature": "cde473148ab3bb"
   },
   "cloud-proxy": {
-    "samples": 394080,
-    "sha256": "ba88edd1e461e3912baed56d0baaf5324598ce5b74d8776e05309a3f7ea1b9b6",
-    "signature": "44d568f8f51891"
+    "samples": 306480,
+    "sha256": "50b1748457671a8b57f782459c4a9b2cc6d29a30ad3a4f39744ed1b8d5f4c6ac",
+    "signature": "5d4e5b7b7dc283"
   },
   "cloud-signin": {
-    "samples": 400320,
-    "sha256": "a452f739da14708209d193dfdb8f6f904a96998ed85877eb0692ed73e5ee1863",
-    "signature": "f82ec4359d741d"
+    "samples": 302160,
+    "sha256": "7a1f771dc59569356f6c4519ca9d8f9f7a27ff067d52546f47fb16d9032f6128",
+    "signature": "3c935179250ecc"
   },
   "coding-card": {
-    "samples": 256800,
-    "sha256": "f5ce64a34c3917ebf2e221e5933c9e37431c1b22443c3520c02d54b96a32cc0a",
-    "signature": "eaca8c1a3343c1"
+    "samples": 207840,
+    "sha256": "48e5a76aa7e59111ad08fe9dd5f24ff874bdb58725f5c65d59b3f711298362be",
+    "signature": "fe97447d31e5ca"
   },
   "coding-channel": {
-    "samples": 320880,
-    "sha256": "3a5ca5dd036658f57976b5f7e85193bb4e93fbac0e61562057aa8d77b8f2d293",
-    "signature": "1bcc01904dd74e"
+    "samples": 279360,
+    "sha256": "e36b738ae588d40d08a9df74b8f08fcefcca23131e3907e9611d3a8d9661b1a2",
+    "signature": "816bb86488cfd3"
   },
   "coding-deployed": {
-    "samples": 349440,
-    "sha256": "4a42306ef7f4d58b98b5763e7f439cd84ed93dd01fe6f9b45c1e92505c1c93ea",
-    "signature": "15d667298a2240"
+    "samples": 275040,
+    "sha256": "1a4c17337459839b8ab131ddbe8747edbd8d209a05b64834b868c477ad5a45a1",
+    "signature": "62c37875b3457f"
   },
   "connect-command": {
-    "samples": 215520,
-    "sha256": "b507e4807e8c8783a1ac6805458a2d16a405c2b286dec3196377b7ff630fc880",
-    "signature": "65445b42a72271"
+    "samples": 180480,
+    "sha256": "48a6391ef1265537a622a6b68f8b09bb2e9896ba86365d0c636d36a94344fd1f",
+    "signature": "bd3b88f040db56"
   },
   "connect-field": {
-    "samples": 240240,
-    "sha256": "97755a8f3fb104a94a1093d4e1865e749202cc40ff097fff9799547ebc39c69b",
-    "signature": "e6c5c7939cee68"
+    "samples": 184560,
+    "sha256": "528a7551a3426df79d94c61a8fe5084aad8a3b04eafafacf7595c5997dcb5b95",
+    "signature": "60b40119bbf791"
   },
   "connect-how": {
-    "samples": 326880,
-    "sha256": "ee1fa45386ba2ea347402025ff025a32593d6e95ad603ec6ddff4af4d0c4092a",
-    "signature": "b2aa6015d36028"
+    "samples": 249600,
+    "sha256": "9de353aa06a94628aeebdc3dbeb948c27fb10edc4bc482ceea84cf15fe4a63ac",
+    "signature": "4dbae6e09ada09"
   },
   "connect-keys": {
-    "samples": 371520,
-    "sha256": "9c83b6e485fb0c73756a561a873ce71f42d59774dec652e2779dd04336903d84",
-    "signature": "a7be305bcddfce"
+    "samples": 303840,
+    "sha256": "62833c9f0841577b62131da3ada6023c005ab025c6933e0b8f67b5e8d065fb4b",
+    "signature": "62f67e5b9be60a"
   },
   "connect-private": {
-    "samples": 333840,
-    "sha256": "e75127f04ec2dd2b569103f6a825360c93e9768422abd7c37d67422ec9254b41",
-    "signature": "bc7f766a9718cc"
+    "samples": 257520,
+    "sha256": "125fa98d8d306180b1715883951721069b46e4e3f1541ef653d48ae205faf779",
+    "signature": "b056b157840244"
   },
   "connect-road": {
-    "samples": 318240,
-    "sha256": "8d96ff679619899cf52fe5499f7cac9f381331c87a6bc66190ce658fe0252a0e",
-    "signature": "e36e0cc9abed34"
+    "samples": 241440,
+    "sha256": "d186cef5432453e0afcea01eff2579bcead760e251c8f4449aef15c7b6dc8da3",
+    "signature": "e87e0dc56e7b02"
   },
   "connect-shared": {
-    "samples": 271680,
-    "sha256": "3b4a37a6e03d97315ac74bb24d7149cdc2dfba4e07c59093101e60365121d6ed",
-    "signature": "3025e6aa7d1ddb"
+    "samples": 215760,
+    "sha256": "752607cee3736206c361909945d6c97dce7850796cecf52baaebfd800513bec8",
+    "signature": "e02bdf2672a417"
   },
   "deepseek-card": {
-    "samples": 342240,
-    "sha256": "f3af4e477488a459dd5cab82816d49662ec6b47e0a14e99ce2725f6f37518bb8",
-    "signature": "37bec4096767d4"
+    "samples": 246480,
+    "sha256": "ae3021d4030eb58b6474b3fd5c606a87b72f2a3161502a67c2c8c980fc37d830",
+    "signature": "cdc141e4e7e156"
   },
   "deepseek-channel": {
-    "samples": 350880,
-    "sha256": "caba4b0f0d578c12fd4f4e575b7ddb670674789e24d59b60b3f62f8f46b4c888",
-    "signature": "3bdd004ee45dfc"
+    "samples": 262560,
+    "sha256": "7bd98fb4c23357f8018dd3e00bca723977ce2dc3a655d7e1209eefe2cd6ec831",
+    "signature": "4a72f1a57cc379"
   },
   "deepseek-deployed": {
-    "samples": 331920,
-    "sha256": "dfdca85e87412e1495f4d63b69fa52e100ca56bfc77f474bcaf14b101052df38",
-    "signature": "0c8bac42f51682"
+    "samples": 244320,
+    "sha256": "43900de5215e9d9f5f1b10d28db91c0adb34788dcf6c21d455dfc5065dde1332",
+    "signature": "f864a7c0088ca9"
   },
   "deepseek-done": {
-    "samples": 222000,
-    "sha256": "d33ced84f1bf87b424fca113a0dd44f678ac639fb86d0c06edf52ac7e8e2f932",
-    "signature": "e1fe7eebce8312"
+    "samples": 179520,
+    "sha256": "ac1ee2d96ddf122e8b17893b4e922116e09c9d0d500caa841b30856483dcdffe",
+    "signature": "b712003442d21f"
   },
   "first-choose": {
-    "samples": 422400,
-    "sha256": "3657c45c674599648a5c23c0fea45ab0c747f0836cbf28d77f1658f151470208",
-    "signature": "1ee0273eef2726"
+    "samples": 345600,
+    "sha256": "71cfbe4efba1c588d47674f0dc2bde12408da335f4c60ddcfb6da4ba1e615b32",
+    "signature": "8a61370e6eaf4f"
   },
   "first-cli": {
-    "samples": 411840,
-    "sha256": "41fdc9c1b73a4922ad2fb7fe600bf8909ceedcabe9d017b391ecf1c17a3320f4",
-    "signature": "1da7829e782516"
+    "samples": 342720,
+    "sha256": "1753b2b857325c0fb1b4833af52828736b3596f7509d57b38ab1dd375d614944",
+    "signature": "764510b04e6437"
   },
   "first-reply": {
-    "samples": 364800,
-    "sha256": "c20624532dd72318a01db589823a898ee5ce7e5daec923fd2bdd5452d7bfacf7",
-    "signature": "91daddb7166503"
+    "samples": 285840,
+    "sha256": "f0c9faf10253d04dc20799c8ee8272483f1b1cda6114aa26748ddf419ccc6b4b",
+    "signature": "5ad1884b09b9da"
   },
   "first-select": {
-    "samples": 384720,
-    "sha256": "fdb977c5f6d0652cfde559bfc84373dd09bb3ca67985d1c2a6c20d856ec81c7c",
-    "signature": "f80958a0126ddf"
+    "samples": 307920,
+    "sha256": "4953102996db7cd8b864487ac23886011a1b8004657cd908977843feda12ea27",
+    "signature": "da3ba48f8f0261"
   },
   "first-send": {
-    "samples": 377520,
-    "sha256": "745600bccac2a4829b0554c86ae613675485cde1501883f80f7db040b8d26d28",
-    "signature": "1130a6d6a5315f"
+    "samples": 273840,
+    "sha256": "ce49b95ac295351d78c279eda738f1409bab2dfc85851143051bf0842f49f005",
+    "signature": "6fda494068b8c6"
   },
   "first-show": {
-    "samples": 369600,
-    "sha256": "2d60dbbe50c21908224983d9a9e11839886c2b0aba557ddca630767d4f9cf4f7",
-    "signature": "e2c8827ca30e82"
+    "samples": 274320,
+    "sha256": "9be4dda10e588ff77a10958b5fd4edf48bb9ebc7b6793c2f733f8d439543b952",
+    "signature": "0d14c3bae7d77e"
   },
   "glm-card": {
-    "samples": 234240,
-    "sha256": "4b8286fc14d6df90f561aca781fd99d2109dc9ed0364db466a6d26ddf11f3179",
-    "signature": "20d9db3ec56b46"
+    "samples": 181440,
+    "sha256": "cdb2a217c5a52c60d16c702d4b4812cac1bd7805ebe616c8febecb58415232c0",
+    "signature": "d83014b597c5b1"
   },
   "glm-channel": {
-    "samples": 380160,
-    "sha256": "7cd2558347eb68b96c5e94e7e755a4a26a25ad05f400eb782fc1e2e914cb794c",
-    "signature": "29e463fe7c16ec"
+    "samples": 309360,
+    "sha256": "40765d039080e49430ba188738dbd20c1451de43b09457523935ce90a2e21bd1",
+    "signature": "769282dbbabbd6"
   },
   "glm-deployed": {
-    "samples": 406320,
-    "sha256": "1647f6803f1e93f0e1cdcf14c46b016c5a5e1e259d282263a429103d0b895ed3",
-    "signature": "fae8cf915c8b4c"
+    "samples": 350160,
+    "sha256": "ae011314c64c7e12db402f8d75c95d3f9692142f239ac806db81584eefd07f09",
+    "signature": "371d2eaf2a5c4f"
   },
   "glm-region": {
-    "samples": 342480,
-    "sha256": "c35d53dab6396249cfeb933ee3767a70ed797ff5bdfd032205fc79b22ba2dd73",
-    "signature": "14e6d734c16fdd"
+    "samples": 257040,
+    "sha256": "953e7783610d44f901b57c58215bbba9e9d978ea28a2044da7b19c5d2b5c13ab",
+    "signature": "cc638b9580becb"
   },
   "go-base": {
-    "samples": 309600,
-    "sha256": "5e3ab32919ce857a37e670b56ac5a3206661c7428ea0927841fada80599c3638",
-    "signature": "54a1f11e4aa45e"
+    "samples": 241200,
+    "sha256": "e0d8228bb79f2dd19df0a685a29b4d9adc76bb9f53491c1f329f760d7c8b0e8f",
+    "signature": "c4a5ec4b2d2140"
   },
   "go-header": {
-    "samples": 341280,
-    "sha256": "03e5aebe151b03560959ec592d68c1ba90bc4334c0a5572c799bf18ea167f503",
-    "signature": "1463ff768560da"
+    "samples": 254160,
+    "sha256": "7d93f6cedb6d6e5e3d831a6dc5aa7416ffdce721b4d1e3798424612a13ffc995",
+    "signature": "4feda7da2cb681"
   },
   "go-key": {
-    "samples": 224160,
-    "sha256": "0d1c712b57096726c96061b5aa5bb17fa9376200340e20dc3f80ad6bcd324d06",
-    "signature": "8c4de6e731f759"
+    "samples": 183120,
+    "sha256": "abba1f7d477d2463c8977099f05a9ff7bb6e364dc7aaa7891b737b4af97a0f9b",
+    "signature": "cecea7d4d9d45f"
   },
   "go-make": {
-    "samples": 250320,
-    "sha256": "b691bdb821327d2793c9d06074c412f911f2edde794c48794e2dc78b4296015f",
-    "signature": "cd6051f9e60c1e"
+    "samples": 215280,
+    "sha256": "f8f30406d8397591c221f860261d88bdf0dceeb00df0d4c6e2b7b95f378c528b",
+    "signature": "1b1e67c8fac22e"
   },
   "go-miss": {
-    "samples": 326880,
-    "sha256": "03f9ce382db6b7278f4efcea0addc0afecb64eef8ce194713eefe6fadbf3ea6f",
-    "signature": "cc37f9d4e1964b"
+    "samples": 243120,
+    "sha256": "e0ca692ce21d0b6fc1c42c634b7f6e1dc4574e8576a2660b209b5fc5d6a70cbd",
+    "signature": "9c357947ed95eb"
   },
   "go-model": {
-    "samples": 308640,
-    "sha256": "82090e7aaefa6ed1f33fb08cd93d58aae1919a5a97f7de17d48f08f1d847c3b6",
-    "signature": "8ea6705b627855"
+    "samples": 250320,
+    "sha256": "ce84306801b0f5239d5a191dd3e0792b760efbae6077c32698f3f881b34211c3",
+    "signature": "0f651291c9a997"
   },
   "go-path": {
-    "samples": 226560,
-    "sha256": "adfaf39d33b385d5fbda77a2877f9d686042a00f9ce1439768774d3f32014aed",
-    "signature": "0f9ffe4fc8be21"
+    "samples": 178080,
+    "sha256": "5b3063e967d32fd497554eb5e30c20cec775d4add329768e6291190a1ddc9ef1",
+    "signature": "8972df4d341569"
   },
   "go-use": {
-    "samples": 228720,
-    "sha256": "495a988187be29773b2c43c29b7b8391c58b31981d1b826024cf10fdf3b49b4f",
-    "signature": "92759e2f181fc2"
+    "samples": 168960,
+    "sha256": "0054838d4abd776148bcab28f2215b1da93804f2fa85b1b9d2f0284010b961ff",
+    "signature": "1f20e6b66a8ffd"
   },
   "go-value": {
-    "samples": 278640,
-    "sha256": "5eae5d71651f474834bfa5e4382876ef98b4a5cee37e6345deed1d8c970bc06e",
-    "signature": "41ff8f5c738b32"
+    "samples": 255120,
+    "sha256": "e8dbde54f84a3b4db963d1abe3146070dab509e9598cec95583d5f95eb434541",
+    "signature": "a3c43cfb7b466a"
   },
   "help-auth": {
-    "samples": 490320,
-    "sha256": "fc441362b92a3e4a214941c8eea223eabf1e2e350e422a3da694ea9fee6257ac",
-    "signature": "721bc9e9568fef"
+    "samples": 361680,
+    "sha256": "6f82440c71188570c3d3ff4d625864c741a2e48856f08f19d1cf2e15be3abd83",
+    "signature": "64ec174b3e46fa"
   },
   "help-end": {
-    "samples": 278640,
-    "sha256": "2b2570fc5ab3a8dccbb041b0a182c3ba5a29027c5fecc1f8d658150554d38d6d",
-    "signature": "2ac6c5e51c3642"
+    "samples": 172800,
+    "sha256": "b936dddfe64f5d25928bb13f6df7bdddcd7f24530b77e318a8c4a45b0579a1a5",
+    "signature": "d21aac9ef2e464"
   },
   "help-header": {
-    "samples": 362880,
-    "sha256": "45c4ae29b8f5f1bc1e04a257364aa9d98a8cd80322bdf0ce72a86aa170ca630b",
-    "signature": "f4761a17f0988e"
+    "samples": 283920,
+    "sha256": "a85e594fa4679cffa48c7106d64874effb5a9066ea98caee72f09155c141a0ce",
+    "signature": "0e478034d88560"
   },
   "help-local": {
-    "samples": 370800,
-    "sha256": "d7492c7e599f9d26a4f43d81819f5ab4649c51f16a231449b96a91a1c6632e97",
-    "signature": "e64b9ce1f0b8fb"
+    "samples": 352320,
+    "sha256": "69ecce799afd33fc8e7a51016be4e58ccc1a98078c661e05d6f78154bd73da94",
+    "signature": "06eb719b5cdd4e"
   },
   "help-path": {
-    "samples": 458160,
-    "sha256": "936d11e24cc20834f36e56025fafb156ac1785d0d7166dad736b6cb688ce5892",
-    "signature": "74a386adc5a919"
+    "samples": 354720,
+    "sha256": "b1a3fc2068d59b7d5e171390db8c7589e5208c1633ac92b3e97bec0391425343",
+    "signature": "ff4662c1e339a6"
   },
   "help-tools": {
-    "samples": 377520,
-    "sha256": "4319ea368fdcd64c94c39c08d17095be48907faedaf0976ad8881b757023bf4e",
-    "signature": "b9ca5cedf49f40"
+    "samples": 298800,
+    "sha256": "c484ba3816dd2f88a2de5672e372c7745b8c64d391f4dc832ec9725b3f8d4765",
+    "signature": "b53e179462079f"
   },
   "kimi-card": {
-    "samples": 265680,
-    "sha256": "c1f66a15024c513d962bbab3ce7f891ee10116ff4ccc01b0919d401ba3eb0f88",
-    "signature": "8bc2570223e524"
+    "samples": 196560,
+    "sha256": "b4caddeeefd0a15b311657cbc1401c63d85dadeeb5436cb0432ecd487f56129e",
+    "signature": "d8e69079cd33a1"
   },
   "kimi-channel": {
-    "samples": 286800,
-    "sha256": "4f70157c8498b896e01939d0fa7d03908ff5663f816258334034d62f3c647ace",
-    "signature": "3b473bf9836428"
+    "samples": 246960,
+    "sha256": "cac9e0c6eccef0a6e954dce2586bed8eb337b2a655849011788c2794c3929ff7",
+    "signature": "2e5c63d00c6b3d"
   },
   "kimi-deployed": {
-    "samples": 326160,
-    "sha256": "185d15987735f4cf708e726459a67d99afad50de7ccb7993827f75e5923d4410",
-    "signature": "9c6b20195e2414"
+    "samples": 270240,
+    "sha256": "c976235eacf3af019c6e8ec1e2537495ee8007bfdd5c852df420601938c97fa3",
+    "signature": "bae06a798f0127"
   },
   "kimi-done": {
-    "samples": 320880,
-    "sha256": "8d6d6ed73f278c64b5dd426206447cf9877de12d29a420cd9bdad81e9948cf41",
-    "signature": "39bbcb00146788"
+    "samples": 243120,
+    "sha256": "5429db9b60f817bc5f7a860c38d9405e10edffbbec8b0259c78abab1aaa065f1",
+    "signature": "d7ee01586e8b2f"
   },
   "local-address": {
-    "samples": 364800,
-    "sha256": "afe736afc6b3ee7ddb4923d5385e7cb516e1a2d3a0e04c72cdf8389fdd4df2a8",
-    "signature": "58a3ab5cc7e335"
+    "samples": 367680,
+    "sha256": "4c4d78b9e02d67b3841d16ecfc49004aa99d90f369fe568d286d7b0fbf76c082",
+    "signature": "7b7e639d4d80f4"
   },
   "local-channel": {
-    "samples": 369600,
-    "sha256": "700287ba6a91eee53fedf8776e72e3c587a5011ff0b2421da9eefc086f39ca92",
-    "signature": "4406fb698dfff2"
+    "samples": 290160,
+    "sha256": "385913619708a7bb05ae2c49f75e86c7d3cd9afd4879019c0babd6f30eeab73c",
+    "signature": "00a31558a8c8ae"
   },
   "local-empty": {
-    "samples": 326160,
-    "sha256": "c946d712c30ff113bfe68c10080b1d13f2122b44a8468d0e89d3a3654a20f744",
-    "signature": "243e5b7beb5385"
+    "samples": 237600,
+    "sha256": "08ac0dc4a3806a4c9ccebb24869456a225d83f3fdd215ae596e01765eb7d4015",
+    "signature": "135812b2f0a88c"
   },
   "local-install": {
-    "samples": 375600,
-    "sha256": "360da4bf619390489d26b1ad9afa6a904c61c9ac9d215b4b7d654bd4704b20e8",
-    "signature": "da051e9b691459"
+    "samples": 297120,
+    "sha256": "6dd3e7e9aef453c89b75ebb5394595730c8116f6cc9c344daeb4f4daba5b618e",
+    "signature": "7ae9884e241d09"
   },
   "local-list": {
-    "samples": 389760,
-    "sha256": "eb7892ef3e9399e73da5e25cbe74b845b7f95a5f4fc72e86ad046b67b08b0e8c",
-    "signature": "55b0208656d250"
+    "samples": 298080,
+    "sha256": "54bfdd64bfed9bc67d8f099a6ad5530ba38ff41d09b113db8125020a83045b2b",
+    "signature": "7f9f1a637d919e"
   },
   "local-model": {
-    "samples": 357360,
-    "sha256": "ee5490c4e4a7619315bdbebabfec645355af952407ca9040bb6e3b0e9a77edb5",
-    "signature": "51c2ef232c5fc5"
+    "samples": 275520,
+    "sha256": "d38c8d44a744943fef25104f59a8fadc75ced396fdfdcae9e4774badc4fe86e0",
+    "signature": "a804fbf2fa74c8"
   },
   "local-pull": {
-    "samples": 365040,
-    "sha256": "b117144e51a91c37fa37d4a62a02146fd3697467d0a2e1b83d78a79c958e8bd0",
-    "signature": "6b1fe059df8e91"
+    "samples": 280560,
+    "sha256": "ceab7b4c4bf69b4d9ea9dbde37f42cd29d6b1593e8d43a17098234b40bcc5f57",
+    "signature": "d11738cdbbd75b"
   },
   "local-use": {
-    "samples": 384240,
-    "sha256": "66dd439f99f38617ae9abf82fd2140484d9155a2b1e4d02bc57d9575edcd1efd",
-    "signature": "bece3269b14d76"
+    "samples": 290160,
+    "sha256": "66ee7eb80f4718844e927253ca4245bd563ccf531a62815279b41bfeefa627e7",
+    "signature": "b5544222a2fee9"
   },
   "mimo-card": {
-    "samples": 282960,
-    "sha256": "38a6a45f83166be6d20f90198620501761602cb7ce13b2b7fabcb8a992d26d6b",
-    "signature": "437727057acbeb"
+    "samples": 233760,
+    "sha256": "886e7879d153fc347285e9e9b166dd5ade076e041c3918e8bd7e9c98b6ec18f5",
+    "signature": "72f0a410260d49"
   },
   "mimo-channel": {
-    "samples": 398400,
-    "sha256": "7d6705b3545d90ca8f929704d5ba9a6c9b9639f82e98fb359bbac50bf4128bc5",
-    "signature": "f19031116414f1"
+    "samples": 293280,
+    "sha256": "8184f8fdf8696928b9d38c2f34dfdba98f367575325c77623756955cbb2dd043",
+    "signature": "2b33d6892405d8"
   },
   "mimo-deployed": {
-    "samples": 352080,
-    "sha256": "5c35477443148149d58d4b69c99f4b6763df030cd89c6ac460c5c1f64a0d88ed",
-    "signature": "be32607baa6139"
+    "samples": 278400,
+    "sha256": "e732cddd731dbb4958014f3c11d852b9815db9b41dd278697dea03fd4c7aca2a",
+    "signature": "c1779c66e8606e"
   },
   "mimo-done": {
-    "samples": 326640,
-    "sha256": "eaa65e7037dc5e48880014dda7401ad2a59ca1ba02d3c733a8bc024068768f47",
-    "signature": "2cc428ef786b67"
+    "samples": 264000,
+    "sha256": "a7573ad433558e7b88872c4bb8874addf40c2efd7517db27ef86f9c36355dd6e",
+    "signature": "15570be74a5213"
   },
   "minimax-card": {
-    "samples": 289920,
-    "sha256": "8c184715c952b82419ce5f330546f62b1cac12549a80465f0005e51b9697b9db",
-    "signature": "a2c238ea5ef8b2"
+    "samples": 228720,
+    "sha256": "1749494252f5a81d7d7e088b0d1663fc009e729fead2cc58072834dbe258e992",
+    "signature": "da435db9513062"
   },
   "minimax-channel": {
-    "samples": 337200,
-    "sha256": "cb33ca40a2e872363a8ec4b52347b1cc9b45cc91315e6cc67ea76a2c35cd0c00",
-    "signature": "291315f50a6f2a"
+    "samples": 245040,
+    "sha256": "4a9dfb4bab8049a1ef0e011d4991177089ac0bbcad6e97358fa6e8ae4cadce46",
+    "signature": "3f6eca6a59b3a0"
   },
   "minimax-deployed": {
-    "samples": 323280,
-    "sha256": "503a0fc932a10ae5ebfed6b3cd41398a4c59b121c67f503aececec938d8cdcdd",
-    "signature": "25af3ff06cf4b8"
+    "samples": 260640,
+    "sha256": "d8538ff1f02d53551f0dab6daab2f03dc6f69b0b81abfbc03f23c89fb463b456",
+    "signature": "5750b0d4e9d5cd"
   },
   "minimax-done": {
-    "samples": 281040,
-    "sha256": "6ae86f0119130e2bce8531672b02b0cbd505c6b15f89e1305fb4a5ecf353c022",
-    "signature": "a687fbd6f4ebe9"
+    "samples": 222240,
+    "sha256": "0eb8f9c7e13c3dea70d0bb528c7cebe54b86c714fc14bc48c57b9b10e457b318",
+    "signature": "62aad71a04af8a"
   },
   "npm-alt": {
-    "samples": 271680,
-    "sha256": "d48bf8e1294b6c34b8e8b2bfeffe4a24f6847f8d850d4dbea57f7f4f46b528b1",
-    "signature": "42bda57138fd96"
+    "samples": 201840,
+    "sha256": "56afa3b9a4f7752c005186da893dc91e148e5666ae5d2f8904ebb84a21d10dcd",
+    "signature": "be6e5790f000d4"
   },
   "npm-choose": {
-    "samples": 297600,
-    "sha256": "314dc45c4683d71ac0b4d1411d9b64bb9f30cb0b2da8f61b3f7c3d67b8861d87",
-    "signature": "8c86b0c1930663"
+    "samples": 221280,
+    "sha256": "0f001f0f3916bc043726708b1a30710164e36046e0e3d37b15b4976488d12000",
+    "signature": "eaa5fb88641559"
   },
   "npm-components": {
-    "samples": 433680,
-    "sha256": "d1a32b2c703f86841a1df29d9685d437355ae949fcef989e251d7a16e0793dc8",
-    "signature": "134fcc459a8270"
+    "samples": 358022,
+    "sha256": "27b68573f0c975fd68272f1b19c5a1f1f70e7391f49a19635c9af0c878a62c79",
+    "signature": "4e48925f552e2d"
   },
   "npm-install": {
-    "samples": 305040,
-    "sha256": "0c0a3175c3fc8a13d4ad21c3afaba0cca4df84c908440dd4a86c89a46e74a0ad",
-    "signature": "3cfe934c46324c"
+    "samples": 225120,
+    "sha256": "f403a4636e4389cdf09d2706d6c952caed87b48466067227ca6c18774fe18d23",
+    "signature": "ad256f9fea4dbb"
   },
   "npm-node": {
-    "samples": 396720,
-    "sha256": "f4c4ce0af0151a518123c468a2e4c02e9e93c264ef959044208c284cc29a0b45",
-    "signature": "0fbc3c466e57b3"
+    "samples": 312960,
+    "sha256": "3925abd95d6b091f5ee49b796b47667caefb0a04ce59f8c4765a4ebacfb90046",
+    "signature": "d14a1290910d56"
   },
   "npm-policy": {
-    "samples": 312000,
-    "sha256": "af59699ba3c842524e191609778794cc4ee2bae43f084150e1bbcd9bddd4a6de",
-    "signature": "f5cf3c4ead93a4"
+    "samples": 247920,
+    "sha256": "359493892ca3e085bd3074e3566a0914563d9150cdcbcd0d524b68428a29e711",
+    "signature": "f7b967f1abb152"
   },
   "npm-result": {
-    "samples": 336720,
-    "sha256": "e86a107fb348c454df0d0241605720954e4f60fb5ca4edc8fc39154bc0828e24",
-    "signature": "789281d9d618ce"
+    "samples": 292320,
+    "sha256": "22eb4cc591bb6c3b0478236e75d369812c5e1d10a35f0b2271bda58f9834567f",
+    "signature": "49fae9e211bcc6"
   },
   "npm-skip": {
-    "samples": 137760,
-    "sha256": "f1ee0e3afbd166eea3968597164457e23fd28052ae7c759c9ab88af764c836cd",
-    "signature": "d0b63b4393ae5e"
+    "samples": 104880,
+    "sha256": "90e0dcce3a832911e97ff1888f66c94029dc604879e71f721ccea94778f66164",
+    "signature": "f1753e3d52bfe9"
   },
   "npm-where": {
-    "samples": 347760,
-    "sha256": "c0cdd6c4e57a0b3f699a2f3c29b2c361634e615efd751e958f6e252fde6b9f1f",
-    "signature": "b2e0a6eb883ff2"
+    "samples": 277200,
+    "sha256": "e53ca504a7d18cf5042e85a4096a130e12acef5b13442fddf1f4587cd4adac7c",
+    "signature": "614726eda2915e"
   },
   "openai-add": {
-    "samples": 157680,
-    "sha256": "5630a4430d28505b4deae8b96de1d29056ca89f219c3a164912448c1dfb3f832",
-    "signature": "1b2a2fee1812e4"
+    "samples": 135360,
+    "sha256": "bdf6547af4e4c3f36eb5ac8a6e4a38887b08f3b2afcd604c34467ef677b03753",
+    "signature": "fbbf7d2f74d812"
   },
   "openai-api": {
     "samples": 206640,
-    "sha256": "b1c31158c49f7768a9e479fd9cf7e9a83199834fe03234197861967efaa8ff3e",
-    "signature": "69e3af0584532f"
+    "sha256": "444e7ad88ace3ac5bb6589772f014a6d0b952dffa7ddef9590a01ea9b06b7cb2",
+    "signature": "70b997c4d8d310"
   },
   "openai-billing": {
-    "samples": 394080,
-    "sha256": "84bca2f7b13321d45b43c6c64e11aaaa6789bef32fe7d3c56929b77fd006e1ae",
-    "signature": "39ce757e7a4979"
+    "samples": 290640,
+    "sha256": "1dc6f0b0502bb6b8b91b41cf3d8b220f23a6c05cab5dccf246cb6bab298e2b5d",
+    "signature": "e9d4b38f7fce91"
   },
   "openai-cap": {
-    "samples": 263520,
-    "sha256": "ed6a4fb36b62423685ded99d45052295b5f298eeb60d4042f4db9f2c6c308c1a",
-    "signature": "2cf6acc42a034a"
+    "samples": 193200,
+    "sha256": "50bd88f4a2850fdfa769d380379abd2cd9b53618b728a92973141e4dc11acc2e",
+    "signature": "68816186485746"
   },
   "openai-env": {
-    "samples": 365040,
-    "sha256": "434e7575cd874ba821bb75d48996be4db4cabbf9c4116d525b592689b5529fc0",
-    "signature": "d5c097b9c46318"
+    "samples": 299520,
+    "sha256": "abb45a6ae2db08cdedcb1719fb1b17499c385dfa8a2b9f2244604d65db9b98b6",
+    "signature": "bf7baa4e46aaa5"
   },
   "openai-img": {
-    "samples": 273840,
-    "sha256": "80020302d4620c0cc98abfd5003a1f1ff77cb94dd4e92c32a5ee817b08335c4f",
-    "signature": "b532efb87d35ca"
+    "samples": 206160,
+    "sha256": "d1385318e8f2c48865a966998aa76a866f09c70813892e6d7e2bd18bdf7351b1",
+    "signature": "caa8cfb5d9a02e"
   },
   "openai-key": {
-    "samples": 343680,
-    "sha256": "5728b53eeb1f389edc961ccae728a5b23f39b570a337c6511a45a530ace638b1",
-    "signature": "e4e164cb3f490e"
+    "samples": 265440,
+    "sha256": "0e9393ff81409eacc88ad54bd125769c09098d4d2b1e97eb28a9b997b5c0ddd1",
+    "signature": "4bf5c747266224"
   },
   "openai-model": {
-    "samples": 379440,
-    "sha256": "c4917b1c5701fddde437f54f6e9344951694cea872712de221276e55b8ebe563",
-    "signature": "795a8bdf89a51b"
+    "samples": 279600,
+    "sha256": "c0e4420c504d87ecd04533c1b2a0fd4e6da7a641848508a9ae8c7dd023bafc96",
+    "signature": "49598a2985f590"
   },
   "openai-name": {
-    "samples": 402960,
-    "sha256": "9c1168e14b14d2a7af11fe1a71adb7b12bb7775bd47b142dabad4b546e8f1cb1",
-    "signature": "ca3f2c31081507"
+    "samples": 293280,
+    "sha256": "4c4894f94b22d8412e8fbc33280b637ea356ccf0b5d8288853a0d3a2e8e7b3db",
+    "signature": "08f255e37d392b"
   },
   "openai-new": {
-    "samples": 212160,
-    "sha256": "f87da9b66c1bfdb2eaa4e52661676265a2a567f34fd4c14b2fdb6a53a7992acd",
-    "signature": "f9bd8ce722cda7"
+    "samples": 170160,
+    "sha256": "4701206759e1db19ca3dc7c4198c94c7d17dfac2e828cbce95a2b6b245a780e5",
+    "signature": "94675a7d903ffa"
   },
   "openai-save": {
-    "samples": 294720,
-    "sha256": "59741d4e03a401a88026d34493133dabcbb707af3e6606e646c664b7da11bd65",
-    "signature": "12111263bb133f"
+    "samples": 222720,
+    "sha256": "9489916d1483d4759b7000771e48bca4717d3d060f31b3cd6ca73c7c0a6b61c4",
+    "signature": "c539226d965614"
   },
   "openai-secret": {
-    "samples": 268800,
-    "sha256": "6ea09a9d0217673cf72a47339f7c936c1d29ab2afb369ebbb4793aba1f9e7fb7",
-    "signature": "224b69cd1414a0"
+    "samples": 206880,
+    "sha256": "6d667c228b87733e3fbaccc1dd55a107dea51b103ed6dd48b1d28634358f9b66",
+    "signature": "086fae226cc4ca"
   },
   "openai-store": {
-    "samples": 253200,
-    "sha256": "ac0239817eeadafabd9c2401c554c93e49b89cda92f3844a45ea1adb65e53e5e",
-    "signature": "73dd874a7f53d0"
+    "samples": 189840,
+    "sha256": "010b43e4a5dd73a584baae9bb7656308ca6390c45eb66d329b4e08810e07404c",
+    "signature": "9d926475b643d5"
   },
   "openai-url": {
-    "samples": 342240,
-    "sha256": "b83258ced5db967e237366c83d9a55a51621177b9acb5e3a10225118cf2acfe9",
-    "signature": "61e7415c78f9ca"
+    "samples": 285360,
+    "sha256": "ed0e8804413a9fac5f23c803dace76b4207c88dd777889648a622c01da56d91a",
+    "signature": "37432eb5241bad"
   },
   "openai-use": {
-    "samples": 315360,
-    "sha256": "38f80fc0e7fca8563ff13600787ebc4001a2b9ad1b3eb1953fbae592f718884c",
-    "signature": "0cdef55fa75332"
+    "samples": 246480,
+    "sha256": "03164b5daca4fbdb5bc1f606a394823cb307f2a050a14669726c62f0a49a9954",
+    "signature": "062b135be20aa0"
   },
   "qwen-access": {
-    "samples": 423360,
-    "sha256": "a2357f6356a0ad39f5411044179106a1b3bc2c51a823b442b25561103e7b2aa1",
-    "signature": "caf760bafb66f0"
+    "samples": 339360,
+    "sha256": "c8bf1773bb25f76791221624dd30a7d5f36790035086f260310679d04909a6ca",
+    "signature": "ec9bf1a49b8aec"
   },
   "qwen-card": {
-    "samples": 390720,
-    "sha256": "6070415d2caeaa078033ce0734093598e2f7d41ccb3e4d64cd42cf81092fb158",
-    "signature": "8396a7d795a9aa"
+    "samples": 312480,
+    "sha256": "0060a1a4beee67ad02f734f3c31bfcca417506a34a5ad1956770809185535b48",
+    "signature": "8d35aef42ce71a"
   },
   "qwen-channel": {
-    "samples": 379440,
-    "sha256": "4a20ac98b7598bfd38225e3777d17bd9dc3f444faed0e03091913bbf43a8905d",
-    "signature": "0266af863239bc"
+    "samples": 293040,
+    "sha256": "6cc7532d3db521d2a195e9f9fef6ce75b4bcf1c8858f5f28f486da6f4b4582c3",
+    "signature": "bc9e7f2a808ab5"
   },
   "qwen-deployed": {
-    "samples": 325920,
-    "sha256": "edce98bcd9932f2ac9d13d70a173af74ee72f9bcfc0a436cfa275c7f5c910b2b",
-    "signature": "88b075b72d02e2"
+    "samples": 246000,
+    "sha256": "d94e2d3eb1554acfbc527af930d2fcc59d552c4ee86f0b1449d1894755e2e76f",
+    "signature": "f6ce446a484b4d"
   },
   "qwen-done": {
-    "samples": 256560,
-    "sha256": "f67622439443bd09e4cf97f29229de689f94e476a62a5c1ca19bfc616d5d0051",
-    "signature": "d340e91d731b41"
+    "samples": 213600,
+    "sha256": "280d97ed630d2e2dec6a3ae4499015526b08c7a39b929b260b3ac942f54ecf6d",
+    "signature": "412f06884ff1bb"
   },
   "qwencloud-card": {
-    "samples": 315600,
-    "sha256": "72e8746ae4d8c09d59543bc7912dcf23f6b40b9376d154d98c495470b1c67080",
-    "signature": "a218500e937445"
+    "samples": 250800,
+    "sha256": "62bce375c1642a97f8c802e7adcaf4e8b713735c48c7ed09093f9c81500d883b",
+    "signature": "f07b34b7b6cb70"
   },
   "qwencloud-channel": {
-    "samples": 406080,
-    "sha256": "c59be7d0ef730e4e2ef582e79516963c9715b997c00353f8f49482393b7c52ad",
-    "signature": "e7aa47a912e3a6"
+    "samples": 347520,
+    "sha256": "8dcff1d54bef6f8fa28ca6b3b39888f4d3f57fb3c2bf843219adcc685f54728c",
+    "signature": "d8623c37f06c27"
   },
   "qwencloud-deployed": {
-    "samples": 382080,
-    "sha256": "2d93c81c00b4bfb133b9f9290fad5337202b55adb9b7ce33218a69492c40ad99",
-    "signature": "743de41cc2065a"
+    "samples": 312960,
+    "sha256": "39d961bce7424cfa8de7390e6b10d0f0ffc647d38ac0077e0bd686b743e47b6d",
+    "signature": "fba7ef4e843e77"
   },
   "relay-card": {
-    "samples": 381360,
-    "sha256": "4f41515d15268f1a8f19454fab0bc5574923d986cfea564fe92f3c78733bc6f1",
-    "signature": "fc68a93547b8d6"
+    "samples": 296400,
+    "sha256": "6825e045fc42cc10895564f3bf35d03d950bc8eb0a1b07284d0355f57342a84f",
+    "signature": "295a00eced2bbe"
   },
   "relay-channel": {
-    "samples": 402000,
-    "sha256": "beca08e8c684d285ed56b5c33f271e6ff2ce2ac87ea973cbf6011452d916705f",
-    "signature": "79788e5a914371"
+    "samples": 306480,
+    "sha256": "8274fc22cd607e2c1fc50d55e6975c14754e4bdac8d1f925b89ec8bd63c3bb68",
+    "signature": "8e4748529ea6e9"
   },
   "relay-deployed": {
-    "samples": 332640,
-    "sha256": "d84e3a364580c3773a627d1bc41821682d7a5b7627b0437b627816483e24dd69",
-    "signature": "3d01419e132dfe"
+    "samples": 252720,
+    "sha256": "90357cfc0915964451d082316692f78a36463756a6f47807097df079024fcd88",
+    "signature": "a9197c23e7db02"
   },
   "relay-done": {
-    "samples": 409920,
-    "sha256": "4ac5be63820da8214bc142c49d81706d0cd3fe63c1bcdead4a692fc325792da8",
-    "signature": "09fd55ac8ba0f1"
+    "samples": 313920,
+    "sha256": "bf41c02508decbff4f57d9635d830ebdde2807f216ff42d2e1a2db3702ebc01a",
+    "signature": "849564d5bbb8ee"
   },
   "relay-types": {
-    "samples": 283200,
-    "sha256": "51612db7f53c5e23be15e6c61196edb3a970555802c5555d5f24e08291d29c0f",
-    "signature": "3d95a7f6dba8fa"
+    "samples": 223440,
+    "sha256": "074ad332af1b637f4c72bdd04c8eebf70b87b4b14a26297c83d36d8c77f36773",
+    "signature": "3a3260d75b2339"
   },
   "scripts-desk": {
-    "samples": 295200,
-    "sha256": "5291b848c7693064cd11864c7522dadfedc38d05869f51f48ddab0b84c9e5d70",
-    "signature": "82a2df5d8c392c"
+    "samples": 223200,
+    "sha256": "1b3a8c8662b10413529dba8c425111724343b84110d0217e6d5d0191e3fc7bd9",
+    "signature": "21d1c9645c3013"
   },
   "scripts-folder": {
-    "samples": 294480,
-    "sha256": "711955f95857f603dea022f4edf02b89b64cc8e2fae6af466c944d10e78ad1c0",
-    "signature": "90e3d1781c44a0"
+    "samples": 221280,
+    "sha256": "916ea6404ec53f18400eeda6ffdb79be066dd4cd46dea2f9f980e45fcdb15bba",
+    "signature": "682d9f6d2a8bd5"
   },
   "scripts-path": {
-    "samples": 324960,
-    "sha256": "b26db48c5c01a54723e93cf39ebdaca044d75b4c653f553820fb950a949a2d2e",
-    "signature": "0a9be277031f82"
+    "samples": 240480,
+    "sha256": "6b02e7a17abb72ff6668d1652a016f9cd6454c8403b52a6bea00efa752913a3e",
+    "signature": "8cfdf760e4a138"
   },
   "scripts-pathsh": {
-    "samples": 438720,
-    "sha256": "8bc74f3141d9eb628f758b467808ba43548cadf8172414c9e3989ef81dabd225",
-    "signature": "d4dce01677ca75"
+    "samples": 323760,
+    "sha256": "bc293e963cc0699f2d19b1d96abe009ae8faa747a3f63f5bc5a9e26c4043f896",
+    "signature": "ca9fcfcd65d4ef"
   },
   "scripts-pathwin": {
-    "samples": 379440,
-    "sha256": "184e163028b2cc0db6f550200eac0648eb90e39528c8f46f80f6dea36c921263",
-    "signature": "465a385902cb79"
+    "samples": 307200,
+    "sha256": "78ff05475ed0a7935d91e6f1d77ffb9f1b436a015770a0539f7870078a860da4",
+    "signature": "fc354f33559233"
   },
   "scripts-release": {
-    "samples": 315120,
-    "sha256": "dd60855a1fac4bc38f1419fa92a7812a038194ceb7245f24dcf287617bdc0a95",
-    "signature": "44c53eadd34f3a"
+    "samples": 231840,
+    "sha256": "6e031ab9765ef18cc43e8b032e7ace98dd0689e59b85e0a6dfa333f0b1a0e847",
+    "signature": "17c4304880243a"
   },
   "scripts-unix": {
-    "samples": 227280,
-    "sha256": "841552fbd5b4df2887fdd7178f4a272133361d1d0c2796a6d2481c62bf335ef2",
-    "signature": "3e7bed66c40026"
+    "samples": 249840,
+    "sha256": "58c7d9be7e565e5b18a87620d4486a4e38c138cb6996594a11e900ee4f1c580a",
+    "signature": "630f951de2fe2f"
   },
   "scripts-win": {
-    "samples": 205440,
-    "sha256": "01073c76a82e16968b1d4862dbd15f9aa97709d1742d1afe4d86a9daff0b0863",
-    "signature": "8e37fcbfcf3559"
+    "samples": 170400,
+    "sha256": "f38cdbe1100071d66682116af65ef83ef467a09b692cf912926518b2e355bc26",
+    "signature": "96b6f66e2f00ee"
   },
   "skill-check": {
-    "samples": 219360,
-    "sha256": "cfc0827ecc8b4d30dace35bfb4df6da70355651a6a8ed63e5d2a0dad7464e3b7",
-    "signature": "be1becc45b4784"
+    "samples": 168240,
+    "sha256": "fbf5785aecc58018a69afb2de5ae6aa5d3c4d48414617e624be558822e8f3eb0",
+    "signature": "ec7c2ab6d246c5"
   },
   "skill-copy": {
-    "samples": 306480,
-    "sha256": "8a04189439b5e3ec6804192dd081e3598c520944381ea47aae5ca9dc5d2a2f7e",
-    "signature": "c9174d06e32656"
+    "samples": 232560,
+    "sha256": "fe3f036da80308e2031cbd7211c88f2d4b8236493139db2d812cff9ab968e163",
+    "signature": "6abc766edf195f"
   },
   "skill-course": {
-    "samples": 375360,
-    "sha256": "2225c751a12c61dda1bbe2a1292ab373f57c3be06407dd9bd18d68ef9cf3d386",
-    "signature": "d3afa49b1e54c4"
+    "samples": 295200,
+    "sha256": "3b8838b8c17a46791b2741552cdc92fc31838c2bd218649fa97d7f6f266f4d3f",
+    "signature": "48dd953fb1bd9d"
   },
   "skill-first": {
-    "samples": 241920,
-    "sha256": "d0543ace7504972f8d40f9c2c6614dc5745bc920856570ed16c256d4fd2991fd",
-    "signature": "0e3780594bb7cd"
+    "samples": 194160,
+    "sha256": "c2733ff59ba710bbe3a10e75dc62279228b949fae742fea283e4c7c7262b6eeb",
+    "signature": "3882a62cb00d93"
   },
   "skill-paste": {
-    "samples": 219360,
-    "sha256": "2a7ecc27941d2e1782f2d9d600483e8e6b0ad5a9c82fa17c88356668b6e1a37b",
-    "signature": "e7c26167bc6efc"
+    "samples": 116640,
+    "sha256": "c6948e4b93f9138524250ea10bdd7770d1ab1c622683487633036ae1a33ec32f",
+    "signature": "724d35a3584ec2"
   },
   "skill-self": {
-    "samples": 212160,
-    "sha256": "ea685fd5594eaf174460c93643846f02bb7d7b14ec82601b3b049d423661e0de",
-    "signature": "cf6063220d0043"
+    "samples": 145440,
+    "sha256": "be10eac7918b7a7c9c442020fbe39676ed4e90090c26568366d66d901ecb20ea",
+    "signature": "216304be740336"
   },
   "skill-skill": {
-    "samples": 421680,
-    "sha256": "ce8d07b6741cbe054c119c2df822262ecf4c9e0f7231b14d5302d7dd5d7cc2d5",
-    "signature": "7fe82a05490c21"
+    "samples": 263280,
+    "sha256": "8a458216dd8588aed6541aee6bce471ee9fa8e60a26edbc882328c3fcde132b6",
+    "signature": "e433433753f8cb"
   },
   "skill-teach": {
-    "samples": 335520,
-    "sha256": "36e07488395c6544870c66c25c4c868c6b8ab42b480bdd4a8ad333a4a89ca7d6",
-    "signature": "e4053165b6fcb5"
+    "samples": 241200,
+    "sha256": "1de60bc4d826e83c78c0d73b62fac81a7982c51185eed94980d09851e635ca59",
+    "signature": "eb0ed28dddbc4b"
   },
   "skill-title": {
-    "samples": 249840,
-    "sha256": "dbcb85e729c84e852e7f0224b5b3c0b2c0eb2e5731c2a22dd3ddeaead8a64475",
-    "signature": "f13aacb2746d64"
+    "samples": 204720,
+    "sha256": "625592df6510d0112cea8a12be04064da5cba878c8fa76161b79cbd0c18ed64e",
+    "signature": "863710094a62e3"
   },
   "token-card": {
-    "samples": 352560,
-    "sha256": "4893325b7889bffb52006151a639db166f9863bf87929169907e0e6d4969d9ac",
-    "signature": "5bff85416e95ab"
+    "samples": 290160,
+    "sha256": "1cbad04401d7dea45a5d04b7bdf5906ec0ff4ad99797f8647d8345dd33ccd537",
+    "signature": "0cec07c5879593"
   },
   "token-channel": {
-    "samples": 282240,
-    "sha256": "958a3669676474a3b9ca72d1671912eac03050a0973345fcfd24d5fd4493103b",
-    "signature": "312276c195d1cc"
+    "samples": 220320,
+    "sha256": "3f3f3e42eae243b288e5177e58f1107b600ab36e06c51e4f7787b6c848b4469d",
+    "signature": "aded0dfaec94ba"
   },
   "token-deployed": {
-    "samples": 336480,
-    "sha256": "3e4bce5a8a658db1d8810d3303089b90da90103a1aa558298a0082083b85b41b",
-    "signature": "e064c7cdef0dec"
+    "samples": 264000,
+    "sha256": "19cfa5222560d7bbc3f254ee597dbc79634b66282cb9ae6a6d40242a19c7b3df",
+    "signature": "17a094565b2afa"
   },
   "token-done": {
-    "samples": 342000,
-    "sha256": "6700db0338b7453115f58085bfca88a2c2916e2672f27f403e8fe8bde3137b36",
-    "signature": "ec2eb3a198a62f"
+    "samples": 259200,
+    "sha256": "387aa415bdd88f0b9c75df0fad800dc68f712f92690eaf6dd05ceecd75e8e85d",
+    "signature": "5233a635c4f316"
   }
 }

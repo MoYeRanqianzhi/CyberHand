@@ -19,7 +19,7 @@ from scipy.signal import resample_poly
 import skia as sk
 
 import art
-from course import ASSETS, BUILD, LANG, RELEASE, ROUTES, signature
+from course import ASSETS, BUILD, LANG, RELEASE, ROUTES, signature, spoken
 from export import BASE, subtitles
 from film import draw, groups, index
 from guidebook import GO_KEY, LOCAL_ID
@@ -86,6 +86,46 @@ def native():
     print("Native surfaces",len(frames),"and 181 cursor frames verified.",flush=True)
 
 
+def delivery(cue, wav):
+    """Keep reading aids out of public text and check each audible keystroke.
+
+    VITS can collapse two H sounds into one. A correct transcript and file
+    duration alone do not catch that. Require one timed, audible onset for
+    every separately recorded letter in the three command demonstrations.
+    The markers use the trimmed master, before any chapter pre-roll.
+    """
+    row,lang=cue.row,cue.lang
+    name=row["id"]
+    text=spoken(row,lang)
+    require("|" not in row[lang] and "赛博憨豆" not in row[lang], "Reading aid in caption: "+name)
+    if cue.zh:
+        require(row[lang].count("CyberHand")==text.count("赛博憨豆"),
+                "Check Chinese brand pronunciation: "+name)
+    expected={
+        "npm-components":"chhchh" if cue.zh else "chchh",
+        "check-start":"chh",
+        "check-tray":"chh",
+    }.get(name)
+    if expected is None:
+        require("|" not in text and "letters_"+lang not in row, "Unmarked spelling: "+name)
+        return
+    parts=[s.strip() for s in text.split("|")]
+    letters="".join(s[0].lower() for s in parts if s in ("C.","H."))
+    marks=row.get("letters_"+lang,[])
+    require(all(parts) and letters==expected and len(marks)==len(expected),
+            "Spelling and key marks disagree: "+name)
+    require(all(b-a>=.21 for a,b in zip(marks,marks[1:])), "Letter timings overlap: "+name)
+    for letter,sec in zip(expected,marks,strict=True):
+        pos=round(sec*RATE)
+        require(0<=pos<len(wav)-round(.145*RATE), "Letter outside take: "+name)
+        # Use a relative energy floor so a replacement voice can be softer.
+        # Check the consonant and the vowel together, never just one peak.
+        onset=wav[pos:pos+round(.145*RATE)]
+        require(np.std(onset)>.13*np.std(wav), f"Silent {letter} at {sec}s in {name}")
+    require(cue.letters[-1]+.24<cue.subs[0][1] or name!="check-start",
+            "Subtitle cuts through the last h: "+name)
+
+
 def sources(cues):
     lang = cues[0].lang
     state = manifest(lang)
@@ -106,6 +146,7 @@ def sources(cues):
         require(len(wav)==item["samples"] and np.isfinite(wav).all() and np.std(wav)>.002,
                 "Check audio: "+name)
         require(cue.lead+len(wav)/RATE < cue.duration, "No margin after speech: "+name)
+        delivery(cue,wav)
         for a,b,text in cue.subs:
             require(cue.start+a>=last-.0001 and .72<=b-a and b<cue.duration, "Caption timing: "+name)
             require(art.width(text,42 if cue.zh else 41,560)<1681., "Long caption: "+name)
@@ -142,10 +183,12 @@ def materials(folder,cues):
         for _,line in chapter["cues"]:
             require(line in script, "Missing transcript line: "+line)
     if lang=="zh":
-        from course import spoken
         reading=(folder/(prefix+"-tts.md")).read_text(encoding="utf-8")
         for c in cues:
-            require(spoken(c.row,lang) in reading,"Missing TTS copy: "+c.row["id"])
+            block=f"### {c.row['id']}\n\n{spoken(c.row,lang).strip()}\n"
+            require(block in reading,"Missing TTS copy: "+c.row["id"])
+        require(all("赛博憨豆" not in text for text in (script,notes,json.dumps(public,ensure_ascii=False))),
+                "Phonetic spelling belongs only in the TTS script")
     with Image.open(folder/(prefix+".jpg")) as poster:
         require(poster.width>=1280 and poster.height*16==poster.width*9,"Wrong poster size")
         poster.verify()

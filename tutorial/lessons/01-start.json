@@ -7,15 +7,16 @@
       {
         "id": "skill-title",
         "shot": "open:title",
-        "zh": "这节课，我们把 CyberHand 装好，直到它回你第一条消息。",
-        "say": "这节课，我们把赛博汉德装好，直到它回你第一条消息。",
-        "en": "Welcome to CyberHand. We will install the app and get a reply.",
-        "voice_en": "Welcome to Cyber Hand. We will install the app and get a reply.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 50,
-        "rate_en": 1.11,
-        "min": 6.1
+        "zh": "大家好，今天我们来安装 CyberHand，再让它回一条消息。",
+        "say": "大家好，今天我们来安装赛博憨豆，再让它回一条消息。 ",
+        "en": "Welcome to CyberHand. Let us install the app and get a reply.",
+        "voice_en": "Welcome to Cyber Hand. Let us install the app and get a reply.",
+        "take_zh": 723,
+        "rate_zh": 0.847,
+        "take_en": 703,
+        "rate_en": 0.99,
+        "min": 4.1,
+        "lead": 0.24
       },
       {
         "id": "skill-first",
@@ -25,9 +26,9 @@
         "en": "Do you have an agent that can read a website and run commands on this computer?",
         "voice_en": "Do you have an agent that can read a website and run commands on this computer?",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 32,
-        "rate_en": 1.16
+        "rate_zh": 0.855,
+        "take_en": 256,
+        "rate_en": 1.02
       },
       {
         "id": "skill-copy",
@@ -37,9 +38,9 @@
         "en": "Here’s the shortcut. Open the project page and find the section on installing with an agent.",
         "voice_en": "Here’s the shortcut. Open the project page and find the section on installing with an agent.",
         "take_zh": 20,
-        "rate_zh": 1.115,
+        "rate_zh": 0.815,
         "take_en": 4,
-        "rate_en": 1.145,
+        "rate_en": 1.0,
         "sub_en": [
           "Here’s the shortcut. Open the project page",
           "and find the section on installing with an agent."
@@ -48,62 +49,63 @@
       {
         "id": "skill-paste",
         "shot": "open:paste",
-        "zh": "复制这一整句，连同里面的链接，一起发给它。",
-        "say": "复制这一整句，连同里面的链接，一起发给它。",
+        "zh": "把这段话和里面的链接一起发给它。",
+        "say": "把这段话和里面的链接一起发给它。",
         "en": "Copy all the text, including the link. Send it to your agent.",
         "voice_en": "Copy all the text, including the link. Send it to your agent.",
-        "take_zh": 20,
-        "rate_zh": 1.115,
-        "take_en": 2,
-        "rate_en": 1.16
+        "take_zh": 702,
+        "rate_zh": 0.821,
+        "take_en": 254,
+        "rate_en": 0.98
       },
       {
         "id": "skill-check",
         "shot": "open:verify",
         "zh": "让它装好两个程序，再把两条版本号都列出来。",
-        "say": "让它装好两个程序，再把两条版本号都列出来。 ",
-        "en": "Have your agent install both programs. Ask for both version numbers.",
-        "voice_en": "Have your agent install both programs.   Ask for both version numbers.",
-        "take_zh": 24,
-        "rate_zh": 1.19,
-        "take_en": 53,
-        "rate_en": 1.2
+        "say": "让它装好两个程序，再把两条版本号都列出来。",
+        "en": "Ask for both programs. Then check that you have two version numbers.",
+        "voice_en": "Ask for both programs.   Then check that you have two version numbers.",
+        "take_zh": 256,
+        "rate_zh": 0.88,
+        "take_en": 714,
+        "rate_en": 1.015,
+        "min": 4.63
       },
       {
         "id": "skill-skill",
         "shot": "open:skill",
-        "zh": "这个链接里有一份安装 Skill。怎么装，怎么检查，遇到问题怎么修，里面都写清楚了。",
-        "say": "这个链接里，有一份安装 skill。怎么装，怎么检查。遇到问题怎么修，里面都写清楚了。",
+        "zh": "链接里就是安装 Skill。怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。",
+        "say": "链接里就是安装 Skill。怎么安装，怎么检查，遇到问题怎么解决，里面都写好了。",
         "en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems.",
-        "voice_en": "The link opens a skill.   It explains how to install the tools, check the result, and fix common problems.",
-        "take_zh": 51,
-        "rate_zh": 1.155,
-        "take_en": 5,
-        "rate_en": 1.12
+        "voice_en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems.",
+        "take_zh": 701,
+        "rate_zh": 0.794,
+        "take_en": 257,
+        "rate_en": 1.04
       },
       {
         "id": "skill-teach",
         "shot": "open:tutor",
-        "zh": "其实，Skill 就是最好的教程。让助手照着它，一步一步教你就行。",
-        "say": "其实。Skill。就是最好的教程。让助手照着它。一步一步教你就行。",
+        "zh": "Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
+        "say": "skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
         "en": "The skill itself is the best tutorial. Ask your agent to walk you through it.",
-        "voice_en": "The skill itself is the best tutorial. Ask your agent to walk you through it.",
-        "take_zh": 54,
-        "rate_zh": 1.13,
-        "take_en": 2,
-        "rate_en": 1.16
+        "voice_en": "The skill itself is the best tutorial.   Ask your agent to walk you through it.",
+        "take_zh": 706,
+        "rate_zh": 0.949,
+        "take_en": 256,
+        "rate_en": 1.02
       },
       {
         "id": "skill-self",
         "shot": "open:learn",
-        "zh": "等 CyberHand 配好了，也可以直接让它教你怎么用。",
-        "say": "等赛博汉德配好了，也可以直接让它教你怎么用。",
+        "zh": "等 CyberHand 配好了，你也可以直接让它教你。",
+        "say": "等赛博憨豆配好了，你也可以直接让它教你。",
         "en": "Once CyberHand is set up, you can ask it to teach you, too.",
         "voice_en": "Once cyber hand is set up, you can ask it to teach you, too.",
-        "take_zh": 23,
-        "rate_zh": 1.14,
+        "take_zh": 702,
+        "rate_zh": 0.821,
         "take_en": 4,
-        "rate_en": 1.145
+        "rate_en": 0.965
       },
       {
         "id": "skill-course",
@@ -113,9 +115,9 @@
         "en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings.",
         "voice_en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings.",
         "take_zh": 23,
-        "rate_zh": 1.14,
-        "take_en": 2,
-        "rate_en": 1.16
+        "rate_zh": 0.86,
+        "take_en": 254,
+        "rate_en": 0.98
       }
     ]
   }
