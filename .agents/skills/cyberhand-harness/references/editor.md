@@ -63,7 +63,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | --- | --- |
 | `/unsent` | Restore a correction that could not load or was interrupted during loading. Return to its original conversation and recording model. Recovery copies exist in memory only until exit |
 | `/help`, `/status` | List commands or check the task, model and pin |
-| `/model`, `/effort` | Choose with Enter to save or S for this process. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
+| `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
 | `/rename New title` | Set a one-line title of up to 80 characters, even during a task |

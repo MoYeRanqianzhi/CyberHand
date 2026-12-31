@@ -843,6 +843,31 @@ impl Panel {
         self.rows.get(self.selected)
     }
 
+    /// Replace a live tray page by action identity. A tooltip-only
+    /// update must leave scrolling and an in-flight press untouched.
+    /// When the rows really change, never transfer an old press to a
+    /// new target, even if the row label and screen location coincide.
+    pub fn refresh_tray(&mut self, title: &str, rows: Vec<Item>) -> bool {
+        if self.title == title && self.rows == rows {
+            return false;
+        }
+        let mut next = Self::choices(title, rows);
+        if let Some(item) = self.selected_item()
+            && (item.checked != Some(true) || self.navigated)
+            && let Some(index) = next.rows.iter().position(|candidate| {
+                (item.command.is_some() && item.command == candidate.command)
+                    || (item.group.is_some() && item.group == candidate.group)
+            })
+        {
+            next.selected = index;
+            next.navigated = self.navigated;
+            next.center_selection();
+        }
+        next.popup = self.popup.take();
+        *self = next;
+        true
+    }
+
     // Mapping a new popup can synthesize motion at a stationary cursor.
     // Preserve the checked row or keyboard selection across remapping,
     // but still accept a click without first requiring a physical move.

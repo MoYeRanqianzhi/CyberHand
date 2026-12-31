@@ -272,13 +272,24 @@ pub enum Command {
     Cancel,
 }
 
-#[derive(Clone, Default)]
+// A tray heading has no executable command. Its label includes live
+// values and other rows may appear above it during a task, so neither
+// the label nor the row number identifies an open submenu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrayGroup {
+    Models,
+    Efforts,
+    Conversations,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Item {
     pub label: String,
     pub hint: String,
     pub checked: Option<bool>,
     pub command: Option<Command>,
     pub children: Vec<Item>,
+    pub group: Option<TrayGroup>,
 }
 
 impl Item {
@@ -1464,6 +1475,7 @@ impl Controls {
         let mut items = vec![
             Item::new(self.tr("打开输入框", "Show input"), Show),
             Item {
+                group: Some(TrayGroup::Models),
                 label: format!(
                     "{}    {}",
                     self.tr("主模型", "Model"),
@@ -1473,6 +1485,7 @@ impl Controls {
                 ..Item::default()
             },
             Item {
+                group: Some(TrayGroup::Efforts),
                 label: format!(
                     "{}    {}",
                     self.tr("思考强度", "Effort"),
@@ -1502,6 +1515,7 @@ impl Controls {
         }
         conversations.push(Item::new(self.tr("查看当前状态", "Show status"), Status));
         items.push(Item {
+            group: Some(TrayGroup::Conversations),
             label: self.tr("会话", "Conversations").into(),
             children: conversations,
             ..Item::default()

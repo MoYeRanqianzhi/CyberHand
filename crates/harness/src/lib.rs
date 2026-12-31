@@ -1557,6 +1557,9 @@ impl App {
         if let Some(tray) = &mut self.tray {
             tray.update(&menu);
         }
+        if let Some(popup) = &mut self.menu {
+            popup.sync(menu, &self.controls);
+        }
     }
 
     fn show(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -3756,6 +3759,22 @@ impl ApplicationHandler<Event> for App {
                 let result = self.finish_paste(events, id, result);
                 self.check(events, result);
                 None
+            }
+            // The desktop panel can already have posted this click
+            // before a newer catalog replaced the menu. Reopen the
+            // matching picker instead of attempting an unrelated write.
+            Event::Invoke(Command::Apply(Setting::Effort(id, level), _))
+                if id != self.controls.selected
+                    || level
+                        .as_ref()
+                        .is_some_and(|v| !self.controls.effort_levels().contains(v)) =>
+            {
+                Some(Command::Efforts)
+            }
+            Event::Invoke(Command::Apply(Setting::Model(id), _))
+                if !self.controls.profile_ids().contains(&id.as_str()) =>
+            {
+                Some(Command::Models)
             }
             Event::Invoke(cmd) => Some(cmd),
             Event::Shortcut(key, time) => {

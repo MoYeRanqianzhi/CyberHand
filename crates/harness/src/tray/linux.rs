@@ -195,19 +195,45 @@ fn serve(
             }
             let menu = latest.lock().unwrap().take();
             if let Some(menu) = menu {
-                revision += 1;
-                current = Some(Layout::new(menu, revision, &mut next_id));
-                if revision == 1 {
+                // Updating a tooltip must not invalidate the desktop
+                // panel's open menu. Some panels send the click with
+                // the previous ID even after processing LayoutUpdated.
+                let changed = current.as_ref().is_none_or(|layout| !layout.matches(&menu));
+                let first = current.is_none();
+                let title = current
+                    .as_ref()
+                    .is_none_or(|layout| layout.title != menu.title);
+                let icon = current
+                    .as_ref()
+                    .is_none_or(|layout| layout.state != (menu.task, menu.waiting));
+                if changed {
+                    revision += 1;
+                    current = Some(Layout::new(menu, revision, &mut next_id));
+                } else if let Some(layout) = &mut current {
+                    layout.title = menu.title;
+                    if icon {
+                        layout.state = (menu.task, menu.waiting);
+                        layout.icon = Layout::icon(menu.task, menu.waiting);
+                    }
+                }
+                if first {
                     register();
                 } else {
-                    for signal in ["NewIcon", "NewToolTip", "NewTitle"] {
-                        let _ = bus.send(Message::new_signal(ITEM, SNI, signal).unwrap());
+                    if icon {
+                        let _ = bus.send(Message::new_signal(ITEM, SNI, "NewIcon").unwrap());
                     }
-                    let _ = bus.send(
-                        Message::new_signal(PATH, MENU, "LayoutUpdated")
-                            .unwrap()
-                            .append2(revision, 0i32),
-                    );
+                    if title {
+                        for signal in ["NewToolTip", "NewTitle"] {
+                            let _ = bus.send(Message::new_signal(ITEM, SNI, signal).unwrap());
+                        }
+                    }
+                    if changed {
+                        let _ = bus.send(
+                            Message::new_signal(PATH, MENU, "LayoutUpdated")
+                                .unwrap()
+                                .append2(revision, 0i32),
+                        );
+                    }
                 }
             }
         }
@@ -226,19 +252,49 @@ fn value(v: impl RefArg + 'static) -> Value {
 
 struct Layout {
     title: String,
+    state: (crate::input::Task, bool),
     revision: u32,
     icon: Vec<u8>,
     entries: Vec<(i32, i32, Item)>,
 }
 
 impl Layout {
+    fn icon(task: crate::input::Task, waiting: bool) -> Vec<u8> {
+        pixels(task, waiting)
+            .into_iter()
+            .flat_map(|[r, g, b, a]| [a, r, g, b])
+            .collect()
+    }
+
+    // Match the flattened order used below. The parent has already
+    // donated its children to entries. Compare their real actions too:
+    // changing deployment can leave both effort labels identical.
+    fn matches(&self, menu: &Menu) -> bool {
+        let mut entries = self.entries.iter().skip(1);
+        for parent in &menu.items {
+            for child in &parent.children {
+                if !matches!(entries.next(), Some((_, id, entry)) if *id != 0 && entry == child) {
+                    return false;
+                }
+            }
+            let Some((_, 0, entry)) = entries.next() else {
+                return false;
+            };
+            if parent.label != entry.label
+                || parent.group != entry.group
+                || parent.command != entry.command
+                || parent.checked != entry.checked
+            {
+                return false;
+            }
+        }
+        entries.next().is_none()
+    }
+
     fn new(menu: Menu, revision: u32, next: &mut i32) -> Self {
         // Never reuse an id for a different action. A click from a stale
         // desktop panel must not activate a newly inserted menu item.
-        let icon = pixels(menu.task, menu.waiting)
-            .into_iter()
-            .flat_map(|[r, g, b, a]| [a, r, g, b])
-            .collect();
+        let icon = Self::icon(menu.task, menu.waiting);
         let mut entries = vec![(0, -1, Item::default())];
         for mut parent in menu.items {
             let id = *next;
@@ -251,6 +307,7 @@ impl Layout {
         }
         Self {
             title: menu.title,
+            state: (menu.task, menu.waiting),
             revision,
             icon,
             entries,
@@ -418,6 +475,11 @@ mod tests {
         let c = Controls::default();
         let mut next = 1;
         let old = Layout::new(c.menu(Task::Running, true), 1, &mut next);
+        let mut progress = c.menu(Task::Running, true);
+        progress.title.push_str("  Reading");
+        assert!(old.matches(&progress));
+        progress.items[0].command = Some(Command::Cancel);
+        assert!(!old.matches(&progress));
         let new = Layout::new(c.menu(Task::Stopped, false), 2, &mut next);
         let (_, _, children) = old.node(0, -1).unwrap();
         assert!(!children.is_empty());
