@@ -15,7 +15,8 @@ import skia as sk
 from course import ASSETS, LANG, LEXICON, RELEASE, ROOT, spoken
 from film import groups, index
 from art import paper, pens
-from notes import docs
+from guidebook import GO_KEY, PROJECT, REQUEST
+from notes import PROMPTS, docs
 from stage import hero
 from timeline import cut
 
@@ -41,6 +42,42 @@ def save(folder,name,value):
     target=folder/name
     target.write_text(value.rstrip()+"\n",encoding="utf-8",newline="\n")
     return target
+
+
+def description(lang, chapters):
+    """Give the publisher a ready-to-paste text with this edit's timing.
+
+    Refer to the same prompt and header as the player. Re-timing a single
+    line in one language also shifts its chapter markers automatically.
+    """
+    project = "https://" + PROJECT
+    if lang == "zh":
+        intro = [
+            "CyberHand 第一课｜从安装到收到第一条回复", "",
+            "已经有 AI 助手，就让它读安装 Skill 帮你装。想自己操作，选 npm 或官方脚本。",
+            "装好以后，跳到你用的模型平台。保存配置、设为主模型，再回到浮窗发一条消息。", "",
+            "项目首页  " + project, "",
+            "复制这句话发给已有的助手", REQUEST, "",
+            "在 CyberHand 浮窗里发送", PROMPTS["zh/hello"], "",
+            "使用 OpenCode Go 时，在「会话请求头」填 " + GO_KEY + "。只填名称。", "",
+            "章节",
+        ]
+        credit = "曼波配音由 AI 合成并剪辑，使用 KdaiP 的 BertVITS2pp。配音按 CC BY-NC-SA 4.0 共享。"
+    else:
+        intro = [
+            "CyberHand 01 | Install CyberHand and get your first reply", "",
+            "Ask an AI assistant to install CyberHand with the installation skill, or follow the npm or release script steps.",
+            "Jump to your provider, save your settings, select your main model and send a message from the floating window.", "",
+            "Project page  " + project + "/blob/main/README.en.md", "",
+            "Send this to your current assistant", REQUEST, "",
+            "Send this from CyberHand", PROMPTS["en/hello"], "",
+            "For OpenCode Go, enter " + GO_KEY + " in Session header. Enter the name alone.", "",
+            "Chapters",
+        ]
+        credit = "Edited AI-generated Manbo narration made with KdaiP’s BertVITS2pp. Narration shared under CC BY-NC-SA 4.0."
+    return "\n".join([*intro,*chapters,"",credit,
+                     "https://huggingface.co/KdaiP/BertVITS2pp_finetuned",
+                     "https://creativecommons.org/licenses/by-nc-sa/4.0/"])
 
 
 def subtitles(cues,vtt):
@@ -106,6 +143,7 @@ def write_notes(folder,cues,edition):
     save(folder,suffix+"-script.md","\n".join(talk))
     save(folder,suffix+"-guide.md","\n".join(aid))
     save(folder,suffix+"-chapters.txt","\n".join(lines))
+    save(folder,suffix+"-description.txt",description(lang,lines))
     save(folder,suffix+"-timing.json",json.dumps(flat,indent=2,ensure_ascii=False))
     if z:
         tts.extend(["## 读音词典",""])

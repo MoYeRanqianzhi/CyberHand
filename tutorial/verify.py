@@ -157,6 +157,17 @@ def materials(folder,cues):
             "/* FORMATS */" not in html,"Missing player code")
     require(json.dumps(packages,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c") in html,
             "Embedded chapters are stale")
+    # The companion notes and HD archive are staged independently of the
+    # upload masters. No page may advertise an unavailable resolution.
+    available = [h for h in (1080,2160) if all(
+        (folder/f"{BASE}-{key}-{h}p.mp4").is_file() for key in LANG)]
+    require("const formats = "+json.dumps(available)+"\n" in html,"Player lists the wrong videos")
+    timings = (folder/(prefix+"-chapters.txt")).read_text(encoding="utf-8")
+    description = folder/(prefix+"-description.txt")
+    if description.is_file():
+        copy = description.read_text(encoding="utf-8")
+        require(timings in copy and GO_KEY in copy and PROMPTS[lang+"/hello"] in copy,
+                "Check public description and chapter times")
     # The student bundle contains only public fields. Do not export paths
     # from the workbench or paste anything resembling a live API credential.
     for path in [*folder.glob(prefix+"*.md"),folder/"index.html",folder/"chapters.json"]:

@@ -75,7 +75,7 @@ section h1{margin:5px 0 9px;font-weight:745;font-size:clamp(26px,2.3vw,38px);lin
 details{margin:21px 0 0;border-top:1px solid #d2e0f3;padding:19px 0 0}
 summary{cursor:pointer;font-size:16px;font-weight:690;padding:3px 0}
 .talk{display:grid;margin-top:13px;gap:5px}
-.talk button{display:grid;grid-template-columns:64px 1fr;gap:4px;padding:10px;border-radius:10px;color:var(--ink);text-align:left}
+.talk button,.talk p{display:grid;grid-template-columns:64px 1fr;gap:4px;padding:10px;border-radius:10px;color:var(--ink);text-align:left;margin:0;overflow-wrap:anywhere}
 .talk button.current{background:#e3eeff}
 .talk time{font-variant-numeric:tabular-nums;color:var(--blue)}
 footer{border-top:1px solid #d2e0f3;color:var(--muted);margin:30px 0;padding-top:22px;font-size:14px}
@@ -90,6 +90,8 @@ footer a{font-weight:540}
  aside{grid-row:2;position:static;max-height:405px}
  nav{max-height:275px}
  #chapter{grid-row:3}
+ .handout aside{grid-row:1}
+ .handout #chapter{grid-row:2}
  .tools{margin:14px 0 4px}
  .logo small{display:none}
  .mobile{display:inline-flex}
@@ -120,7 +122,7 @@ footer a{font-weight:540}
 #play:hover{background:#103ead}
 .barline svg{width:20px;height:20px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .barline button:focus-visible{outline-offset:2px}
-#time{font-size:14px;color:#37517a;font-weight:570;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:.02em}
+#time{white-space:nowrap;font-size:14px;color:#37517a;font-weight:570;line-height:1;font-variant-numeric:tabular-nums;letter-spacing:.02em}
 .space{flex:1}
 #screen .rail{accent-color:var(--blue);margin:0;padding:0;border:none;border-radius:4px;height:18px;display:block;appearance:none;background:none;cursor:pointer;--done:0%}
 #screen .rail::-webkit-slider-runnable-track{background:linear-gradient(to right,#3566ea,#0b9bc9 var(--done),#d6e2f6 var(--done));height:5px;border-radius:4px}
@@ -137,6 +139,12 @@ footer a{font-weight:540}
 #screen:fullscreen #bar{flex:none;background:#f5f8ff}
 .tools{margin:13px 0 19px}
 @media(max-width:940px){.tools{margin-bottom:3px}}
+/* The video column is narrow just above the sidebar breakpoint. */
+@media(min-width:941px) and (max-width:1030px){
+ .barline{gap:6px}
+ #screen #volume{width:60px}
+ #bar{padding-inline:12px}
+}
 @media(max-width:690px){
  #screen{border-radius:15px}
  #bar{padding:4px 10px 8px}
@@ -148,6 +156,7 @@ footer a{font-weight:540}
  #controls select{font-size:12px;padding:5px 4px;max-width:79px}
 }
 @media(max-width:415px){#controls select{max-width:66px}#time{font-size:11px}.barline{gap:3px}}
+@media(max-width:370px){.barline{gap:2px}#bar{padding-inline:6px}#controls{gap:1px}}
 @media(max-width:350px){#time{display:none}}
 @media print{#screen{display:none}}
 </style>

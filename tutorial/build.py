@@ -42,18 +42,20 @@ def entries(folder, resolutions):
     return paths
 
 
-def archive(folder, cuts):
-    """Ship a portable 1080p set. Both 4K upload masters stay separate.
+def archive(folder, cuts, *, handout=False):
+    """Ship the HD set or the companion guide for streaming viewers.
 
-    The player is regenerated in the staging tree so that it advertises
-    only the HD files being shipped. Prefer hard links for large sources.
+    Generate the HTML inside an isolated directory so it references only
+    the files that travel with it. Neither package contains UHD masters
+    or the text intended for the publisher's video description.
     """
     BUILD.mkdir(parents=True,exist_ok=True)
-    target=folder/(BASE+"-offline.zip")
+    folder.mkdir(parents=True,exist_ok=True)
+    target=folder/(BASE+("-guides.zip" if handout else "-offline.zip"))
     temp=target.with_suffix(".partial.zip")
     with TemporaryDirectory(dir=BUILD) as room:
         room=Path(room)
-        for language in LANG:
+        for language in (() if handout else LANG):
             src=folder/name(language,1080)
             if not src.is_file():
                 raise FileNotFoundError(src)
@@ -65,7 +67,7 @@ def archive(folder, cuts):
         publish(room)
         for cues in cuts.values():
             materials(room,cues)
-        paths=entries(room,[1080])
+        paths=entries(room,[] if handout else [1080])
         with ZipFile(temp,"w",allowZip64=True) as z:
             for item in paths:
                 codec=ZIP_STORED if item.suffix in (".mp4",".jpg",".png") else ZIP_DEFLATED
@@ -95,8 +97,10 @@ def finish(folder,cuts,package=True):
     for cues in cuts.values():
         materials(folder,cues)
     files=entries(folder,resolutions)
+    files.extend(folder/f"{BASE}-{lang}-description.txt" for lang in LANG)
     if package:
         files.append(archive(folder,cuts))
+        files.append(archive(folder,cuts,handout=True))
     (folder/"SHA256SUMS").write_text(checksums(files),encoding="utf-8",newline="\n")
     print("Open",folder/"index.html","or",folder/"index-en.html",flush=True)
 
@@ -106,13 +110,19 @@ def main():
     parser.add_argument("--folder",type=Path,default=RELEASE)
     parser.add_argument("--gpu",action="store_true",help="Use Skia GL and NVIDIA AVC encoding")
     parser.add_argument("--with-4k",action="store_true",help="Also render the two UHD movies")
-    parser.add_argument("--no-zip",action="store_true",help="Skip the student download")
+    parser.add_argument("--no-zip",action="store_true",help="Skip the student downloads")
     parser.add_argument("--package-only",action="store_true",help="Use existing movies with matching cuts")
+    parser.add_argument("--guides-only",action="store_true",help="Only package notes, transcripts and subtitles")
     args=parser.parse_args()
+    if args.guides_only and (args.no_zip or args.package_only or args.with_4k or args.gpu):
+        parser.error("--guides-only needs no video or packaging options")
     native()
     cuts={lang:cut(lang,30) for lang in LANG}
     for cues in cuts.values():
         sources(cues)
+    if args.guides_only:
+        archive(args.folder,cuts,handout=True)
+        return
     if not args.package_only:
         for h in ([1080,2160] if args.with_4k else [1080]):
             for lang,cues in cuts.items():

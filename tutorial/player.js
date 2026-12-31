@@ -156,7 +156,14 @@ function fields(ch) {
   for (const [caption, value] of ch.fields) {
     const field = element("div", undefined, "field")
     const left = element("div")
-    const code = element("code", value)
+    const code = element("code")
+    // Keep path components legible in the phone layout. A wbr gives the
+    // browser a line break opportunity without adding a byte to Copy.
+    const parts = value.split(/(?<=\/)(?!\/)/)
+    for (const [i, part] of parts.entries()) {
+      if (i) code.append(element("wbr"))
+      code.append(part)
+    }
     left.append(element("span", caption), code)
     const btn = button(tr("复制", "Copy"), () => copy(code, btn))
     btn.setAttribute("aria-label", tr("复制", "Copy ") + caption)
@@ -194,7 +201,7 @@ function sync(t) {
     shortcuts(ch)
     line = -1
     lines = ch.cues.map(([at, text]) => {
-      const btn = button("", () => jump(at===ch.start ? entrance(ch) : at))
+      const btn = formats.length ? button("", () => jump(at===ch.start ? entrance(ch) : at)) : element("p")
       btn.append(element("time", clock(at)), element("span", text))
       return btn
     })
@@ -202,7 +209,7 @@ function sync(t) {
     reveal()
   }
   const next = Math.max(0, ch.cues.findLastIndex(([at]) => at <= t + .0001))
-  if (line !== next) {
+  if (formats.length && line !== next) {
     lines[line]?.classList.remove("current")
     line = next
     lines[line].classList.add("current")
@@ -219,9 +226,12 @@ function jump(t) {
   if (narrow.matches) fold(true)
   if (video.readyState >= 1) video.currentTime = t
   if (formats.length && !video.error) video.play().catch(() => { /* Native controls remain usable. */ })
-  const rect = video.getBoundingClientRect()
+  // The compact guide has no player. Bring the new heading back into
+  // view after a chapter selected from the bottom of a long set of notes.
+  const anchor = formats.length ? video : get("chapter")
+  const rect = anchor.getBoundingClientRect()
   if (rect.top < -40 || rect.bottom > innerHeight + 40)
-    video.scrollIntoView({block:"start"})
+    anchor.scrollIntoView({block:"start"})
 }
 function transcriptTime(next) {
   // A chapter and cue index refer to the same action in both editions.
@@ -251,8 +261,8 @@ function openPrint(t, play) {
   video.setAttribute("aria-label", edition().title)
   if (!formats.length) {
     // The optional handout-only build has no media and no broken path.
-    video.controls = false
-    get("controls").style.display = "none"
+    video.closest(".movie").hidden = true
+    document.querySelector(".layout").classList.add("handout")
     sync(t)
     return
   }
@@ -429,7 +439,7 @@ video.addEventListener("error", () => {
   get("notice").style.display = "block"
 })
 for (const size of formats)
-  quality.add(new Option(size === 2160 ? "4K · 2160p" : "1080p", String(size)))
+  quality.add(new Option(size === 2160 ? "4K" : "1080p", String(size)))
 quality.hidden = formats.length < 2
 quality.addEventListener("change", () => openPrint(video.readyState ? video.currentTime : pending, !video.paused))
 speed.addEventListener("change", () => video.playbackRate = Number(speed.value))
