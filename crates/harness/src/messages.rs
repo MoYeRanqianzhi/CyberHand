@@ -893,6 +893,26 @@ impl App {
     }
 }
 
+// Build a history detail from a real receipt for the native window tests.
+// This keeps the private timeline representation out of the window driver.
+#[cfg(all(test, windows))]
+pub(super) fn open_test_history(
+    app: &mut App,
+    events: &ActiveEventLoop,
+    store: &Path,
+) -> Result<()> {
+    let mut log = Session::open(store, None, false, String::new(), String::new())?;
+    log.record_event(
+        "presentation",
+        "Earlier result",
+        json!({"kind":"show","card":{}}),
+    )?;
+    let Page::Detail(detail) = View::LATEST.load(store, Some(&log.id), false)? else {
+        anyhow::bail!("missing history detail")
+    };
+    app.show_history_card(events, *detail, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

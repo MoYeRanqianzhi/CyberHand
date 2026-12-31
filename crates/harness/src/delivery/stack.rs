@@ -152,6 +152,17 @@ impl App {
     ) -> Result<()> {
         self.refresh_theme(events);
         let hidden = self.shows_hidden();
+        // Alt+H can leave an unmapped history detail without any unread
+        // pages. It is no longer being read and would block settle_shows
+        // forever. Preserve deliberately hidden stacks and live questions.
+        if !hidden
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|v| v.reviewing() && !v.visible())
+        {
+            self.delivery = None;
+        }
         let index = self.shows.notices.len();
         // Hiding applies to this stack only. Once its last item is gone,
         // the first result of a new task must be able to appear again.

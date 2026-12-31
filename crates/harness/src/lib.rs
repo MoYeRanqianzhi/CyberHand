@@ -3720,13 +3720,7 @@ impl ApplicationHandler<Event> for App {
         if !events.exiting() && !self.providers_only {
             self.release_profile();
             self.settle_shows(events);
-            // Manual microphone controls always take precedence over
-            // replay. A history clip must never enter a new voice turn.
-            if self.input().device_state() == audio::State::Listening
-                && let Some(view) = &mut self.delivery
-            {
-                view.stop_replay();
-            }
+            self.quiet_for_recording();
             self.sync_shortcuts();
             let result = self.sync_listener(events);
             self.check(events, result);

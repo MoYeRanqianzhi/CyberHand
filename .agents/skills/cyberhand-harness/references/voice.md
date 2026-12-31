@@ -14,7 +14,7 @@ For continuous conversation, open `/settings` and choose **Record after each rep
 
 While waiting, `chh status` reports `next_recording_pending` as true and `recording` as `off`. Hiding the editor manually, switching to text, stopping the task or turning off this option cancels the pending take. Starting a take by hand takes precedence.
 
-Use Alt+S to switch input modes or Alt+V to speak once and return to text. Alt+Space pauses, Alt+C resumes and Alt+R starts over, even mid-sentence. Type `/` for a command without leaving a recording. Alt+X can finish a take while another window has focus. Dictation still requires a separate send.
+Use Alt+S to switch input modes or Alt+V to speak once and return to text. Alt+Space pauses, Alt+C resumes and Alt+R starts over, even mid-sentence. Type `/` for a command without leaving a recording. Alt+X can finish a take while another window has focus. Dictation still requires a separate send. When a question and the editor coexist, the recording keys follow the active take, including after a manual pause. Editor commands such as `/retake` always address the main draft. Recording interrupts ordinary narration without discarding the question.
 
 Switching to text, hiding the editor or opening quit confirmation pauses a manual recording. Alt+C can reopen a hidden recording and resume it. Esc cancels the current take. A model change keeps the current recording on its original service. Finish or cancel it before changing the pinned conversation.
 

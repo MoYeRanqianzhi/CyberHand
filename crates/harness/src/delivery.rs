@@ -1926,11 +1926,27 @@ impl App {
         let narrated = speech.is_some();
         // Audio-only questions return as soon as playback is armed.
         // Pause first, before output can be captured by the editor.
-        if wait_for_reply {
+        if wait_for_reply && question_id.is_none() {
             self.pause_editor_for_answer();
         }
         self.engine.playback = None;
-        if let Some(text) = speech {
+        // The recording may have started after the model issued speak.
+        // Check before starting synthesis, not just on the next UI tick.
+        // A paired card can still be displayed and archived on its own.
+        let suppress = narrated && self.capturing_speech();
+        if suppress && card.is_none() && !wait_for_reply {
+            let _ = reply.send(Err(anyhow!(
+                "Recording in progress. Use show to display the message."
+            )));
+            return Ok(());
+        }
+        if suppress && wait_for_reply && card.is_none() {
+            card = Some(Card {
+                text: speech.clone().unwrap(),
+                ..Default::default()
+            });
+        }
+        if let Some(text) = speech.filter(|_| !suppress) {
             let started = self
                 .engine
                 .speak(&self.controls, text.clone(), history.clone());
@@ -2430,6 +2446,35 @@ mod tests {
             app.change_profile(select("a"))?;
             assert_eq!(app.input().value(), "/effort low");
             assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
+
+            crate::messages::open_test_history(&mut app, events, &home.path().join("agent"))?;
+            app.execute(events, Command::Key(Shortcut::HideAll))?;
+            assert!(!app.show_visible());
+            assert!(!app.shows_hidden());
+            app.show(events)?;
+            app.input_mut().set_voice(Voice::Native);
+            assert!(app.input_mut().begin_speech());
+            for paired in [false, true] {
+                let (reply, mut rx) = oneshot::channel();
+                app.present(
+                    events,
+                    Presentation {
+                        card: paired.then(|| report(0, 0)),
+                        speech: Some("Result".into()),
+                        wait_for_reply: false,
+                        reply,
+                        history: None,
+                    },
+                )?;
+                if paired {
+                    assert!(matches!(rx.try_recv()??, Answer::ShownWithoutSpeech));
+                    assert!(app.notice_visible());
+                } else {
+                    assert!(rx.try_recv()?.is_err());
+                }
+                assert!(app.engine.playback.is_none());
+                assert_eq!(app.input().recording(), State::Listening);
+            }
             Ok(())
         }
 

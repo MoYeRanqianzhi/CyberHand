@@ -42,15 +42,21 @@ impl Playback {
             let _ = history.try_send(PresentationUpdate::Finished(complete));
         }
     }
-}
 
-impl Drop for Playback {
-    fn drop(&mut self) {
+    // Stop the output stream independently of the reply channel. A spoken
+    // question may still be opened or answered using its original ID.
+    fn silence(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(signal) = self.stop.take() {
             let _ = signal.send(());
         }
         self.archive(false);
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.silence();
     }
 }
 
@@ -181,6 +187,53 @@ async fn synthesize(
 }
 
 impl App {
+    pub(super) fn capturing_speech(&self) -> bool {
+        use crate::audio::State::Listening;
+        self.input().device_state() == Listening
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(|q| q.recording() == Listening)
+            || self
+                .user_voice
+                .as_ref()
+                .is_some_and(|v| v.recording().0 == Listening)
+    }
+
+    // The microphone is shared by the editor and the reply card. Interrupt
+    // output in either direction: neither replay nor a model narration may
+    // become part of a take. Report what the user actually received, so a
+    // paired show isn't retried as a duplicate or mistaken for an answer.
+    pub(super) fn quiet_for_recording(&mut self) {
+        if !self.capturing_speech() {
+            return;
+        }
+        if let Some(view) = &mut self.delivery {
+            view.stop_replay();
+        }
+        let Some(job) = self.engine.playback.as_mut().filter(|job| !job.finished) else {
+            return;
+        };
+        job.silence();
+        if job.question.is_some() {
+            // The worker will post a cancellation later. Treat it like the
+            // end of narration, leaving the user in control of when to open
+            // the card, rather than pulling focus out of their new draft.
+            job.finished = true;
+            return;
+        }
+        if let Some((reply, shown)) = job.receipt.take() {
+            let _ = reply.send(if shown {
+                Ok(Answer::ShownWithoutSpeech)
+            } else {
+                Err(anyhow!(
+                    "Speech interrupted by recording. Use show if still needed."
+                ))
+            });
+        }
+        self.engine.playback = None;
+    }
+
     /// Give a spoken question a visible reply surface without changing who
     /// may answer. An audio error alone is not a manual reply gesture.
     pub fn reveal_spoken_question(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -234,7 +287,12 @@ impl App {
     }
 
     pub fn spoken(&mut self, events: &ActiveEventLoop, id: u64, result: Result<()>) {
-        let Some(job) = self.engine.playback.as_mut().filter(|job| job.id == id) else {
+        let Some(job) = self
+            .engine
+            .playback
+            .as_mut()
+            .filter(|job| job.id == id && !job.finished)
+        else {
             return;
         };
         let failed = result.is_err();
@@ -260,5 +318,61 @@ impl App {
             return;
         }
         self.engine.playback = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Voice;
+
+    #[test]
+    fn a_new_take_stops_sound_without_cancelling_a_question() -> Result<()> {
+        for shown in [None, Some(false), Some(true)] {
+            let mut app = App::default();
+            app.input_mut().set_voice(Voice::Native);
+            assert!(app.input_mut().begin_speech());
+            let (stop, mut stopped) = oneshot::channel();
+            let (reply, mut rx) = oneshot::channel();
+            let (history, mut updates) = mpsc::channel(2);
+            let mut job = Playback {
+                id: 1,
+                stop: Some(stop),
+                history: Some(history),
+                cancelled: Arc::default(),
+                receipt: None,
+                question: None,
+                question_id: "one".into(),
+                finished: false,
+            };
+            if let Some(shown) = shown {
+                job.receipt = Some((reply, shown));
+            } else {
+                job.question = Some(("Which?".into(), reply));
+            }
+            app.engine.playback = Some(job);
+            app.quiet_for_recording();
+            app.quiet_for_recording();
+            stopped.try_recv()?;
+            assert!(matches!(
+                updates.try_recv()?,
+                PresentationUpdate::Finished(false)
+            ));
+            assert!(updates.try_recv().is_err());
+            match shown {
+                Some(true) => assert!(matches!(rx.try_recv()??, Answer::ShownWithoutSpeech)),
+                Some(false) => assert!(rx.try_recv()?.is_err()),
+                None => {
+                    assert!(matches!(
+                        rx.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                    assert_eq!(app.question_details().unwrap()["id"], "one");
+                    assert!(app.engine.playback.as_ref().unwrap().finished);
+                }
+            }
+            assert_eq!(app.input().recording(), crate::audio::State::Listening);
+        }
+        Ok(())
     }
 }
