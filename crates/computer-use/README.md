@@ -338,6 +338,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `Request::new` 在调用进程中解析会话选择。默认创建新任务，设置 `Options.resume` 可按外部 Agent 对话或工作目录恢复。显式指定 `Options.session` 的任务、指针查询和显示器枚举会跳过工作目录解析。复用控制器和复用任务相互独立。用 `Options.cursor_detail` 选择指针、名称、标题或摘要。坐标指针默认为黑色，无障碍指针按任务分色，可用 `Options.cursor_color` 指定 `#RRGGBB`。
 
+要在等待期间更新标签，为每个指针创建一份 `cursor::Labels::default()`，调用 `labels.set(Some("Review"), Some("Budget"), Some("Reading totals"))` 后把 `labels.clone()` 传给 `Computer::begin_labeled`。传入目标使用完整任务历史，传入 `None` 使用批处理模式。其他线程可以调用 `set_name`、`set_title` 或 `set_summary` 更新单项，`set_summary(None)` 恢复自动动作摘要。标签遵守 `Options.cursor_detail` 和截图隐藏状态，更新不会移动指针、重放按下效果或创建额外窗口。
+
 在 Windows、macOS 和 X11 上，嵌入方可用 `Computer::with_pointer_painter` 自绘坐标指针。传入 `fn(&mut cursor::PointerFrame<'_>)`，在真实指针位置周围调用 `frame.blend([x, y], [r, g, b, a])`。坐标为相对于热点的物理像素，正方向向右和向下，颜色为未预乘的 RGBA。可用范围为热点周围半径 32 个逻辑像素的正方形，按 `frame.scale` 缩放。用 `frame.elapsed` 和 `frame.press` 绘制高光和按下反馈，静止时停止刷新。回调在光标线程运行，应避免阻塞和文件读写。
 
 核心库负责定位、标签、点击穿透、截图时隐藏和任务结束后恢复原指针。自绘只对这个控制器的坐标操作生效，遵守可见性设置。桌面无法进行透明合成时使用默认指针。

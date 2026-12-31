@@ -119,6 +119,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_implicit_model_detail_defaults_to_summary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let model = || crate::Config::read(home).map(|c| c.cursor.detail);
+        assert_eq!(model()?, Detail::Summary);
+        assert_eq!(Cursor::read(home)?.detail, Detail::Name);
+        let path = home.join("config.jsonc");
+        std::fs::write(&path, r#"{"cursor":{"name":"My helper"}}"#)?;
+        assert_eq!(model()?, Detail::Summary);
+        assert_eq!(Cursor::read(home)?.detail, Detail::Name);
+        for (id, detail) in [
+            ("name", Detail::Name),
+            ("title", Detail::Title),
+            ("pointer", Detail::Pointer),
+            ("summary", Detail::Summary),
+        ] {
+            std::fs::write(
+                &path,
+                serde_json::json!({"cursor":{"detail":id}}).to_string(),
+            )?;
+            assert_eq!(model()?, detail);
+            assert_eq!(Cursor::read(home)?.detail, detail);
+        }
+        std::fs::write(&path, r#"{"cursor":{"detail":null}}"#)?;
+        assert!(model().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn required_cursor_cannot_be_disabled() {
         let mut c = Cursor::default();
         assert!(c.visible(false).unwrap());

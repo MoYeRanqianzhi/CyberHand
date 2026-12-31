@@ -10,7 +10,7 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 {
   "agent": {"model": "example/main", "shell": false},
   "exec": {"model": "example/screen", "vision": "single"},
-  "cursor": {"enabled": true, "required": false, "name": "CyberHand", "detail": "name"},
+  "cursor": {"enabled": true, "required": false, "name": "CyberHand"},
   "stop": {"keys": ["esc", "esc"], "interval_ms": 400}
 }
 ```
@@ -20,7 +20,7 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 - `agent.max_subagents` limits concurrent workers across all levels of one request. The default is 4, excluding the main agent. Set it to 0 to disable subagents and Harness workflows. Model delegation through `computer_exec` is independent.
 - `agent.file_access` defaults to `full` for local files. Use `workspace` to restrict file tools and deliverables to the session directory. Your journal, direct children's journals and listed skills remain readable. Control Shell separately with `agent.shell` or `--no-shell`. MCP and desktop access are independent.
 - Shell defaults to enabled. `agent.shell_program` defaults to `auto`. Windows tries Git Bash, PowerShell 7, Windows PowerShell and cmd in order. Linux and macOS prefer Bash and fall back to sh. Choose `git-bash`, `pwsh`, `powershell`, `cmd`, `bash`, `sh` or an absolute executable path without arguments. Custom shells other than PowerShell and cmd must accept `-c`.
-- On Windows, macOS and X11, set `--cursor-detail` for `use` or `exec` to `pointer`, `name`, `title` or `summary`. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
+- On Windows, macOS and X11, set `--cursor-detail` for `use` or `exec` to `pointer`, `name`, `title` or `summary`. With no explicit setting, `use` shows the name and model-driven tasks show the title and activity too. Set `cursor.detail` to `name` to hide task details when sharing a screen. `--cursor-color '#BA4871'` assigns an accessibility color. `--no-cursor` hides the pointer unless `cursor.required` is true.
 - On Windows, macOS and X11, press `stop.keys` in order, releasing between presses. The default is two Esc taps within 400 ms.
 - Wayland shares the system pointer and has no global stop shortcut. Use Ctrl+C or end desktop sharing. `cursor.required` rejects an operation that cannot display the required overlay.
 

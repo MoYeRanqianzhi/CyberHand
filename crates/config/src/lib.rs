@@ -178,12 +178,39 @@ impl Default for Agent {
     }
 }
 
+// A model can explain what is happening while it waits between gestures.
+// Direct control intentionally keeps Cursor::default(). Checking the final
+// Detail value here would silently promote an explicit "name" to "summary".
+struct ModelCursor(Cursor);
+
+impl Default for ModelCursor {
+    fn default() -> Self {
+        Self(Cursor {
+            detail: Detail::Summary,
+            ..Cursor::default()
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelCursor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut raw = serde_json::Value::deserialize(d)?;
+        if let Some(fields) = raw.as_object_mut() {
+            fields.entry("detail").or_insert_with(|| "summary".into());
+        }
+        // Route all actual validation through the shared cursor schema.
+        serde_json::from_value(raw)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
     agent: Agent,
     exec: Exec,
-    cursor: Cursor,
+    cursor: ModelCursor,
     stop: Stop,
     // Initial profiles supplied complete endpoints directly in config.json.
     // Keep them addressable by their original unqualified name.
@@ -217,7 +244,7 @@ impl Config {
         let Settings {
             mut agent,
             mut exec,
-            cursor,
+            cursor: ModelCursor(cursor),
             stop,
             default,
             models,

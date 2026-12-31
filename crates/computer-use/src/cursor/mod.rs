@@ -1,5 +1,7 @@
 //! One pointer follows the actual desktop during exclusive input. An
 //! accessibility session gets an independently positioned, colored indicator.
+mod labels;
+pub use labels::Labels;
 mod render;
 #[cfg(target_os = "linux")]
 pub(crate) use render::bgra;
@@ -157,6 +159,10 @@ struct View {
     name: String,
     title: String,
     summary: String,
+    // Bound only to this renderer. Serialized helper messages carry a
+    // resolved snapshot and cannot subscribe to an in-process handle.
+    #[serde(skip)]
+    live: Option<labels::Subscription>,
     at: Option<Point>,
     pulse: bool,
     hide: bool,
@@ -266,6 +272,24 @@ impl Overlay {
     pub(crate) fn connected(&mut self) {
         self.view.connected = true;
     }
+
+    pub(crate) fn subscribe(&mut self, labels: &Labels) {
+        self.view.live = Some(labels.subscribe(&self.view, self.summarize, self.wake.as_ref()));
+    }
+
+    /// Return the pointer's current caption handle, attaching one if needed.
+    /// Binding a hidden or targetless overlay must not show it prematurely.
+    pub fn labels(&mut self) -> Result<Labels> {
+        if let Some(labels) = self.view.labels() {
+            return Ok(labels);
+        }
+        let labels = Labels::default();
+        self.subscribe(&labels);
+        if self.worker.is_some() && !self.pending {
+            self.update(self.view.idle.clone())?;
+        }
+        Ok(labels)
+    }
     pub(crate) fn observe(&mut self) -> Result<()> {
         // The inherited worker may be asleep on the previous view's wake.
         // Its next model wait, a new command and teardown must all signal
@@ -279,6 +303,12 @@ impl Overlay {
         }
         let wake = Arc::new(Wake::new()?);
         self.wake = Some(wake.clone());
+        // An accessibility badge may be retained only after its first
+        // target. Register the wake allocated at that point as well, so
+        // updates still reach a worker blocked in the native wait.
+        if let Some(labels) = self.view.labels() {
+            self.subscribe(&labels);
+        }
         Ok(wake)
     }
     pub(crate) fn reuse(&mut self, cache: &Cache) {
@@ -439,7 +469,9 @@ impl Overlay {
                 }
             }
             Some(Worker::External { input, output, .. }) => {
-                writeln!(input, "{}", serde_json::to_string(&self.view)?)?;
+                let mut view = self.view.clone();
+                view.refresh_labels(true);
+                writeln!(input, "{}", serde_json::to_string(&view)?)?;
                 let mut reply = String::new();
                 ensure!(
                     output.read_line(&mut reply)? > 0,
@@ -780,7 +812,11 @@ fn render_loop(
         if clear {
             v.pulse = false;
         }
-        if update || clear || (v.follow || v.idle.is_some()) && !v.hide {
+        // A caption wake carries no desktop command or acknowledgement.
+        // In particular it must not replay a pulse, restart the settle
+        // timer or undo a capture's hidden state.
+        let relabel = v.refresh_labels(update);
+        if update || clear || relabel || (v.follow || v.idle.is_some()) && !v.hide {
             #[cfg(target_os = "linux")]
             if painter.is_some() && surface.as_mut().unwrap().window.compositor_changed()? {
                 // A visual's depth is immutable. Replace it when a desktop

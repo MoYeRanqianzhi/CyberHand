@@ -65,7 +65,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
     "enabled": true,
     "required": false,
     "name": "CyberHand",
-    "detail": "name"
+    "detail": "summary"
   },
   "stop": {
     "keys": ["esc", "esc"],
@@ -118,7 +118,7 @@ Agent 光标的显示策略，适用于 Windows、macOS 与 X11。Wayland 始终
 | `required` | `false` | 强制显示并拒绝 `--no-cursor`。开启后无法在 Wayland 上开始任务 |
 | `smooth` | `false` | 独立 CLI 在坐标手势前平滑移动真实鼠标。`--smooth` 或 `--smooth=false` 可按次覆盖 |
 | `name` | 空，显示为 `CyberHand` | 光标标签上的名称 |
-| `detail` | `"name"` | 标签内容：`pointer`、`name`、`title` 或 `summary`。`--cursor-detail` 可按次覆盖 |
+| `detail` | `use` 为 `"name"`，Agent、Harness 与 `exec` 为 `"summary"` | 依次可选 `pointer` 仅指针、`name` 加名称、`title` 再加标题、`summary` 再加当前工作。显式设置对各入口生效，`--cursor-detail` 可按次覆盖 |
 
 Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#appjson)。光标样式详见 [Agent 光标与平滑移动](desktop-control.md#agent-光标与平滑移动)。
 

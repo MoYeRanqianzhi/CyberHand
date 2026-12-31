@@ -341,7 +341,7 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 **Wayland**　使用系统指针。结果中的 `cursor: false` 表示没有额外绘制 Agent 光标，系统指针仍然可见，`--no-cursor` 也不会隐藏它。要求强制显示浮层的 `cursor.required: true` 会阻止任务在 Wayland 上开始。
 
-**显示内容**　默认显示光标和名称。`--cursor-detail pointer|name|title|summary` 可以改为仅指针、名称、自动标题或实时动作摘要：标题由本地规则从目标中提取类别，输入文字时摘要只显示字符数。在 [`config.json`](configuration.md#configjson) 中把 `cursor.required` 设为 `true` 后，光标始终启用，并拒绝 `--no-cursor`。
+**显示内容**　`use` 默认显示光标和名称，Agent、Harness 与 `exec` 默认还显示标题和实时摘要。`--cursor-detail pointer|name|title|summary` 可分别选择仅指针、名称、标题或摘要。直接操作时标题取自本地任务类别，输入文字的自动摘要只显示字符数。共享屏幕时可在 [`config.json`](configuration.md#configjson) 中指定 `cursor.detail` 为 `"name"` 隐去标题和摘要。把 `cursor.required` 设为 `true` 后，光标始终启用，并拒绝 `--no-cursor`。
 
 **跨工具接续**　在 Harness 和 `cyberhand agent` 中，坐标光标首次显示后，同一次任务里的 `computer_use`、`computer_exec` 和子代理会接续使用它。等待模型回复时，光标跟随你的鼠标，其他坐标操作者仍需等待。任务结束、停止或主动等你回答问题时，空闲的坐标光标会让出控制权，下次坐标操作再重新显示；固定会话不会在两次任务之间占用鼠标。
 

@@ -366,6 +366,26 @@ impl Label<'_> {
         let f = font.as_scaled(14. * self.scale);
         s.chars().map(|c| f.h_advance(f.glyph_id(c))).sum::<f32>() / self.scale
     }
+    // Count actual advances, including the ellipsis, in logical pixels.
+    // Equal character counts behave very differently for CJK and Latin
+    // labels. Longer session names must not push the hotspot off its edge.
+    fn fit<'a>(&self, text: &'a str, limit: f32) -> std::borrow::Cow<'a, str> {
+        if self.width(text) <= limit {
+            return text.into();
+        }
+        let Some(font) = &self.font else {
+            return text.into();
+        };
+        let font = font.as_scaled(14. * self.scale);
+        let mut used = self.width("…");
+        for (index, ch) in text.char_indices() {
+            used += font.h_advance(font.glyph_id(ch)) / self.scale;
+            if used > limit {
+                return format!("{}…", text[..index].trim_end()).into();
+            }
+        }
+        text.into()
+    }
     fn draw(&self, pix: &mut Pixmap, s: &str, x: f32, y: f32, color: u32) {
         let Some(font) = &self.font else { return };
         let f = font.as_scaled(14. * self.scale);
@@ -405,20 +425,16 @@ impl Renderer {
             scale: s,
             font: self.font.as_ref().and_then(FontFile::face),
         };
-        let mut name = v.name.clone();
-        if text.width(&name) > 105. {
-            while !name.is_empty() && text.width(&name) > 94. {
-                name.pop();
-            }
-            name.push('…');
-        }
+        let name = text.fit(&v.name, 105.);
         let nw = text.width(&name);
-        let tw = if v.title.is_empty() {
+        let title = text.fit(&v.title, 227. - nw);
+        let summary = text.fit(&v.summary, 240.);
+        let tw = if title.is_empty() {
             0.
         } else {
-            13. + text.width(&v.title)
+            13. + text.width(&title)
         };
-        let w = (nw + tw).max(text.width(&v.summary)).ceil() + 16.;
+        let w = (nw + tw).max(text.width(&summary)).ceil() + 16.;
         // A semantic pointer often marks one of several tightly stacked rows.
         // Tuck a single caption beside the arrow, in the gap below the text.
         // A second line needs the full badge and its original vertical offset.
@@ -463,6 +479,7 @@ impl Renderer {
             view: View {
                 idle: None,
                 settle: None,
+                live: None,
                 ..v.clone()
             },
             offset: [(s * ox).round() as i32, (s * oy).round() as i32],
@@ -497,9 +514,9 @@ impl Renderer {
                     rgb(fg, 100),
                     tr,
                 );
-                text.draw(&mut pix, &v.title, ox + x + nw + 21., oy + y + baseline, fg);
+                text.draw(&mut pix, &title, ox + x + nw + 21., oy + y + baseline, fg);
             }
-            text.draw(&mut pix, &v.summary, ox + x + 8., oy + y + 28., fg);
+            text.draw(&mut pix, &summary, ox + x + 8., oy + y + 28., fg);
         }
         // The application composites each frame on a copy of the clean
         // label. The standard pointer path allocates no animation layer.
@@ -555,6 +572,28 @@ pub fn bgra(pix: Pixmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_multilingual_captions_fit_the_same_budget_at_each_scale() {
+        let Some(font) = font(true).or_else(|| font(false)) else {
+            // Minimal installations can legitimately have no native font.
+            return;
+        };
+        for scale in [1., 1.5, 2.] {
+            let label = Label {
+                scale,
+                font: font.face(),
+            };
+            let long = "Review 年终预算表 ABC ".repeat(10);
+            let name = label.fit(&long, 105.);
+            let title = label.fit(&long, 227. - label.width(&name));
+            let summary = label.fit(&long, 240.);
+            assert!(name.ends_with('…') && title.ends_with('…') && summary.ends_with('…'));
+            assert!(label.width(&name) + 13. + label.width(&title) <= 240.001);
+            assert!(label.width(&summary) <= 240.001);
+            assert_eq!(label.fit("OK", 105.), "OK");
+        }
+    }
+
     #[test]
     fn custom_tip_and_press_stay_in_physical_pixels_across_label_flips() -> Result<()> {
         fn paint(frame: &mut PointerFrame<'_>) {

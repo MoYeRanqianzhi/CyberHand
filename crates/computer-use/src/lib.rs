@@ -96,6 +96,7 @@ enum Work<'a> {
     Single(&'a Action),
     Batch,
     Task(Option<&'a str>),
+    Labeled(Option<&'a str>, cursor::Labels),
 }
 
 /// By default a controller owns no physical input lease while idle. Only a
@@ -568,6 +569,22 @@ impl Computer {
             .await
     }
 
+    /// Attach a live label source before the first frame. Pass a goal for
+    /// the same history as [Self::begin], or None for [Self::begin_batch].
+    /// The host can update its cloned handle even while waiting for input.
+    pub async fn begin_labeled<'a>(
+        &'a self,
+        options: &Options,
+        origin: Origin,
+        style: Cursor,
+        goal: Option<&str>,
+        labels: cursor::Labels,
+        info: &mut Value,
+    ) -> Result<Task<'a>> {
+        self.begin_task(options, origin, style, Work::Labeled(goal, labels), info)
+            .await
+    }
+
     async fn begin_task<'a>(
         &'a self,
         options: &Options,
@@ -612,6 +629,7 @@ impl Computer {
         };
         let (goal, shared) = match work {
             Work::Task(goal) => (goal, false),
+            Work::Labeled(goal, _) => (Some(goal.unwrap_or("Computer control")), false),
             Work::Batch => (Some("Computer control"), false),
             Work::Single(Action::Screenshot | Action::ScreenshotRegion(_)) => (None, !visible),
             Work::Single(_) => (None, false),
@@ -647,7 +665,7 @@ impl Computer {
         };
         // A batch needs the same display and overlay as a model task,
         // but replaying the growing journal for each batch is quadratic.
-        let load = if matches!(work, Work::Task(Some(_))) {
+        let load = if matches!(work, Work::Task(Some(_)) | Work::Labeled(Some(_), _)) {
             History::All
         } else if visible && matches!(style.detail, Detail::Title | Detail::Summary) {
             History::FirstGoal(&self.goal_index)
@@ -737,6 +755,12 @@ impl Computer {
         }
         if !self.external_badges {
             ui.reuse(&self.cursor);
+        }
+        if let Work::Labeled(_, labels) = work {
+            // Bind only after inheriting a retained window's wake event.
+            // The previous agent or pointer keeps no authority over text
+            // on this fresh view, even when the native surface is reused.
+            ui.subscribe(&labels);
         }
         if goal.is_some() {
             ui.show(None, "准备操作", false)?;
