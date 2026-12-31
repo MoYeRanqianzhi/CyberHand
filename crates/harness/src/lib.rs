@@ -1631,7 +1631,12 @@ impl App {
         Ok(())
     }
 
-    fn panel(&mut self, events: &ActiveEventLoop, panel: Panel) -> Result<()> {
+    fn panel(&mut self, events: &ActiveEventLoop, mut panel: Panel) -> Result<()> {
+        // A tray catalog can own keyboard navigation during a duplex
+        // call. Give it the same non-editing input filter as /settings.
+        if self.engine.duplex().is_some() && panel.catalog.is_some() {
+            panel.settings = true;
+        }
         if self.preview.is_none() {
             self.show(events)?;
         }
@@ -2129,7 +2134,21 @@ impl App {
                 | Efforts
                 | Reload
                 | Settings
+                | Shortcuts
+                | Capture(..)
+                | SettingsBack
+                | Microphones
+                | Providers
                 | Apply(_, _) => {}
+                UserVoice => {
+                    return self.panel(
+                        events,
+                        Panel::notice(self.controls.tr(
+                            "请先结束通话再录制声音样本",
+                            "End the call before recording a voice sample",
+                        )),
+                    );
+                }
                 _ => return Ok(()),
             }
         }
@@ -2417,9 +2436,19 @@ impl App {
                     setting,
                     Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false)
                 );
+                let next_mic =
+                    matches!(setting, Setting::Microphone(_)) && self.engine.duplex().is_some();
                 let result = self.apply(setting, save);
                 let c = &self.controls;
                 let message = match result {
+                    Ok(()) if next_mic && save => c.tr(
+                        "已保存，下次录音使用新麦克风",
+                        "Saved. New mic on next recording",
+                    ),
+                    Ok(()) if next_mic => c.tr(
+                        "仅本次运行，下次录音使用新麦克风",
+                        "New mic next recording, this session only",
+                    ),
                     Ok(()) if save => c.tr("已保存设置", "Settings saved"),
                     Ok(()) => c.tr("仅本次运行生效", "Applied for this session"),
                     Err(SettingsError::PersistentUnavailable) => c.tr(
@@ -2884,6 +2913,9 @@ impl App {
             };
             failed |= !result;
         }
+        if let Some(v) = &mut self.preview {
+            v.profile_changed(&self.controls);
+        }
         self.sync_shortcuts();
         anyhow::ensure!(!failed, "some temporary settings are no longer available");
         Ok(())
@@ -2995,6 +3027,9 @@ impl App {
                 .map_or(&mut self.parked, |v| &mut v.input)
                 .task = Task::Idle;
         }
+        if refreshed && let Some(v) = &mut self.preview {
+            v.profile_changed(c);
+        }
         if refreshed && input_changed {
             if let Some(v) = &mut self.preview {
                 v.input.set_voice(c.voice());
@@ -3046,7 +3081,11 @@ impl App {
         };
         // A selection made in the notification area while hidden
         // must not steal focus from another application.
-        if self.preview.is_some() || result.is_err() || c.wake_failed {
+        let choosing = self
+            .preview
+            .as_ref()
+            .is_some_and(|v| v.panel.source.is_some() || v.panel.catalog.is_some());
+        if (self.preview.is_some() && !choosing) || result.is_err() || c.wake_failed {
             self.panel(events, Panel::notice(message))?;
         }
         self.sync_tray();
@@ -3216,11 +3255,17 @@ impl App {
             && let Some(v) = self.preview.as_ref().filter(|v| v.window.id() == id)
         {
             match &event {
+                // Esc backs out of the focused menu. A held Esc may
+                // produce repeats after it closes, never hang up on one.
+                WindowEvent::KeyboardInput { .. } if v.panel.settings => {}
                 WindowEvent::KeyboardInput {
                     event: key,
                     is_synthetic: false,
                     ..
-                } if key.state.is_pressed() && key.logical_key == Key::Named(NamedKey::Escape) => {
+                } if key.state.is_pressed()
+                    && !key.repeat
+                    && key.logical_key == Key::Named(NamedKey::Escape) =>
+                {
                     self.stop_request();
                     return Ok(());
                 }

@@ -282,6 +282,20 @@ impl Preview {
         self.refresh_picker(controls);
     }
 
+    // Configuration can change from the tray or IPC without an edit
+    // event. Invalidate the source cache, but never restart a directory
+    // scan, steal a composition or dismiss an unrelated question.
+    pub fn profile_changed(&mut self, controls: &Controls) {
+        if self.panel.source.is_some() {
+            self.panel.source = None;
+            self.refresh_picker(controls);
+        } else if !self.panel.refresh_catalog(controls) {
+            return;
+        }
+        self.pressed = None;
+        self.window.request_redraw();
+    }
+
     pub fn refresh_picker(&mut self, controls: &Controls) {
         // Explicit refreshes (paste, worker completion and file picker
         // activation) satisfy the pending edit too. Do not reissue an

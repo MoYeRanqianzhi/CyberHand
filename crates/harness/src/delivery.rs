@@ -2350,6 +2350,51 @@ mod tests {
             assert!(!app.insertion_pending());
             assert_eq!(app.input().value(), "First part edited");
             assert!(app.engine.run.is_none());
+
+            // A tray or IPC profile change must invalidate both the
+            // standalone effort menu and the command over a live draft.
+            // Don't need an endpoint or touch the user's preferences.
+            use crate::{Command, Setting, palette::Panel};
+            let home = tempfile::tempdir()?;
+            std::fs::write(
+                home.path().join("models.json"),
+                serde_json::json!({
+                    "providers":{"local":{"base_url":"http://127.0.0.1:9/v1","models":[
+                        {"id":"a","efforts":["high"]},{"id":"b","efforts":["low"]},
+                        {"id":"empty"}
+                    ]}}
+                })
+                .to_string(),
+            )?;
+            app.controls.load(home.path())?;
+            let select = |id: &str| Command::Apply(Setting::Model(format!("local/{id}")), false);
+            app.change_profile(select("a"))?;
+            app.panel(events, Panel::efforts(&app.controls))?;
+            app.change_profile(select("empty"))?;
+            assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
+            app.change_profile(select("b"))?;
+            let low = Command::Apply(Setting::Effort("local/b".into(), Some("low".into())), true);
+            let v = app.preview.as_mut().unwrap();
+            v.panel.step(true);
+            assert_eq!(v.panel.accept(), Some(low.clone()));
+            v.start_picker("/effort low");
+            v.refresh_picker(&app.controls);
+            assert_eq!(v.panel.accept(), Some(low.clone()));
+            app.change_profile(select("a"))?;
+            assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
+            assert_eq!(app.input().value(), "First part edited");
+            app.change_profile(select("b"))?;
+            let v = app.preview.as_mut().unwrap();
+            assert_eq!(v.panel.accept(), Some(low.clone()));
+            v.end_picker();
+            v.input.place(0, false);
+            v.input.place(v.input.value().len(), true);
+            v.input.replace("/effort low");
+            v.refresh_picker(&app.controls);
+            assert_eq!(v.panel.accept(), Some(low));
+            app.change_profile(select("a"))?;
+            assert_eq!(app.input().value(), "/effort low");
+            assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
             Ok(())
         }
 

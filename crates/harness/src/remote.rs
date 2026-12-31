@@ -1800,6 +1800,9 @@ impl App {
     // and immediate revocation of voice wake even if saving fails.
     fn control_setting(&mut self, setting: Setting, temporary: bool) -> Value {
         let result = self.apply(setting, !temporary);
+        if let Some(v) = &mut self.preview {
+            v.profile_changed(&self.controls);
+        }
         self.sync_shortcuts();
         self.sync_tray();
         match result {

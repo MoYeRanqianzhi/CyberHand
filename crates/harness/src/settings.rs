@@ -262,6 +262,7 @@ impl Controls {
             rows,
         );
         panel.settings = true;
+        panel.catalog = Some(crate::palette::Catalog::Settings);
         panel
     }
 

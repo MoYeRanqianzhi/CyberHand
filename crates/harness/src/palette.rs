@@ -149,8 +149,19 @@ fn folded<'a>(s: &'a str, scratch: &'a mut String) -> &'a str {
     scratch
 }
 
+// A standalone catalog can be empty (e.g. a model without effort levels).
+// Remember its origin independently of its rows so an IPC edit or reload
+// can populate it without stealing focus or changing the draft.
+#[derive(Clone, Copy)]
+pub(super) enum Catalog {
+    Models,
+    Efforts,
+    Settings,
+}
+
 #[derive(Default)]
 pub struct Panel {
+    pub(super) catalog: Option<Catalog>,
     pub(super) title: String,
     pub(super) caption: Caption,
     width: f32,
@@ -338,7 +349,9 @@ impl Panel {
     }
 
     pub fn models(c: &Controls) -> Self {
-        Self::matching_models(c, "")
+        let mut panel = Self::matching_models(c, "");
+        panel.catalog = Some(Catalog::Models);
+        panel
     }
 
     fn matching_models(c: &Controls, arg: &str) -> Self {
@@ -393,7 +406,7 @@ impl Panel {
 
     pub fn efforts(c: &Controls) -> Self {
         let items = c.efforts();
-        Self::choices(
+        let mut panel = Self::choices(
             if items.is_empty() {
                 c.no_effort()
             } else {
@@ -403,7 +416,39 @@ impl Panel {
                 )
             },
             items,
-        )
+        );
+        panel.catalog = Some(Catalog::Efforts);
+        panel
+    }
+
+    /// A new catalog invalidates clicks already in progress and selections
+    /// made against the previous profile. Only a still-present settings
+    /// action can keep keyboard focus. A missing toggle must never turn
+    /// into an unrelated setting at the same index.
+    pub fn refresh_catalog(&mut self, c: &Controls) -> bool {
+        let Some(kind) = self.catalog else {
+            return false;
+        };
+        let mut next = match kind {
+            Catalog::Models => Self::models(c),
+            Catalog::Efforts => Self::efforts(c),
+            Catalog::Settings => {
+                let mut root = c.settings(crate::wayland());
+                if let Some(command) = self.selected_item().and_then(|item| item.command.as_ref())
+                    && let Some(index) = root
+                        .rows
+                        .iter()
+                        .position(|item| item.command.as_ref() == Some(command))
+                {
+                    root.selected = index;
+                    root.center_selection();
+                }
+                root
+            }
+        };
+        next.settings = self.settings;
+        *self = next;
+        true
     }
 
     pub fn query(c: &Controls, task: Task, query: &str) -> Self {
@@ -611,6 +656,9 @@ impl Panel {
                 return panel;
             }
         };
+        // Inline commands keep their exact filter and are rebuilt via
+        // the editor's picker, never as unfiltered standalone menus.
+        panel.catalog = None;
         if !arg.is_empty() && !panel.rows.is_empty() {
             if name == "effort" {
                 let lower = arg.to_lowercase();
