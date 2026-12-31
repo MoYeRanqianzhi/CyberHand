@@ -413,7 +413,7 @@ impl Host {
             "inspect pending media before continuing desktop work"
         );
         let delegate = call.name == "computer_exec";
-        let (pointer, background);
+        let (pointer, background, cursor_name, cursor_summary);
         let mut options;
         let mut batch = vec![];
         let mut task = String::new();
@@ -431,6 +431,8 @@ impl Host {
             options = d.options(&modes)?;
             pointer = d.pointer_id;
             background = d.background;
+            cursor_name = d.cursor_name;
+            cursor_summary = d.cursor_summary;
             task = d.task;
         } else {
             let direct: Direct = super::tools::decode(
@@ -443,6 +445,8 @@ impl Host {
             }
             pointer = direct.pointer_id;
             background = direct.background;
+            cursor_name = direct.cursor_name;
+            cursor_summary = direct.cursor_summary;
             options = Options {
                 input: batch[0].input(),
                 display: direct.display,
@@ -511,6 +515,8 @@ impl Host {
         // Own the request state so cancellation drops the real desktop lease
         // before the job receipt. The computer cache survives the operation.
         let progress = self.script_context.as_ref().map(|run| run.delivery.clone());
+        let activity = self.naming.live.clone();
+        let label_id = pointer.clone();
         let work = async move {
             if let Some(reservation) = &reservation {
                 reservation.acquire().await;
@@ -558,22 +564,27 @@ impl Host {
             let mut info = json!({});
             let origin = options.resolve()?;
             let style = env.config.cursor.clone();
-            let lease = if delegate {
-                computer
-                    .begin(&options, origin, style, Some(&task), &mut info)
-                    .await
-            } else {
-                computer
-                    .begin_batch(&options, origin, style, &mut info)
-                    .await
-            }
-            .inspect_err(|e| {
-                // Revocation can race the transfer from an idle
-                // controller to a new task, before it has a receipt.
-                if e.is::<cyberhand_computer_use::desktop::Takeover>() {
-                    env.stopped.send_replace(true);
-                }
-            })?;
+            // Publish only after validation and after the previous owner of
+            // this pointer has released it. A queued job must not relabel
+            // the active gesture. Queries above never create a cursor.
+            let step = activity.step(&label_id, cursor_name.as_deref(), cursor_summary.as_deref());
+            let lease = computer
+                .begin_labeled(
+                    &options,
+                    origin,
+                    style,
+                    delegate.then_some(task.as_str()),
+                    step.labels(),
+                    &mut info,
+                )
+                .await
+                .inspect_err(|e| {
+                    // Revocation can race the transfer from an idle
+                    // controller to a new task, before it has a receipt.
+                    if e.is::<cyberhand_computer_use::desktop::Takeover>() {
+                        env.stopped.send_replace(true);
+                    }
+                })?;
             env.desktop_started.notify_one();
             // Physical jobs hold an exclusive reservation. Arm the latch
             // before the first possible effect, so cancellation at an
@@ -593,7 +604,7 @@ impl Host {
             let result = if let Some(req) = delegation {
                 // Keep the native capture and live transport state out of every
                 // main-agent and child future when no delegation is in progress.
-                Box::pin(req.run(
+                Box::pin(req.with_activity(step.worker()).run(
                     lease,
                     &env.config.stop,
                     exec::StopRecipient::MainAgent,

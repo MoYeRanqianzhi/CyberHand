@@ -202,10 +202,10 @@ impl super::prompt::Setup<'_> {
         };
         // A selector is exclusive. Explain the fields on both tools so a
         // model can reuse an exact window without also guessing its title.
-        let target = json!({
+        let mut target = json!({
             "pointer_id":{
                 "type":"string","pattern":"^[A-Za-z0-9_-]{1,48}$","default":"main",
-                "description":"Reusable name for one desktop history, control references and cursor color. Use the same name for snapshot and ref actions. Different names with distinct window_id values can work concurrently. All coordinate actions share one system pointer."
+                "description":"Stable ID for one desktop history, control references and cursor color. Reuse it for snapshot and ref actions. Distinct IDs and window_id values allow concurrent accessibility work. Use cursor_name for display. All coordinate actions share one system pointer."
             },
             "display":{
                 "type":"string","minLength":1,
@@ -220,6 +220,7 @@ impl super::prompt::Setup<'_> {
                 "description":"Exact accessibility target from list-windows, including a background window. Omit app and display. Operations on this window are ordered. Focus may affect keyboard input."
             }
         });
+        crate::direct::cursor_fields(&mut target);
         let background = json!({"type":"boolean","default":false,"description":"Return a task ID immediately. Reports arrive automatically. Use wait() for any completion or stop(id) to cancel."});
         let mut direct = target.clone();
         direct["background"] = background.clone();
@@ -439,6 +440,7 @@ impl Host {
                 calls = &calls[count..];
             } else {
                 self.check()?;
+                self.naming.live.tool("run");
                 results.push(Box::pin(self.script(&calls[0], input_blocked.clone())).await);
                 self.check()?;
                 calls = &calls[1..];
@@ -572,6 +574,7 @@ impl Host {
         let mut results = Vec::with_capacity(calls.len());
         while !calls.is_empty() {
             self.check()?;
+            self.naming.live.tool(&calls[0].name);
             let mut group = if let Some(work) = self.begin_tools(calls, input_blocked.clone(), None)
             {
                 work.await?

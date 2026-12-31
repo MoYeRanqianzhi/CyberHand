@@ -681,6 +681,12 @@ impl Interaction {
         self
     }
 
+    /// Localize display-only activity without modifying the model's prompt.
+    pub fn with_chinese_activity(self, chinese: bool) -> Self {
+        self.shared.activity.language(chinese);
+        self
+    }
+
     /// Enable the embedded Harness guides, its foreground scripting tool
     /// and the running binary for authorized shell calls. Other embeddings
     /// keep their own tools and discovery scope.
@@ -1170,6 +1176,11 @@ impl Host {
         // One card, one recording snapshot and one playback completion.
         // The window thread can enqueue all three without blocking.
         let (history, receipts) = mpsc::channel(3);
+        if wait {
+            self.naming
+                .live
+                .phase(crate::activity::Phase::WaitingForReply);
+        }
         (ui.post)(Event::Present(Box::new(Presentation {
             card,
             speech,

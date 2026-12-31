@@ -39,6 +39,8 @@ impl<F: FnMut(u64, bool)> Drop for Delivery<'_, F> {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Direct {
     pub pointer_id: Option<String>,
+    pub cursor_name: Option<String>,
+    pub cursor_summary: Option<String>,
     pub background: bool,
     pub actions: Vec<Value>,
     pub observe: Option<String>,
@@ -46,6 +48,19 @@ pub(crate) struct Direct {
     pub display: Option<String>,
     pub app: Option<String>,
     pub window_id: Option<String>,
+}
+
+/// Share the presentation contract between the lead and desktop worker.
+/// Optional captions cannot change a window, pointer or session selector.
+pub(crate) fn cursor_fields(fields: &mut Value) {
+    fields["cursor_name"] = serde_json::json!({
+        "type":"string", "maxLength":32,
+        "description":"Optional short public name for this pointer until the task ends. This is a label only. Omit private details."
+    });
+    fields["cursor_summary"] = serde_json::json!({
+        "type":"string", "maxLength":48,
+        "description":"Optional public description of this step in the user's language. Omit sensitive data. Defaults to the current gesture and activity."
+    });
 }
 
 pub(crate) fn validate_target(options: &Options) -> Result<()> {

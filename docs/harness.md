@@ -92,7 +92,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 任务进行中也可以用 `/model`、`/effort`、托盘或命令行更改选择。当前请求会正常完成。同一服务、认证、协议和输入能力兼容时，下次推理使用最后一次选择。改动服务地址、切换协议、正在实时共享或有其他不兼容的输入时，下个任务采用新模型。Ultrahand 和持续模式决定任务的指令和时限，也在下个任务生效。
 
-`/status` 可查看当前模型和待切换状态。`chh status` 的 `model`、`effort` 是已选值，`active_model`、`active_effort`、`active_ultrahand`、`active_persistent` 是运行中的值。两者不一致时 `profile_pending` 为真。忙时可以直接 `/reload`，`reload_pending` 表示正在等任务、录音、转写或压缩结束。重复重载只执行一次，最后一次重载请求之后设置的临时选项仍有效。
+`/status` 可查看当前模型和待切换状态。任务运行时，托盘与 `chh status` 的 `activity` 会显示当前工作阶段，例如正在读取文件、重试请求或等待回答。默认状态查询不返回标题、光标自定义文字和工具参数。`chh status` 的 `model`、`effort` 是已选值，`active_model`、`active_effort`、`active_ultrahand`、`active_persistent` 是运行中的值。两者不一致时 `profile_pending` 为真。忙时可以直接 `/reload`，`reload_pending` 表示正在等任务、录音、转写或压缩结束。重复重载只执行一次，最后一次重载请求之后设置的临时选项仍有效。
 
 任务运行时输入 `/new`、`/resume` 或 `/pin`，浮窗会提示等待或用 `/stop` 停止。保留指令即可在收尾完成后看到可用选项，再按 Enter 确认。等待期间按下的 Enter 不会在稍后自动切换会话。
 

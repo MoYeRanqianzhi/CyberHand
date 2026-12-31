@@ -1424,6 +1424,15 @@ impl App {
         }
     }
 
+    fn activity_summary(&self) -> Option<String> {
+        let run = self.engine.run.as_ref()?;
+        if run.stopping || self.pending_question() {
+            return None;
+        }
+        let summary = run.control.activity().summary;
+        (!summary.is_empty()).then_some(summary)
+    }
+
     fn tray_menu(&self) -> controls::Menu {
         let mut menu = self
             .controls
@@ -1443,6 +1452,10 @@ impl App {
                 self.controls
                     .tr("    共享主屏", "    Sharing primary screen"),
             );
+        }
+        if let Some(summary) = self.activity_summary() {
+            menu.title.push_str("    ");
+            menu.title.push_str(&summary);
         }
         let pages = self.show_pages();
         if pages.count > 0 {
@@ -2388,6 +2401,9 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if let Some(summary) = self.activity_summary() {
+                    status = format!("{summary}    {status}");
+                }
                 if let Some(label) = self.pending_profile_label() {
                     status = format!("{label}    {status}");
                 }

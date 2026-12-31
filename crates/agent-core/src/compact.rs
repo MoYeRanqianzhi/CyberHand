@@ -24,6 +24,7 @@ pub(super) enum Trigger {
 /// or synthetic user turn. The owner checks cancellation before each model
 /// call and just before the single durable append.
 pub trait Store {
+    fn compacting(&self) {}
     fn check(&self) -> Result<()>;
     fn checkpoint(&mut self, checkpoint: Checkpoint<'_>) -> Result<()>;
     fn retrying(&self, _attempt: usize, _delay: std::time::Duration) {}
@@ -33,6 +34,9 @@ pub trait Store {
 }
 
 impl<R: Runtime> Store for R {
+    fn compacting(&self) {
+        Runtime::compacting(self)
+    }
     fn check(&self) -> Result<()> {
         Runtime::check(self)
     }
@@ -625,6 +629,7 @@ impl Transcript {
         if cut == 0 && !shorten && !matches!(trigger, Trigger::Manual(Compact::Summary(_))) {
             return Ok(false);
         }
+        runtime.compacting();
         let old = cut.min(self.history.records.len());
         let live = cut - old;
         let first_kept_id = self

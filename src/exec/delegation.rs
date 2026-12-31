@@ -32,6 +32,8 @@ pub(crate) fn inputs(config: &Config) -> Vec<Input> {
 pub(crate) struct Delegate {
     pub task: String,
     pub pointer_id: Option<String>,
+    pub cursor_name: Option<String>,
+    pub cursor_summary: Option<String>,
     #[serde(default)]
     pub background: bool,
     input: Option<Input>,

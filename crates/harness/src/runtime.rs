@@ -11,7 +11,14 @@ use cyberhand::agent::{
     self, Message, Part, compaction,
     interaction::{self, CompactionState, Control, Interaction},
 };
-use std::{path::PathBuf, thread};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
@@ -78,7 +85,7 @@ impl Draft {
 }
 
 pub enum Signal {
-    Activity,
+    Activity(Arc<AtomicBool>),
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
     Guidance(interaction::Guidance, Result<Message>),
@@ -265,9 +272,16 @@ impl Engine {
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
             let activity = proxy.clone();
+            let posted = Arc::new(AtomicBool::new(false));
             let ui = ui
+                .with_chinese_activity(controls.chinese)
                 .with_activity_listener(move || {
-                    let _ = activity.send_event(Event::Agent(id, Signal::Activity));
+                    // Rapid task transitions need just one outstanding UI
+                    // event. Status and the cursor always read the latest value.
+                    if !posted.swap(true, Ordering::AcqRel) {
+                        let _ =
+                            activity.send_event(Event::Agent(id, Signal::Activity(posted.clone())));
+                    }
                 })
                 .with_harness_skill()
                 .with_browsers(self.browsers.clone())
@@ -847,7 +861,8 @@ impl App {
             return Ok(());
         };
         match signal {
-            Signal::Activity => {
+            Signal::Activity(posted) => {
+                posted.store(false, Ordering::Release);
                 // Read the latest state rather than replaying stale titles
                 // or model choices. No editor invalidation or focus change.
                 self.sync_tray();

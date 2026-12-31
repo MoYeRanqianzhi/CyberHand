@@ -187,6 +187,7 @@ impl Args {
                 let mut host = Desktop {
                     computer: &computer,
                     settings: &settings,
+                    activity: Default::default(),
                     worker,
                     token: &token,
                     options: self,
@@ -228,6 +229,7 @@ struct Desktop<'a> {
     browser: ScriptClient,
     computer: &'a Computer,
     settings: &'a DesktopSettings,
+    activity: crate::activity::Live,
     worker: Option<(Box<Config>, Vec<Input>)>,
     token: &'a StopToken,
     options: Args,
@@ -315,13 +317,19 @@ impl Desktop<'_> {
         let mut info = json!({});
         // A batch needs only its cursor title. Delegation must also load
         // previous turns, including those from an earlier exec invocation.
+        let step = self.activity.step(
+            "main",
+            call.cursor_name.as_deref(),
+            call.cursor_summary.as_deref(),
+        );
         let task = self
             .computer
-            .begin(
+            .begin_labeled(
                 &options,
                 origin,
                 self.settings.cursor.clone(),
                 Some(&call.task),
+                step.labels(),
                 &mut info,
             )
             .await?;
@@ -330,7 +338,7 @@ impl Desktop<'_> {
         let delivery = delivery(&mut info, out);
         // The caller owns the stop receipt. Never ask for a closing report
         // or let JavaScript resume after the user's stop shortcut.
-        let result = Box::pin(request.run(
+        let result = Box::pin(request.with_activity(step.worker()).run(
             task,
             &self.settings.stop,
             exec::StopRecipient::MainAgent,
@@ -391,9 +399,21 @@ impl Desktop<'_> {
         }
         let origin = options.resolve()?;
         let mut info = json!({});
+        let step = self.activity.step(
+            "main",
+            direct.cursor_name.as_deref(),
+            direct.cursor_summary.as_deref(),
+        );
         let task = self
             .computer
-            .begin_batch(&options, origin, self.settings.cursor.clone(), &mut info)
+            .begin_labeled(
+                &options,
+                origin,
+                self.settings.cursor.clone(),
+                None,
+                step.labels(),
+                &mut info,
+            )
             .await?;
         self.pin(task.session.id.clone(), out);
         self.token.check()?;

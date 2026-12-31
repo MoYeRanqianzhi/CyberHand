@@ -757,6 +757,13 @@ impl Call<'_> {
 
     async fn listen(&mut self, host: &mut Host, route: &Route) -> Result<Restart> {
         loop {
+            // After a tool batch the microphone may remain open for many
+            // minutes. Do not leave its last action on the idle pointer.
+            host.naming.live.phase(if self.turn.is_some() {
+                crate::activity::Phase::Thinking
+            } else {
+                crate::activity::Phase::Live
+            });
             let event = self
                 .event(self.turn.is_some())
                 .await?

@@ -248,6 +248,10 @@ pub trait Runtime {
     /// conversation or enter the prefix sent on the next attempt.
     fn retrying(&self, _attempt: usize, _delay: Duration) {}
 
+    /// A real checkpoint has work to do. Skip no-op compactions to
+    /// avoid a misleading status change on every budget check.
+    fn compacting(&self) {}
+
     /// Receipts live outside the model context. Observers may display
     /// them without invalidating an otherwise reusable prompt prefix.
     fn progress(&mut self, _progress: Progress) {}

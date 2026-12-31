@@ -1093,6 +1093,11 @@ impl App {
                 )
         );
         status["reload_pending"] = json!(self.reload_later.is_some());
+        // Activity is a fixed, localized work phase. Session titles and
+        // model-proposed pointer captions stay out of default status JSON.
+        if let Some(run) = &self.engine.run {
+            status["activity"] = json!(run.control.activity().summary);
+        }
         status["queued_messages"] = json!(
             self.engine
                 .run

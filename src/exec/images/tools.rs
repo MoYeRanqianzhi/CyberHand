@@ -13,7 +13,7 @@ use std::{
 };
 
 enum Job {
-    Desktop(Vec<Value>),
+    Desktop(super::Batch),
     Annotate(crate::annotations::Batch),
     Memory(memory::Operation),
     Screenshot,
@@ -234,8 +234,15 @@ pub(super) async fn dispatch(
                     "error":"Skipped after an earlier input failure. Inspect the target before continuing."})
             }
             Job::Desktop(batch) => 'desktop: {
-                let count = batch.len();
-                for (index, action) in batch.into_iter().enumerate() {
+                // Apply display metadata at dispatch. Preflight can reject
+                // an entire sequence without letting it affect the badge.
+                let _step = turn.naming.live.step(
+                    "main",
+                    batch.cursor_name.as_deref(),
+                    batch.cursor_summary.as_deref(),
+                );
+                let count = batch.actions.len();
+                for (index, action) in batch.actions.into_iter().enumerate() {
                     let summary = match super::super::deliver(operator, action).await {
                         Ok(summary) => summary,
                         Err(error) => {

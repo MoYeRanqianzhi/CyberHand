@@ -777,7 +777,11 @@ impl Runtime for Host {
             ui.progress(&self.metrics);
         }
     }
+    fn compacting(&self) {
+        self.naming.live.phase(crate::activity::Phase::Compacting);
+    }
     fn retrying(&self, attempt: usize, delay: std::time::Duration) {
+        self.naming.live.phase(crate::activity::Phase::Retrying);
         if let Some(ui) = &self.interaction {
             ui.retrying(attempt, delay);
         }
@@ -864,6 +868,7 @@ impl Runtime for Host {
             self.persistent || self.turns < 256,
             "agent turn limit reached without handoff"
         );
+        self.naming.live.phase(crate::activity::Phase::Thinking);
         let text = self.runtime_status(turn);
         let mut parts = self.next_media.clone();
         parts.push(Arc::new(Part::Text { text }));
@@ -905,6 +910,7 @@ impl Runtime for Host {
                 return self.reject(calls, "Call handoff or compact alone. No actions ran.");
             }
             return if calls[0].name == "handoff" {
+                self.naming.live.phase(crate::activity::Phase::Finishing);
                 self.finish(&calls[0])
             } else {
                 self.compact(&calls[0])
@@ -1308,6 +1314,7 @@ async fn run_request(
                 }
             }
             if let Some(call) = &mut duplex {
+                host.naming.prepare(&host.log, &request, false, None);
                 return tokio::select! {
                     biased;
                     result = stop => result,

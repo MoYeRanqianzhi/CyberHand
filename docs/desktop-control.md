@@ -343,6 +343,8 @@ if ($result.data.nodes.Count -eq 1 -and $result.data.nodes[0].ref_id) {
 
 **显示内容**　`use` 默认显示光标和名称，Agent、Harness 与 `exec` 默认还显示标题和实时摘要。`--cursor-detail pointer|name|title|summary` 可分别选择仅指针、名称、标题或摘要。直接操作时标题取自本地任务类别，输入文字的自动摘要只显示字符数。共享屏幕时可在 [`config.json`](configuration.md#configjson) 中指定 `cursor.detail` 为 `"name"` 隐去标题和摘要。把 `cursor.required` 设为 `true` 后，光标始终启用，并拒绝 `--no-cursor`。
 
+**实时变化**　模型任务的标题会随自动命名或 `/rename` 更新。操作时显示当前手势或[模型提供的简短说明](agent-and-exec.md#会话标题)，空闲时显示思考、工具调用、压缩或重试等阶段。仅文字对话不会额外创建光标。Rust 宿主可以用 `Computer::begin_labeled` 绑定独立的 `cursor::Labels`，之后更新文字不需要重新获取输入权限。
+
 **跨工具接续**　在 Harness 和 `cyberhand agent` 中，坐标光标首次显示后，同一次任务里的 `computer_use`、`computer_exec` 和子代理会接续使用它。等待模型回复时，光标跟随你的鼠标，其他坐标操作者仍需等待。任务结束、停止或主动等你回答问题时，空闲的坐标光标会让出控制权，下次坐标操作再重新显示；固定会话不会在两次任务之间占用鼠标。
 
 **短暂停留**　普通无障碍操作结束后，光标会在目标旁停留约 650 毫秒，同一任务的新操作会替换上一个短时标记。`use connect` 会保留位置明确的目标光标，直到它被替换、隐藏、停止或断开。单次 CLI 用一个短时辅助进程完成这段显示，辅助进程随后自行退出；常驻和嵌入模式直接在进程内绘制。

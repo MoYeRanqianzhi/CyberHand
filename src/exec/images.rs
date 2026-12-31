@@ -138,13 +138,23 @@ fn computer_tool(route: Route) -> Tool {
             "action":{"type":"object"}
         })
     };
+    let mut properties = json!({"actions":{"type":"array","minItems":1,"maxItems":32,
+                "items":{"type":"object","properties":fields,"required":required,"additionalProperties":false}}});
+    crate::direct::cursor_fields(&mut properties);
     Tool {
         name: "computer".into(),
         description: "Perform desktop actions in order. Stop the batch before any step that needs a fresh observation.".into(),
         parameters: json!({"type":"object","required":["actions"],"additionalProperties":false,
-            "properties":{"actions":{"type":"array","minItems":1,"maxItems":32,
-                "items":{"type":"object","properties":fields,"required":required,"additionalProperties":false}}}})
+            "properties":properties})
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    actions: Vec<Value>,
+    cursor_name: Option<String>,
+    cursor_summary: Option<String>,
 }
 
 fn desktop_batch(
@@ -152,16 +162,11 @@ fn desktop_batch(
     size: Option<[i32; 2]>,
     refs: &HashSet<String>,
     validate_keys: impl Fn(&crate::desktop::Action) -> Result<()>,
-) -> Result<Vec<Value>> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Batch {
-        actions: Vec<Value>,
-    }
+) -> Result<Batch> {
     // Only the outer diagnostic goes to the model. Parser and platform
     // errors may quote private text or values supplied by the desktop.
-    let batch: Batch =
-        serde_json::from_str(arguments).context("Supply only an actions array to computer.")?;
+    let batch: Batch = serde_json::from_str(arguments)
+        .context("Supply an actions array and optional cursor_name or cursor_summary strings.")?;
     ensure!(
         (1..=32).contains(&batch.actions.len()),
         "Supply 1 to 32 actions. To finish, call handoff separately."
@@ -209,7 +214,7 @@ fn desktop_batch(
                 .with_context(|| format!("actions[{i}] has invalid control arguments."))?;
         }
     }
-    Ok(batch.actions)
+    Ok(batch)
 }
 
 // Native calls have their own namespace. An object named "move" here can
@@ -608,6 +613,10 @@ impl Runtime for Driver<'_, '_> {
     }
 
     async fn observe(&mut self, info: agent::TurnInfo) -> Result<View> {
+        self.turn
+            .naming
+            .live
+            .phase(crate::activity::Phase::Observing);
         // Keep the control tree valid JSON and charge only the nodes that
         // fit. No screenshot is implied by a status-only on-demand turn.
         let view = self
@@ -634,7 +643,25 @@ impl Runtime for Driver<'_, '_> {
         let mut parts = Vec::with_capacity(2);
         parts.extend(view);
         parts.push(Arc::new(Part::Text { text }));
+        self.turn
+            .naming
+            .live
+            .phase(crate::activity::Phase::Thinking);
         Ok(View::Parts(parts))
+    }
+
+    fn retrying(&self, _attempt: usize, _delay: Duration) {
+        self.turn
+            .naming
+            .live
+            .phase(crate::activity::Phase::Retrying);
+    }
+
+    fn compacting(&self) {
+        self.turn
+            .naming
+            .live
+            .phase(crate::activity::Phase::Compacting);
     }
 
     async fn consume_delta(&mut self, text: &str) -> Result<bool> {
@@ -681,6 +708,9 @@ impl Runtime for Driver<'_, '_> {
         let mut reply = std::mem::take(&mut self.reply);
         let start = self.first_event;
         reply.finish(turn).await?;
+        if let Some(call) = calls.first() {
+            turn.naming.live.tool(&call.name);
+        }
         let mut outputs;
         if calls.is_empty() {
             if let Some(done) = reply.outcome()? {
@@ -851,6 +881,7 @@ mod tests {
         desktop_batch(arguments, size, &HashSet::from(["@sabc:e1".into()]), |_| {
             Ok(())
         })
+        .map(|batch| batch.actions)
     }
 
     #[test]
@@ -872,6 +903,27 @@ mod tests {
             json!([{"ref_id":"current","focused":true}])
         );
         assert_eq!(refs, HashSet::from(["current".to_owned()]));
+        Ok(())
+    }
+
+    #[test]
+    fn caption_fields_belong_to_the_batch_and_leave_actions_unchanged() -> Result<()> {
+        let request = json!({
+            "cursor_name":"Review", "cursor_summary":"Check totals",
+            "actions":[{"type":"click","at":[2,3]}]
+        });
+        let batch = desktop_batch(
+            &request.to_string(),
+            Some([80, 80]),
+            &HashSet::new(),
+            |_| Ok(()),
+        )?;
+        assert_eq!(batch.actions[0], request["actions"][0]);
+        assert_eq!(batch.cursor_name.as_deref(), Some("Review"));
+        assert_eq!(batch.cursor_summary.as_deref(), Some("Check totals"));
+        let schema = computer_tool(Route::Accessibility).parameters;
+        assert_eq!(schema["properties"]["cursor_name"]["maxLength"], 32);
+        assert_eq!(schema["properties"]["cursor_summary"]["maxLength"], 48);
         Ok(())
     }
 

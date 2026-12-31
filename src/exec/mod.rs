@@ -41,6 +41,7 @@ const STOP_ONLY: &str = "The user stopped the task. Task history is unavailable.
 const REPORT_LIMIT: usize = 8192;
 
 pub struct Request<'a> {
+    activity: Option<crate::activity::Live>,
     route: Route,
     line_actions: bool,
     client: Client,
@@ -129,6 +130,7 @@ impl<'a> Request<'a> {
         let route = model.route(input, vision)?;
         let client = Client::for_route(model, route, effort, model.key(home)?.as_deref())?;
         Ok(Self {
+            activity: None,
             route,
             // Realtime and the original complete image_url endpoint stream
             // desktop JSON lines. Provider APIs use native function calls.
@@ -137,6 +139,13 @@ impl<'a> Request<'a> {
             price: model.cost.clone(),
             task,
         })
+    }
+
+    /// A caller can share one pointer's presentation with a worker without
+    /// sharing its model, conversation, progress channel or other pointers.
+    pub(crate) fn with_activity(mut self, activity: crate::activity::Live) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     // Count only this delegation. The worker cannot control its parent's
@@ -188,6 +197,12 @@ impl<'a> Request<'a> {
         let mut naming = crate::activity::Naming::default();
         if recipient == StopRecipient::ExecutionModel {
             naming.prepare(&task.session, self.task, !live, None);
+            naming.live.attach(task.operator.ui.get_mut().labels()?);
+        } else if let Some(activity) = &self.activity {
+            naming.live = activity.clone();
+        }
+        if live {
+            naming.live.phase(crate::activity::Phase::Live);
         }
         task.session.record_event(
             "user",
@@ -385,6 +400,7 @@ impl Turn<'_> {
     // has a native tool call ID. Only a confirmed release makes it safe to
     // let the remote model inspect a pointer conflict and choose again.
     async fn act(&mut self, value: Value) -> Result<Option<Value>> {
+        let _step = self.naming.live.step("main", None, None);
         let result = deliver(self.operator, value).await;
         let notice = self.operator.take_pointer_notice();
         match result {

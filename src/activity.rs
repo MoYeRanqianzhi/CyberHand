@@ -1,9 +1,11 @@
 //! Display metadata belongs to one request. Never put it into tool results,
 //! the replayable journal, compaction input or the model's runtime status.
 use crate::session::{Session, title};
+use cyberhand_computer_use::cursor::Labels;
 use cyberhand_model_api::{Client, Prompt, Usage};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -24,8 +26,175 @@ pub struct Activity {
 #[derive(Default)]
 struct Display {
     activity: Activity,
+    // The host bounds the number of allocated pointer IDs. Only allocate
+    // presentation data when a real desktop lease is about to be opened.
+    pointers: BTreeMap<String, Pointer>,
+    chinese: bool,
     manual: bool,
     abort: Option<AbortHandle>,
+}
+
+/// Only fixed descriptions can reach status, the tray or an idle pointer.
+/// A tool can suggest text on its own badge, but arbitrary arguments,
+/// shell commands, model prose and private reasoning stay out of telemetry.
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Preparing,
+    Observing,
+    Thinking,
+    Compacting,
+    Retrying,
+    WaitingForReply,
+    Finishing,
+    Live,
+}
+
+impl Phase {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Preparing => ("正在准备", "Preparing"),
+            Self::Observing => ("正在查看桌面", "Observing desktop"),
+            Self::Thinking => ("正在思考", "Thinking"),
+            Self::Compacting => ("正在压缩上下文", "Compacting context"),
+            Self::Retrying => ("正在重试请求", "Retrying request"),
+            Self::WaitingForReply => ("等待回答", "Awaiting reply"),
+            Self::Finishing => ("正在整理结果", "Finishing"),
+            Self::Live => ("实时连接中", "Live session"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn pointer_names_and_overrides_are_scoped_and_cancel_safe() {
+        let live = Live::default();
+        live.language(true);
+        live.phase(Phase::Thinking);
+        let main = live.step("main", None, None);
+        let sheet = live.step("sheet", Some("财务"), Some("核对总数"));
+        let notes = live.step("notes", None, None);
+        let worker = sheet.worker();
+        let step = worker.step("main", Some("Other"), Some("Change name"));
+        live.rename("季度报告".into());
+        live.set_title(Some("Late automatic result".into()), false);
+        live.tool("shell");
+        assert_eq!(
+            live.snapshot(),
+            Activity {
+                title: Some("季度报告".into()),
+                summary: "正在执行命令".into()
+            }
+        );
+        {
+            let view = worker.0.display.lock().unwrap();
+            let badge = &view.pointers["main"];
+            assert!(badge.fixed_summary && badge.fixed_name);
+            assert_eq!(badge.name.as_deref(), Some("财务"));
+        }
+        drop((step, worker, sheet, notes));
+        {
+            let view = live.0.display.lock().unwrap();
+            assert!(view.pointers["main"].active && view.pointers["main"].name.is_none());
+            assert_eq!(view.pointers["notes"].name.as_deref(), Some("notes"));
+            assert!(!view.pointers["sheet"].active);
+            assert_eq!(view.pointers["sheet"].name.as_deref(), Some("财务"));
+        }
+        let _step = live.step("sheet", Some("password: private"), Some("bad\nline"));
+        assert_eq!(
+            live.0.display.lock().unwrap().pointers["sheet"]
+                .name
+                .as_deref(),
+            Some("财务")
+        );
+        drop(main);
+        live.phase(Phase::Thinking);
+        assert_eq!(live.snapshot().summary, "正在思考");
+    }
+
+    #[test]
+    fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
+        let live = Live::default();
+        let count = Arc::new(AtomicUsize::new(0));
+        let notified = count.clone();
+        live.listen(move || {
+            notified.fetch_add(1, Ordering::Relaxed);
+        });
+        live.tool("private-mcp-tool");
+        live.tool("another-private-tool");
+        assert_eq!(live.snapshot().summary, "Using tools");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(live.0.display.lock().unwrap().pointers.is_empty());
+    }
+}
+
+#[derive(Default)]
+struct Pointer {
+    labels: Labels,
+    name: Option<String>,
+    active: bool,
+    // A delegated worker shares just this badge. Respect a caption that
+    // the caller requested for the whole delegation, including its waits.
+    fixed_name: bool,
+    fixed_summary: bool,
+}
+
+/// A reservation serializes work on the same logical pointer. End this
+/// guard before releasing it so cancellation cannot erase a newer step.
+pub(crate) struct Step {
+    live: Live,
+    id: String,
+    fixed_name: bool,
+    fixed_summary: bool,
+}
+
+impl Step {
+    pub fn labels(&self) -> Labels {
+        self.live.0.display.lock().unwrap().pointers[&self.id]
+            .labels
+            .clone()
+    }
+
+    /// The parent keeps owning the title and the task-level name. Let
+    /// the worker publish its own stages only inside this reservation.
+    pub fn worker(&self) -> Live {
+        let display = self.live.0.display.lock().unwrap();
+        let pointer = &display.pointers[&self.id];
+        let worker = Live::default();
+        {
+            let mut view = worker.0.display.lock().unwrap();
+            view.chinese = display.chinese;
+            view.pointers.insert(
+                "main".into(),
+                Pointer {
+                    labels: pointer.labels.clone(),
+                    name: pointer.name.clone(),
+                    fixed_name: self.fixed_name,
+                    fixed_summary: self.fixed_summary,
+                    ..Pointer::default()
+                },
+            );
+        }
+        worker
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        let mut display = self.live.0.display.lock().unwrap();
+        let pointer = display.pointers.get_mut(&self.id).expect("active pointer");
+        pointer.active = false;
+        // Worker names can change inside the task. Restore this owner's
+        // last choice before the next idle frame, even after cancellation.
+        pointer.labels.set_name(pointer.name.as_deref());
+        if !pointer.fixed_summary {
+            let labels = pointer.labels.clone();
+            labels.set_summary(Some(&display.activity.summary));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -54,6 +223,105 @@ impl Live {
         }
     }
 
+    pub fn language(&self, chinese: bool) {
+        self.0.display.lock().unwrap().chinese = chinese;
+    }
+
+    pub fn phase(&self, phase: Phase) {
+        self.describe(phase.label());
+    }
+
+    pub fn tool(&self, name: &str) {
+        self.describe(match name {
+            "read" => ("正在读取文件", "Reading files"),
+            "glob" | "grep" => ("正在查找文件", "Searching files"),
+            "edit" | "write" => ("正在编辑文件", "Editing files"),
+            "shell" => ("正在执行命令", "Running command"),
+            "run" => ("正在运行脚本", "Running script"),
+            "computer" | "computer_use" => ("正在操作桌面", "Using desktop"),
+            "computer_exec" => ("正在执行桌面任务", "Running desktop task"),
+            "browser" => ("正在操作浏览器", "Using browser"),
+            "annotate" => ("正在批注", "Annotating"),
+            "webfetch" | "websearch" | "web_search" => ("正在查阅网页", "Checking the web"),
+            "wait" => ("等待后台任务", "Waiting for tasks"),
+            "send" | "subagent" => ("正在分派任务", "Coordinating tasks"),
+            "show" => ("正在展示内容", "Showing results"),
+            "speak" => ("正在播报", "Speaking"),
+            "handoff" => Phase::Finishing.label(),
+            "screenshot" => Phase::Observing.label(),
+            _ => ("正在使用工具", "Using tools"),
+        });
+    }
+
+    fn describe(&self, (zh, en): (&str, &str)) {
+        let mut display = self.0.display.lock().unwrap();
+        let text = if display.chinese { zh } else { en };
+        if display.activity.summary == text {
+            return;
+        }
+        text.clone_into(&mut display.activity.summary);
+        for pointer in display.pointers.values() {
+            if !pointer.active && !pointer.fixed_summary {
+                pointer.labels.set_summary(Some(text));
+            }
+        }
+        drop(display);
+        self.notify();
+    }
+
+    /// Standalone exec starts with the CLI's existing overlay. Attach
+    /// without resetting its selected detail, input mode or visibility.
+    pub fn attach(&self, labels: Labels) {
+        let mut display = self.0.display.lock().unwrap();
+        labels.set(
+            None,
+            display.activity.title.as_deref(),
+            Some(&display.activity.summary),
+        );
+        display.pointers.insert(
+            "main".into(),
+            Pointer {
+                labels,
+                ..Pointer::default()
+            },
+        );
+    }
+
+    pub fn step(&self, id: &str, name: Option<&str>, summary: Option<&str>) -> Step {
+        let name = name.and_then(title::suggested_title);
+        let summary = summary.and_then(title::suggested_title);
+        let mut display = self.0.display.lock().unwrap();
+        let Display {
+            pointers, activity, ..
+        } = &mut *display;
+        let pointer = pointers.entry(id.into()).or_insert_with(|| {
+            let labels = Labels::default();
+            labels.set_title(activity.title.as_deref());
+            Pointer {
+                labels,
+                name: (id != "main").then(|| id.to_owned()),
+                ..Pointer::default()
+            }
+        });
+        pointer.active = true;
+        let fixed_name = pointer.fixed_name || name.is_some();
+        if !pointer.fixed_name && name.is_some() {
+            pointer.name = name;
+        }
+        pointer.labels.set_name(pointer.name.as_deref());
+        if !pointer.fixed_summary {
+            // No suggested text means that native gestures can describe
+            // themselves until this batch ends. Never display typed text.
+            pointer.labels.set_summary(summary.as_deref());
+        }
+        Step {
+            live: self.clone(),
+            id: id.into(),
+            fixed_name,
+            fixed_summary: pointer.fixed_summary || summary.is_some(),
+        }
+    }
+
     pub fn rename(&self, name: String) {
         self.set_title(Some(name), true);
     }
@@ -69,6 +337,9 @@ impl Live {
             return;
         }
         if display.activity.title != name {
+            for pointer in display.pointers.values() {
+                pointer.labels.set_title(name.as_deref());
+            }
             display.activity.title = name;
             drop(display);
             self.notify();
@@ -95,6 +366,7 @@ impl Naming {
         generate: bool,
         background: Option<Handle>,
     ) {
+        self.live.phase(Phase::Preparing);
         let Some(store) = log
             .log_path()
             .parent()
