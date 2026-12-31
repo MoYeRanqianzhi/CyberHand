@@ -114,6 +114,14 @@ pub(crate) async fn socket(raw: &str, key: Option<&str>, max: usize) -> Result<S
 }
 
 impl Service {
+    // Compare every service attribute except the switch being edited. A
+    // new transport field must also narrow consent without another change.
+    pub(super) fn same_service(&self, expected: &Self) -> bool {
+        let mut configured = self.clone();
+        configured.enabled = expected.enabled;
+        &configured == expected
+    }
+
     pub fn validate(&self) -> Result<()> {
         let (wake, _) = endpoint(&self.url, true)?;
         let turn = self

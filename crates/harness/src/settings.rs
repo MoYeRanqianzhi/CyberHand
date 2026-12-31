@@ -48,6 +48,27 @@ pub(super) struct PendingReload {
 }
 
 impl PendingReload {
+    /// A temporary opt-in only covers the service shown when the user
+    /// clicked. A queued file reload can replace its endpoint, credential
+    /// source, keyword list or turn detector while a take is in progress.
+    /// Replaying "on" in that case would start sending audio elsewhere.
+    pub fn reconcile_wake(
+        &mut self,
+        previous: Option<&crate::voice::Service>,
+        loaded: Option<&crate::voice::Service>,
+    ) -> bool {
+        if !self.overrides.contains(&Setting::VoiceWake(true)) {
+            return true;
+        }
+        if let (Some(previous), Some(loaded)) = (previous, loaded)
+            && loaded.same_service(previous)
+        {
+            return true;
+        }
+        self.remember(&Setting::VoiceWake(false), false);
+        false
+    }
+
     pub fn remember(&mut self, next: &Setting, saved: bool) {
         self.overrides.retain(|old| match (old, next) {
             (Setting::Shortcut(left, _), Setting::Shortcut(right, _)) => left != right,
@@ -487,14 +508,13 @@ impl Setting {
                 // Never enable a replacement service edited on disk while
                 // this menu was open. Switching off always remains safe.
                 if *enabled {
-                    let mut current = parse(&updated)?
+                    let current = parse(&updated)?
                         .1
                         .voice_wake
                         .context("missing voice service")?;
                     let expected = service.context("voice service changed")?;
-                    current.enabled = expected.enabled;
                     ensure!(
-                        &current == expected,
+                        current.same_service(expected),
                         "voice service changed, reload settings"
                     );
                 }
@@ -677,6 +697,24 @@ mod tests {
                 Setting::VoiceWake(false)
             ]
         );
+    }
+
+    #[test]
+    fn deferred_voice_consent_does_not_follow_a_new_service() -> Result<()> {
+        let original: crate::voice::Service = serde_json::from_str(
+            r#"{"url":"ws://localhost/wake","keywords":"Wake up","enabled":true}"#,
+        )?;
+        let mut disk = original.clone();
+        disk.enabled = false;
+        let mut reload = PendingReload::default();
+        reload.remember(&Setting::VoiceWake(true), false);
+        assert!(reload.reconcile_wake(Some(&original), Some(&disk)));
+        disk.turn_url = Some("http://localhost/other".into());
+        assert!(!reload.reconcile_wake(Some(&original), Some(&disk)));
+        assert_eq!(reload.overrides, [Setting::VoiceWake(false)]);
+        // Revocation stays safe even when the old service disappeared.
+        assert!(reload.reconcile_wake(Some(&original), None));
+        Ok(())
     }
 
     #[test]

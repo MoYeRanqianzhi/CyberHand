@@ -1933,6 +1933,16 @@ impl App {
         }
         // Withdrawing microphone consent takes effect before any disk I/O.
         // A failed write must never keep the current listener running.
+        // Also record the local opt-out before attempting the write. A
+        // successful save below removes it, but an older queued reload
+        // must not undo it on error and restart capture in the background.
+        if matches!(
+            setting,
+            Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false)
+        ) && let Some(pending) = &mut self.reload_later
+        {
+            pending.remember(&setting, false);
+        }
         match setting {
             Setting::VoiceWake(false) => self.set_voice_wake(false),
             Setting::AutoRecordNextTurn(false) => self.set_auto_record(false),
@@ -2897,11 +2907,14 @@ impl App {
     }
 
     fn finish_reload(&mut self, mut pending: settings::PendingReload) -> Result<()> {
+        let previous = self.controls.app.voice_wake.clone();
         self.change_profile(Command::Reload)?;
+        let wake_unchanged =
+            pending.reconcile_wake(previous.as_ref(), self.controls.app.voice_wake.as_ref());
         // Restore the selection first so a temporary effort is applied
         // to the right model. A removed model or shortcut conflict must
         // not prevent independent overrides (including mute) from landing.
-        let mut failed = false;
+        let mut failed = !wake_unchanged;
         pending
             .overrides
             .sort_by_key(|s| !matches!(s, Setting::Model(_)));
