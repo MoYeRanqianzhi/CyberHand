@@ -423,9 +423,13 @@ impl Engine {
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
             let activity = proxy.clone();
+            let titles = proxy.clone();
             let posted = Arc::new(AtomicBool::new(false));
             let ui = ui
                 .with_chinese_activity(controls.chinese)
+                .with_title_listener(move |session, title| {
+                    let _ = titles.send_event(Event::TitleSaved(session, title));
+                })
                 .with_activity_listener(move || {
                     // Rapid task transitions need just one outstanding UI
                     // event. Status and the cursor always read the latest value.

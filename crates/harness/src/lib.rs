@@ -3671,6 +3671,18 @@ impl ApplicationHandler<Event> for App {
                 self.replayed(token, success);
                 None
             }
+            Event::TitleSaved(session, title) => {
+                // Metadata can outlive the run that initiated it. Control
+                // validates the actual admitted session and manual edits
+                // before updating the current overlay and tray.
+                if let Some(run) = &self.engine.run
+                    && !run.stopping
+                    && self.controls.app.pinned_session.as_deref() == Some(&session)
+                {
+                    run.control.title_suggested(&session, title);
+                }
+                None
+            }
             Event::Agent(id, signal) => {
                 let result = self.agent_event(events, id, signal);
                 self.check(events, result);

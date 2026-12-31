@@ -197,18 +197,36 @@ pub(super) fn apply(home: &Path, items: &mut [Summary]) {
 /// A saved name is authoritative even if a late model response arrives
 /// between the user's confirmation and the next frame of the editor.
 pub fn rename(home: &Path, id: &str, title: &str) -> Result<String> {
-    save(home, id, manual_title(title)?, true)
+    save(home, id, manual_title(title)?, true, || true)
 }
 
 /// Only the first automatic result can name a session. Return the winning
 /// name to the caller so its cursor never displays a stale suggestion.
 pub fn name_if_missing(home: &Path, id: &str, suggestion: &str) -> Result<String> {
-    let title =
-        suggested_title(suggestion).ok_or_else(|| anyhow::anyhow!("invalid session title"))?;
-    save(home, id, title, false)
+    name_if_current(home, id, suggestion, || true)
 }
 
-fn save(home: &Path, id: &str, title: String, manual: bool) -> Result<String> {
+/// A background worker may be waiting for disk or another writer while
+/// its caller cancels. Check again under the lock, immediately before the
+/// append. The predicate must not perform I/O or acquire the index lock.
+pub fn name_if_current(
+    home: &Path,
+    id: &str,
+    suggestion: &str,
+    current: impl FnOnce() -> bool,
+) -> Result<String> {
+    let title =
+        suggested_title(suggestion).ok_or_else(|| anyhow::anyhow!("invalid session title"))?;
+    save(home, id, title, false, current)
+}
+
+fn save(
+    home: &Path,
+    id: &str,
+    title: String,
+    manual: bool,
+    current: impl FnOnce() -> bool,
+) -> Result<String> {
     Session::preview(home, id)?;
     // The session writer does not serialize different sessions. Keep this
     // short lock separate so readers on Windows can still open the index.
@@ -216,10 +234,12 @@ fn save(home: &Path, id: &str, title: String, manual: bool) -> Result<String> {
     // A foreground rename can coincide with a suggestion's final write.
     // Give that short critical section a chance to finish, without hanging
     // the window indefinitely if another process holds the lock.
-    for attempt in 0.. {
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(if manual { 100 } else { 20 });
+    loop {
         match guard.try_lock() {
             Ok(()) => break,
-            Err(std::fs::TryLockError::WouldBlock) if attempt < 5 => {
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < limit => {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             Err(err) => return Err(err.into()),
@@ -246,6 +266,7 @@ fn save(home: &Path, id: &str, title: String, manual: bool) -> Result<String> {
     };
     serde_json::to_writer(&mut bytes, &record)?;
     bytes.push(b'\n');
+    ensure!(current(), "title request cancelled");
     file.write_all(&bytes)?;
     Ok(record.title)
 }
@@ -303,6 +324,8 @@ mod tests {
             json!({"first_kept_id":log.next_id()}),
         )?;
         let original = std::fs::read(log.log_path())?;
+        assert!(name_if_current(home.path(), &id, "Cancelled", || false).is_err());
+        assert_eq!(lookup(home.path(), &id)?, None);
         name_if_missing(home.path(), &id, "Budget review")?;
         assert_eq!(
             Session::summary(home.path(), &id)?.title.as_deref(),

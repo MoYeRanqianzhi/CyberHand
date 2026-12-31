@@ -474,6 +474,73 @@ async fn naming_reuses_the_first_turn_and_manual_names_survive_resume() -> Resul
 }
 
 #[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
+async fn delayed_naming_follows_the_session_without_delaying_another_turn() -> Result<()> {
+    use cyberhand::agent::{
+        self, Message, Part,
+        interaction::{Event, Interaction},
+    };
+    let peer = Peer::listen(false).await?;
+    let admit = |event| {
+        if let Event::Ready { accept, .. } = event {
+            accept.send(Ok(())).unwrap();
+        }
+        Ok(())
+    };
+    let (_, ui) = Interaction::new(false, admit);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let first = peer.harness_request(
+        ui.with_title_runtime(tokio::runtime::Handle::current())
+            .with_title_listener(move |id, name| {
+                tx.send((id, name)).unwrap();
+            }),
+    )?;
+    let (receipt, title) = tokio::try_join!(first, async {
+        peer.request().await?.handoff("done").await?;
+        peer.request().await
+    })?;
+    assert!(title.naming());
+    let session = receipt["session"].as_str().unwrap().to_string();
+    let (control, ui) = Interaction::new(false, admit);
+    let home = peer.root.path();
+    let second = agent::run_interactive(
+        home.to_owned(),
+        cyberhand::config::Config::read(home)?,
+        agent::Options {
+            session: Some(session.clone()),
+            ..Default::default()
+        },
+        Message {
+            voice: false,
+            content: vec![Part::Text {
+                text: "follow up".into(),
+            }],
+        },
+        ui,
+    );
+    let (receipt, ()) = tokio::try_join!(second, async {
+        let request = peer.request().await?;
+        let pending = control.activity().title;
+        control.title_suggested("other", "Wrong pin".into());
+        assert_eq!(control.activity().title, pending);
+        title.say("Late title").await?;
+        let (id, name) = timeout(Duration::from_secs(3), rx.recv())
+            .await?
+            .context("missing title")?;
+        assert_eq!(id, session);
+        control.title_suggested(&id, name.clone());
+        assert_eq!(control.activity().title.as_deref(), Some("Late title"));
+        cyberhand::session::title::rename(&home.join("agent"), &id, "Manual edit")?;
+        control.title_changed(&id, "Manual edit".into());
+        control.title_suggested(&id, name);
+        assert_eq!(control.activity().title.as_deref(), Some("Manual edit"));
+        request.handoff("done").await
+    })?;
+    assert_eq!(receipt["title"], "Manual edit");
+    Ok(())
+}
+
+#[tokio::test]
 async fn naming_has_no_execution_authority_or_retry_budget() -> Result<()> {
     for reject in [true, false] {
         let peer = Peer::listen(false).await?;

@@ -1410,6 +1410,12 @@ async fn run_request(
             }
         })
         .await;
+    // Revoke the auxiliary title request before any asynchronous cleanup.
+    // Releasing a browser or reaping a process may take longer than the
+    // model response. Neither should let metadata outlive a stopped task.
+    if env.user_stopped() || result.is_err() {
+        host.naming = Default::default();
+    }
     drop(local);
     // Drop active tasks first, then restore any pointer that was waiting
     // between tools. A text-only closing request must never retain input.
@@ -1427,8 +1433,6 @@ async fn run_request(
         }
         return result;
     }
-    // Revoke metadata inference before making any permitted stop report.
-    host.naming = Default::default();
     let had_jobs = !host.jobs.is_empty() || host.script_context.is_some();
     host.jobs.clear();
     if is_duplex {

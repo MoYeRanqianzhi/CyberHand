@@ -427,6 +427,15 @@ impl Control {
         self.0.activity.snapshot()
     }
 
+    /// A previous request can finish naming the same conversation after
+    /// this request has begun. Never let it rename another pin or replace
+    /// the user's edit.
+    pub fn title_suggested(&self, session: &str, name: String) {
+        if self.0.model.get().is_some_and(|(_, id)| id == session) {
+            self.0.activity.suggestion(name);
+        }
+    }
+
     /// Reflect an already persisted user edit. A stale control for a
     /// different pin must never receive the new conversation's name.
     pub fn title_changed(&self, session: &str, name: String) {
@@ -676,6 +685,16 @@ impl Interaction {
     /// title request alive after the short-lived foreground worker exits.
     pub fn with_title_runtime(mut self, handle: tokio::runtime::Handle) -> Self {
         self.title_runtime = Some(handle);
+        self
+    }
+
+    /// Notify a resident editor of one saved title. The application can
+    /// route it by session even if the originating request has retired.
+    pub fn with_title_listener(
+        self,
+        saved: impl Fn(String, String) + Send + Sync + 'static,
+    ) -> Self {
+        self.shared.activity.on_title(saved);
         self
     }
 

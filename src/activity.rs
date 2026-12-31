@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -31,8 +34,16 @@ struct Display {
     pointers: BTreeMap<String, Pointer>,
     chinese: bool,
     question: Option<Phase>,
-    manual: bool,
+    titled: bool,
     abort: Option<AbortHandle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleSource {
+    Local,
+    Suggested,
+    Saved,
+    Manual,
 }
 
 /// Only fixed descriptions can reach status, the tray or an idle pointer.
@@ -72,6 +83,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn title_priority_survives_out_of_order_startup_and_completion() {
+        let live = Live::default();
+        live.suggestion("First turn".into());
+        live.set_title(Some("Fallback".into()), TitleSource::Local);
+        assert_eq!(live.snapshot().title.as_deref(), Some("First turn"));
+        live.set_title(Some("On disk".into()), TitleSource::Saved);
+        live.suggestion("Late suggestion".into());
+        assert_eq!(live.snapshot().title.as_deref(), Some("On disk"));
+        live.rename("Edited".into());
+        live.set_title(Some("Old snapshot".into()), TitleSource::Saved);
+        live.suggestion("Another event".into());
+        assert_eq!(live.snapshot().title.as_deref(), Some("Edited"));
+    }
+
+    #[test]
     fn a_question_restores_the_script_phase_even_after_cancellation() {
         let live = Live::default();
         live.tool("run");
@@ -86,7 +112,7 @@ mod tests {
         drop(prompt);
         assert_eq!(live.snapshot().summary, "Finishing");
     }
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn pointer_names_and_overrides_are_scoped_and_cancel_safe() {
@@ -99,7 +125,7 @@ mod tests {
         let worker = sheet.worker();
         let step = worker.step("main", Some("Other"), Some("Change name"));
         live.rename("季度报告".into());
-        live.set_title(Some("Late automatic result".into()), false);
+        live.suggestion("Late automatic result".into());
         live.tool("shell");
         assert_eq!(
             live.snapshot(),
@@ -219,8 +245,12 @@ impl Drop for Step {
 #[derive(Default)]
 struct Shared {
     display: Mutex<Display>,
+    cancelled: AtomicBool,
+    title_saved: OnceLock<TitleSink>,
     changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
+
+type TitleSink = Box<dyn Fn(String, String) + Send + Sync>;
 
 /// The editor and the agent see the same last value. Notifications contain
 /// no copies of text and never hold a UI or desktop lock while posting.
@@ -264,6 +294,10 @@ impl Live {
     pub fn yielding_desktop(&self) -> QuestionStatus {
         self.question(Some(Phase::YieldingDesktop));
         QuestionStatus(self.clone())
+    }
+
+    pub fn on_title(&self, saved: impl Fn(String, String) + Send + Sync + 'static) {
+        let _ = self.0.title_saved.set(Box::new(saved));
     }
 
     pub fn listen(&self, changed: impl Fn() + Send + Sync + 'static) {
@@ -375,19 +409,29 @@ impl Live {
         }
     }
 
-    pub fn rename(&self, name: String) {
-        self.set_title(Some(name), true);
+    pub fn suggestion(&self, name: String) {
+        self.set_title(Some(name), TitleSource::Suggested);
     }
 
-    fn set_title(&self, name: Option<String>, manual: bool) {
+    pub fn rename(&self, name: String) {
+        self.set_title(Some(name), TitleSource::Manual);
+    }
+
+    fn set_title(&self, name: Option<String>, source: TitleSource) {
         let mut display = self.0.display.lock().unwrap();
-        if manual {
-            display.manual = true;
+        // A late callback can arrive as the foreground worker is reading
+        // its initial title. Compare and update under the same lock.
+        if (display.titled && source != TitleSource::Manual)
+            || (display.activity.title.is_some() && source == TitleSource::Local)
+        {
+            return;
+        }
+        if matches!(source, TitleSource::Manual | TitleSource::Saved) {
+            display.titled = true;
+            self.0.cancelled.store(true, Ordering::Release);
             if let Some(job) = display.abort.take() {
                 job.abort();
             }
-        } else if display.manual {
-            return;
         }
         if display.activity.title != name {
             for pointer in display.pointers.values() {
@@ -436,18 +480,21 @@ impl Naming {
             self.store = Some(store.to_owned());
             self.background = background;
         }
-        let subject = existing
-            .ok()
-            .flatten()
-            .or_else(|| title::local_title(log.goal(request)));
-        self.live.set_title(subject, false);
+        // A persisted title outranks a late event from a previous run.
+        // A manual rename can also have happened during admission.
+        if let Ok(Some(name)) = existing {
+            self.live.set_title(Some(name), TitleSource::Saved);
+        } else {
+            self.live
+                .set_title(title::local_title(log.goal(request)), TitleSource::Local);
+        }
     }
 
     pub fn start(&mut self, client: &Client, id: &str, prompt: &Prompt<'_>) {
         let Some(store) = self.store.take() else {
             return;
         };
-        if self.live.0.display.lock().unwrap().manual {
+        if self.live.0.display.lock().unwrap().titled {
             return;
         }
         let Ok(request) = client.title_request(id, prompt) else {
@@ -456,22 +503,34 @@ impl Naming {
         let id = id.to_owned();
         let live = self.live.clone();
         let work = async move {
+            if live.0.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
             let (name, usage) = request.await.ok()?;
-            // Do not let a slow disk delay a model event or a stop key.
-            // name_if_missing rechecks under the index lock even when a
-            // foreground rename raced a write already submitted to the OS.
-            if let Ok(Ok(name)) =
-                tokio::task::spawn_blocking(move || title::name_if_missing(&store, &id, &name))
-                    .await
+            // An aborted JoinHandle cannot unschedule a blocking file
+            // operation. The index also checks cancellation under its lock.
+            let owner = live.clone();
+            let pin = id.clone();
+            let stored = tokio::task::spawn_blocking(move || {
+                title::name_if_current(&store, &pin, &name, || {
+                    !owner.0.cancelled.load(Ordering::Acquire)
+                })
+            })
+            .await;
+            if let Ok(Ok(name)) = stored
+                && !live.0.cancelled.load(Ordering::Acquire)
             {
-                live.set_title(Some(name), false);
+                live.suggestion(name.clone());
+                if let Some(saved) = live.0.title_saved.get() {
+                    saved(id, name);
+                }
             }
             Some(usage)
         };
         let handle = self.background.clone().unwrap_or_else(Handle::current);
         let task = handle.spawn(work);
         let mut display = self.live.0.display.lock().unwrap();
-        if display.manual {
+        if display.titled {
             task.abort();
         } else {
             display.abort = Some(task.abort_handle());
@@ -491,7 +550,10 @@ impl Naming {
                 Ok(Ok(Some(usage))) if usage != Usage::default() => {
                     receipt["title_usage"] = json!(usage);
                 }
-                Err(_) => job.abort(),
+                Err(_) => {
+                    self.live.0.cancelled.store(true, Ordering::Release);
+                    job.abort();
+                }
                 _ => {}
             }
         }
@@ -508,6 +570,7 @@ impl Drop for Naming {
         // A stop, failed task or abandoned caller cannot leave an extra
         // model request running. Dropping a JoinHandle alone detaches it.
         if let Some(job) = &self.task {
+            self.live.0.cancelled.store(true, Ordering::Release);
             job.abort();
         }
     }

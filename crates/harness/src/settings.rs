@@ -151,11 +151,11 @@ impl Controls {
                 // useful subject. Distinguish these from an unused /new.
                 let label = s.title.unwrap_or_else(|| {
                     match s.first_request.as_deref() {
-                        None => self.tr("新会话", "New conversation"),
+                        None if !s.has_records => self.tr("新会话", "New conversation"),
                         Some(t) if t.starts_with("[Spoken user instruction]") => {
                             self.tr("语音会话", "Voice conversation")
                         }
-                        Some(_) => self.tr("未命名会话", "Untitled conversation"),
+                        _ => self.tr("未命名会话", "Untitled conversation"),
                     }
                     .into()
                 });

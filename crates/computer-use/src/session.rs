@@ -678,6 +678,9 @@ pub fn directory() -> Result<String> {
 /// acquire the writer lock, repair a tail or materialize the history.
 pub struct Summary {
     pub id: String,
+    /// A large or private first entry can have no usable preview. The
+    /// picker must still distinguish that journal from a fresh /new.
+    pub has_records: bool,
     pub first_request: Option<String>,
     /// A saved name or the first request's short local subject.
     pub title: Option<String>,
@@ -799,6 +802,7 @@ impl Session {
         let start = line.len() as u64;
         let mut line = line.into_bytes();
         line.clear();
+        let has_records = reader.get_ref().get_ref().metadata()?.len() > start;
         let first_request = reader
             .read_until(b'\n', &mut line)
             .ok()
@@ -807,6 +811,7 @@ impl Session {
             .map(|entry| entry.text.chars().take(140).collect());
         Ok(Summary {
             id: meta.session,
+            has_records,
             title: first_request.as_deref().and_then(title::local_title),
             first_request,
         })
@@ -1597,9 +1602,13 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, a.id);
         assert_eq!(rows[0].first_request.as_deref(), Some("first question"));
-        let b = Session::open(home, None, false, "".into(), "".into())?;
+        let mut b = Session::open(home, None, false, "".into(), "".into())?;
         assert_eq!(Session::recent(home, 1)?.len(), 1);
-        assert!(Session::summary(home, &b.id)?.first_request.is_none());
+        let fresh = Session::summary(home, &b.id)?;
+        assert!(!fresh.has_records && fresh.first_request.is_none());
+        b.record("user", &"a".repeat(70 << 10))?;
+        let large = Session::summary(home, &b.id)?;
+        assert!(large.has_records && large.first_request.is_none());
         Ok(())
     }
 

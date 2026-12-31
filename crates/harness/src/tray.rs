@@ -33,6 +33,7 @@ pub enum Event {
         anyhow::Result<crate::picker::Recall>,
     ),
     Agent(u64, crate::runtime::Signal),
+    TitleSaved(String, String),
     Transcript(u64, anyhow::Result<String>),
     Spoken(u64, anyhow::Result<()>),
     Snipped(
