@@ -1,0 +1,161 @@
+"""Publish local-only learning materials, timed from the final recorded voices.
+
+The viewer uses embedded chapter data, not fetch(), so the folder can be
+opened from disk or copied to a classroom with no web server. No third-party
+player, analytics, model key or operating-system font is required to render.
+"""
+from argparse import ArgumentParser
+from html import escape
+from pathlib import Path
+import json
+
+from PIL import Image
+import skia as sk
+
+from course import ASSETS, LANG, LEXICON, RELEASE, ROOT, spoken
+from film import groups, index
+from art import paper, pens
+from notes import docs
+from stage import hero
+from timeline import cut
+
+BASE = "CyberHand-01"
+TITLE = {"zh":"安装与配置", "en":"Installation and setup"}
+
+
+def stamp(s, vtt=False):
+    whole, ms = divmod(round(s*1000),1000)
+    hours, rem = divmod(whole,3600)
+    m, sec = divmod(rem,60)
+    return f"{hours:02d}:{m:02d}:{sec:02d}"+("." if vtt else ",")+f"{ms:03d}"
+
+
+def clock(s):
+    # Navigation chapter text points to the start of the dissolve. The
+    # exact fractional time remains available in the MP4 and in the player.
+    m, t = divmod(int(s),60)
+    return f"{m:02d}:{t:02d}"
+
+
+def save(folder,name,value):
+    target=folder/name
+    target.write_text(value.rstrip()+"\n",encoding="utf-8",newline="\n")
+    return target
+
+
+def subtitles(cues,vtt):
+    rows=["WEBVTT\n"] if vtt else []
+    num=1
+    last=0.
+    for c in cues:
+        for a,b,text in c.subs:
+            assert c.start+a >= last-1e-4 and b>a
+            last=c.start+b
+            if not vtt:
+                rows.append(str(num))
+            rows.extend([stamp(c.start+a,vtt)+" --> "+stamp(last,vtt),
+                         escape(text,quote=False) if vtt else text,""])
+            num+=1
+    return "\n".join(rows)+"\n"
+
+
+def write_notes(folder,cues,edition):
+    lang=cues[0].lang
+    z=lang=="zh"
+    suffix=BASE+"-"+lang
+    title="CyberHand 01  ·  "+TITLE[lang]
+    label=LANG[lang]
+    credit=("曼波 · AI 合成配音" if z else "Manbo · AI-generated narration")
+    talk=[f"# {title}", "", f"{label}  ·  {credit}", ""]
+    tts=["# CyberHand 01  ·  中国话 TTS 读音稿","",
+         "录制时逐段读取下方文本。字幕、讲义和屏幕拼写以正字讲稿为准。", ""]
+    aid=[f"# {title}","",credit,"",
+         ("安装方式选一种，模型配置选一家。配置后跳到「发送第一条消息」。" if z else
+          "Pick one installation method and one provider. Finish at Send your first message."),""]
+    table=index(cues)
+    lines=[]
+    flat=[]
+    for item,group in zip(table,groups(cues),strict=True):
+        at=clock(item["start"])
+        name=item["title"]
+        row=docs(item["id"],lang)
+        lines.append(at+"  "+name)
+        item.update(row)
+        item["cues"]=[]
+        heading=f"## {at}  {name}"
+        aid.extend([heading,"",row["intro"],""])
+        for caption,value in row["fields"]:
+            aid.extend(["**"+caption+"**","","```text",value,"```",""])
+        aid.extend(["- "+v for v in row["tips"]])
+        aid.extend(["","  ·  ".join(f"[{v}]({url})" for v,url in row["links"]), ""])
+        talk.extend([heading,""])
+        tts.extend([heading,""])
+        for c in group:
+            item["cues"].append([c.start,c.row[lang]])
+            flat.append({"id":c.row["id"],"at":round(c.start,4),
+                         "seconds":round(c.duration,4),"copy":c.row[lang]})
+            talk.extend([c.row[lang],""])
+            tts.extend([f"### {c.row['id']}","",spoken(c.row,"zh"),""])
+    aid.extend(["---","",("配音使用 KdaiP 的 BertVITS2pp 曼波权重。制作时合成并剪辑，公开发布请保留 AI 合成说明。"
+                         if z else "AI speech made with KdaiP’s BertVITS2pp Manbo weights. Keep the AI disclosure when publishing."),
+                "", "[BertVITS2pp](https://github.com/KdaiP/BertVITS2pp) · "
+                "[Manbo](https://huggingface.co/KdaiP/BertVITS2pp_finetuned) · "
+                "[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)"])
+    save(folder,suffix+".srt",subtitles(cues,False))
+    save(folder,suffix+".vtt",subtitles(cues,True))
+    save(folder,suffix+"-script.md","\n".join(talk))
+    save(folder,suffix+"-guide.md","\n".join(aid))
+    save(folder,suffix+"-chapters.txt","\n".join(lines))
+    save(folder,suffix+"-timing.json",json.dumps(flat,indent=2,ensure_ascii=False))
+    if z:
+        tts.extend(["## 读音词典",""])
+        for line in LEXICON.read_text(encoding="utf-8").splitlines():
+            val=json.loads(line)
+            tts.append(f"- {val['word']}  ·  {val['pinyin']}")
+        save(folder,suffix+"-tts.md","\n".join(tts))
+    # Make a poster without touching the editor, any window or a display.
+    surface,canvas=paper(1600)
+    hero(canvas,cues[0].at(3.15))
+    pixel=surface.makeImageSnapshot().toarray(colorType=sk.ColorType.kRGBA_8888_ColorType)
+    Image.fromarray(pixel).convert("RGB").save(folder/(suffix+".jpg"),quality=94,subsampling=0)
+    edition[lang]=dict(name=label,title=title,duration=table[-1]["end"],chapters=table)
+    print(lang,len(cues),"takes,",len(table),"chapters,",clock(table[-1]["end"]),flush=True)
+
+
+def publish(folder=RELEASE,fps=30,raw=False):
+    folder.mkdir(parents=True,exist_ok=True)
+    data={}
+    for lang in LANG:
+        write_notes(folder,cut(lang,fps,raw=raw),data)
+    template=(ROOT/"player.html").read_text(encoding="utf-8")
+    script=(ROOT/"player.js").read_text(encoding="utf-8")
+    assert template.count("/* INLINE_SCRIPT */")==1 and "</script" not in script.lower()
+    template=template.replace("/* INLINE_SCRIPT */",script)
+    for name in ["EDITIONS","FORMATS"]:
+        assert template.count("/* "+name+" */null")==1
+    embedded=json.dumps(data,ensure_ascii=False,separators=(",",":")).replace("<","\\u003c")
+    # Rebuilds may ship only HD. Never display a dead quality toggle
+    # or link to a print that is not actually in this folder.
+    formats=[p for p in (1080,2160) if all(
+        (folder/f"{BASE}-{lg}-{p}p.mp4").exists() for lg in LANG)]
+    page=template.replace("/* EDITIONS */null",embedded).replace("/* FORMATS */null",json.dumps(formats))
+    save(folder,"index.html",page)
+    save(folder,"index-en.html",page.replace('<html lang="zh-Hans">','<html lang="en">',1))
+    save(folder,"chapters.json",json.dumps(data,ensure_ascii=False,indent=2))
+    raw_icon=pens()[66].toarray(colorType=sk.ColorType.kRGBA_8888_ColorType)
+    Image.fromarray(raw_icon).save(folder/"cursor.png")
+    save(folder,"CREDITS.txt",(ASSETS/"narration/README.md").read_text(encoding="utf-8").split(
+        "For another voice")[0].strip()+"\n\nCyberHand · Lesson 01\n"
+        "AI-generated speech / AI 合成配音 · Manbo / 曼波\n"
+        "Original tutorial graphics, score and interface sounds by the CyberHand project.\n"
+        "Type set in Inter, Noto Sans SC and JetBrains Mono under the SIL Open Font License 1.1.")
+    return data
+
+
+if __name__=="__main__":
+    parser=ArgumentParser(description=__doc__)
+    parser.add_argument("--folder",type=Path,default=RELEASE)
+    parser.add_argument("--fps",type=int,choices=(24,25,30,48,50,60),default=30)
+    parser.add_argument("--raw",action="store_true")
+    args=parser.parse_args()
+    publish(args.folder,args.fps,args.raw)

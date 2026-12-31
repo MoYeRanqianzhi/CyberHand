@@ -16,8 +16,11 @@ AUTH_LINKS = {
     "claude":"https://platform.claude.com/settings/keys",
     "relay":"https://openrouter.ai/settings/keys",
     "deepseek":"https://platform.deepseek.com/api_keys",
+    "bailian":"https://bailian.console.aliyun.com/model/settings/api-key",
     "qwen":"https://platform.qianwenai.com/home/api-keys",
     "qwencloud":"https://home.qwencloud.com/api-keys",
+    "minimax":"https://platform.minimax.cn/console/home",
+    "kimi":"https://platform.kimi.com/console/api-keys",
     "mimo":"https://mimo.mi.com/platform/console/api-keys",
     "go":"https://opencode.ai/console",
     "cloud":CLOUD_KEY,
@@ -194,7 +197,13 @@ def docs(ch,lang):
              "Enter the key and save the provider. Add the model with text input, output and tools enabled. Save it and select Use model." if ch!="cloud" else
              "Save the provider. Add and save the model, then select Use model.")
         url=AUTH_LINKS.get(ch,"https://"+site)
-        link("打开平台","Open platform",url)
+        if ch in ("kimi","minimax","glm"):
+            link("国内站控制台","China console",url)
+            intl={"kimi":"https://platform.kimi.ai/console/api-keys",
+                  "minimax":"https://platform.minimax.io/console/home","glm":"https://z.ai/"}
+            link("国际站","International platform",intl[ch])
+        else:
+            link("打开平台","Open platform",url)
         for i,v in enumerate(route["docs"]):
             if z and ch=="mimo":
                 v=v.replace("/en-US/","/zh-CN/")
@@ -233,6 +242,8 @@ def docs(ch,lang):
         text("只向你信任的模型发送任务。默认代理可以读写文件并运行命令。想收紧权限，可在 config.json 把 agent.file_access 设为 workspace、agent.shell 设为 false。",
              "Use a model you trust. The agent can read and write files and run commands by default. For tighter access, set agent.file_access to workspace and agent.shell to false in config.json.")
         link("浮窗使用说明","Floating window guide","https://"+PROJECT+"/blob/main/docs/harness.md")
+        text("浮窗收起后没看到卡片，先输入 /shows 恢复收起的结果。若没有结果，重发讲义里的完整提示词，让模型单独调用 show。",
+             "If the card is hidden, type /shows to bring it back. If there is no result, resend the full prompt from this guide to ask for a standalone show call.")
     elif ch=="help":
         intro("先看错误码，再检查相应字段。","Use the error code to find the setting to check.")
         for a,b in [
@@ -242,7 +253,8 @@ def docs(ch,lang):
             ("429　检查额度和请求频率，按服务提示重试。","429    Check the balance and rate limits. Follow the retry instructions."),
             ("选不了主模型，核对文字输入、文字输出和工具调用。","If the model cannot be selected, check text input, text output and tools."),
             ("本机连接被拒绝时，打开 Ollama，检查端口和已下载模型。","If a local connection is refused, open Ollama and check the port and the installed models."),
-            ("Go 缺少请求头，打开渠道设置，在会话请求头栏填写下面的名称，保存后重试。","For Go, open provider settings. Enter the header name below, save and try again.")]:
+            ("Go 缺少请求头，在渠道设置的会话请求头栏填 "+GO_KEY+"，保存后重试。",
+             "For Go, enter "+GO_KEY+" in Session header, save the provider and try again.")]:
             text(a,b)
         field("Go 会话请求头","Go session header",GO_KEY)
         field("Ollama 模型列表","Ollama models",PICK)

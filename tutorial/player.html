@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>CyberHand 01</title>
+<link rel="icon" href="cursor.png">
+<style>
+/* Course player, not product chrome. All media and cue data are local.
+   A playing chapter always has a stable navigation target in both edits. */
+:root{--ink:#0a2146;--muted:#496083;--blue:#1756d5;--edge:#ccdcef;--sea:#076279;--paper:#f4f8fe}
+*{box-sizing:border-box}
+body{color:var(--ink);font:16px/1.65 Inter,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;margin:0;
+ background:radial-gradient(ellipse 980px 490px at 13% 0,#e2ecff70,transparent),radial-gradient(ellipse 1150px 530px at 93% 0,#dceeffd6,transparent),var(--paper)}
+button,input,select{font:inherit;color:inherit}
+button,select,a{cursor:pointer}
+button{border:0;background:none}
+a{color:var(--blue);text-underline-offset:.2em}
+button:focus-visible,a:focus-visible,input:focus-visible,summary:focus-visible,select:focus-visible{outline:3px solid #1973ea;outline-offset:3px}
+.wrap{max-width:1650px;width:94%;margin:auto}
+header{display:flex;gap:20px;align-items:center;justify-content:space-between;padding:23px 0}
+.logo{display:flex;align-items:center;font-size:23px;line-height:1.25;font-weight:750;letter-spacing:-.04em}
+.logo img{width:43px;height:auto;object-fit:contain;margin-right:6px}
+.logo small{font-weight:570;letter-spacing:0;padding-left:20px;margin-left:22px;border-left:1px solid #adc2e0;font-size:15px;color:var(--muted)}
+.lang{padding:4px;border:1px solid #ffffffdc;border-radius:30px;background:#e1eafa;box-shadow:inset 0 2px 6px #1e4d9320}
+.lang button{padding:6px 17px;font-size:14px;color:var(--muted);font-weight:620;border-radius:23px;transition:background .22s}
+.lang [aria-pressed=true]{color:var(--blue);box-shadow:0 3px 7px #1d568924;background:white}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) clamp(307px,25vw,378px);gap:25px;align-items:start}
+.movie{position:relative}
+video{display:block;aspect-ratio:16/9;width:100%;height:auto;background:#deebfc;border-radius:22px;box-shadow:0 26px 52px -28px #1437766b,0 3px 8px #163c7614;outline:1px solid white}
+#notice{display:none;background:white;padding:16px;border-radius:12px;color:#942d28;margin:12px 0}
+.line{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.tools{margin:20px 0 24px;gap:12px;font-size:14px;color:var(--muted)}
+#credits{font-size:14px}
+#controls{display:flex;gap:4px;align-items:center}
+select,.outline{border:1px solid #bfd1ea;border-radius:10px;background:#ffffff9c;font-size:14px;font-weight:570;line-height:1.5;padding:6px 12px;color:var(--ink)}
+aside{position:sticky;top:19px;border:1px solid white;background:#ffffffdb;box-shadow:0 18px 45px -29px #244d914c;border-radius:23px;overflow:hidden;max-height:calc(100vh - 41px);display:flex;flex-direction:column;backdrop-filter:blur(20px)}
+.sidecap{padding:19px 20px 16px;border-bottom:1px solid #e2ebf7}
+.sidecap strong{font-size:18px;letter-spacing:-.024em}
+#length{font-size:14px;color:var(--muted);font-variant-numeric:tabular-nums}
+input{width:100%;border:1px solid #cddeef;background:#f5f8fd;border-radius:12px;padding:9px 13px;margin-top:13px;font-size:14px;outline:none}
+nav{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#b1c6e9 transparent;padding:7px 9px 18px;max-height:min(calc(100vh - 160px),955px)}
+nav button{width:100%;display:grid;grid-template-columns:48px 1fr;line-height:1.45;gap:9px;align-items:baseline;font-size:14px;font-weight:550;text-align:left;min-height:46px;padding:13px;border-radius:12px}
+nav button:hover,.talk button:hover{background:#f1f6ff}
+nav button[aria-current=true]{background:linear-gradient(104deg,#d9eaff,#e9edff 70%,#ebe6ff);color:#0f46ba;font-weight:695}
+nav button time{font-variant-numeric:tabular-nums;color:var(--muted);font-size:13px}
+nav button[aria-current=true] time{color:var(--blue)}
+nav button[hidden]{display:none}
+.navlabel{color:var(--muted);font-size:12px;line-height:1.6;font-weight:680;letter-spacing:.05em;margin:15px 14px 5px}
+#now{font-variant-numeric:tabular-nums;letter-spacing:.04em;color:var(--blue);font-size:14px;font-weight:675}
+section h1{margin:5px 0 9px;font-weight:745;font-size:clamp(26px,2.3vw,38px);line-height:1.25;letter-spacing:-.035em}
+#summary{margin:0 0 23px;line-height:1.75;font-size:17px;color:var(--muted);overflow-wrap:anywhere}
+#fields{padding:1px 24px;border-radius:21px;background:white;border:1px solid #e2ebf9;box-shadow:0 20px 42px -39px #19376566}
+.field{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;padding:19px 0;align-items:center}
+.field+.field{border-top:1px solid #e5edf8}
+.field span{color:var(--muted);display:block;font-size:13px;margin-bottom:5px;font-weight:580}
+.field code{display:block;color:var(--ink);font:550 16px/1.6 "SFMono-Regular",Consolas,"Liberation Mono",monospace;overflow-wrap:anywhere;white-space:pre-wrap;user-select:all}
+.field button{color:var(--blue);border:1px solid #cadaf6;border-radius:13px;background:#f2f7ff;min-width:76px;line-height:1.6;padding:7px 11px;font-size:14px;font-weight:640}
+.field button:hover,.outline:hover,select:hover{background:#e0edff}
+.field button.ok{background:#e2f6f6;color:#076173;border-color:#addbd7}
+#tips{padding-left:1.35em;color:#354d71;margin:24px 0;max-width:86ch}
+#tips li{margin-bottom:.65em}
+#tips li::marker{color:#6282d1}
+.links{display:flex;gap:6px 20px;flex-wrap:wrap;font-size:14px}
+.links a{text-decoration:none;line-height:1.9}
+.links a:hover{text-decoration:underline}
+#jumps{display:flex;flex-wrap:wrap;gap:8px 12px;margin:20px 0 0}
+#jumps:empty{display:none}
+#jumps button{background:#e5efff;color:#134ab0;text-align:left;border-radius:12px;padding:8px 14px;font-size:14px;font-weight:620}
+#jumps button:hover{background:#d5e6ff}
+#empty{padding:22px 15px;color:var(--muted);font-size:14px}
+#outline input::placeholder{color:#4d6784}
+@media(prefers-reduced-motion:reduce){.lang button,#feedback{transition:none}}
+details{margin:21px 0 0;border-top:1px solid #d2e0f3;padding:19px 0 0}
+summary{cursor:pointer;font-size:16px;font-weight:690;padding:3px 0}
+.talk{display:grid;margin-top:13px;gap:5px}
+.talk button{display:grid;grid-template-columns:64px 1fr;gap:4px;padding:10px;border-radius:10px;color:var(--ink);text-align:left}
+.talk button.current{background:#e3eeff}
+.talk time{font-variant-numeric:tabular-nums;color:var(--blue)}
+footer{border-top:1px solid #d2e0f3;color:var(--muted);margin:30px 0;padding-top:22px;font-size:14px}
+footer p{font-size:13px;line-height:1.8}
+footer a{font-weight:540}
+#feedback{position:fixed;left:50%;bottom:25px;transform:translateX(-50%);background:#142f59;color:#fff;border-radius:30px;padding:10px 20px;box-shadow:0 6px 21px #19355a3a;opacity:0;transition:opacity .16s;pointer-events:none}
+.mobile{display:none}
+@media(max-width:940px){
+ .layout{grid-template-columns:minmax(0,1fr);gap:14px}
+ .layout>*{min-width:0}
+ .movie{grid-row:1}
+ aside{grid-row:2;position:static;max-height:405px}
+ nav{max-height:275px}
+ #chapter{grid-row:3}
+ .tools{margin:14px 0 4px}
+ .logo small{display:none}
+ .mobile{display:inline-flex}
+ .sidecap{padding:12px 17px}
+ aside.fold #search,aside.fold nav{display:none}
+ .lang button{padding:6px 12px}
+}
+@media(min-width:941px){aside{grid-column:2;grid-row:1 / 4}.layout{row-gap:0}.movie,#chapter{grid-column:1}}
+@media(max-width:560px){
+ .wrap{width:94%}header{padding:11px 0;gap:6px}.logo{font-size:19px}.logo img{width:35px;margin-right:1px}
+ .lang button{padding:5px 9px;font-size:13px}video{border-radius:15px}
+ #credits{font-size:12px}#fields{padding:2px 14px}.field{gap:12px}.field code{font-size:14px}.field button{min-width:60px}
+ .tools{gap:6px}.tools select{font-size:12px;padding:6px 4px}.sidecap{padding:11px 13px}
+}
+@media print{.movie,aside,header .lang,.field button,#controls,#feedback,details{display:none}.layout{display:block}body{background:white}#fields{box-shadow:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <div class="logo"><img src="cursor.png" alt="">CyberHand <small id="title"></small></div>
+ <div class="lang" role="group" aria-label="中国话 / English">
+  <button lang="zh-Hans" data-lang="zh">中国话</button>
+  <button lang="en" data-lang="en">English</button>
+ </div>
+</header>
+<main class="layout">
+ <div class="movie">
+  <video id="film" controls playsinline preload="metadata"></video>
+  <div id="notice" role="alert"></div>
+  <div class="line tools"><span id="credits"></span>
+   <div id="controls">
+    <select id="quality"></select>
+    <select id="speed"><option value=".75">0.75×</option><option selected value="1">1×</option>
+      <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="1.75">1.75×</option><option value="2">2×</option></select>
+   </div>
+  </div>
+ </div>
+ <aside id="outline">
+  <div class="sidecap"><div class="line"><strong id="chapters"></strong><span id="length"></span><button class="outline mobile" id="fold" aria-controls="search list"></button></div>
+  <input type="search" id="search" autocomplete="off"></div>
+  <nav id="list"></nav>
+ </aside>
+ <section id="chapter">
+  <div id="now"></div>
+  <h1 id="caption"></h1><p id="summary"></p>
+  <div id="fields"></div>
+  <ul id="tips"></ul>
+  <div id="links" class="links"></div>
+  <div id="jumps"></div>
+  <details id="spoken"><summary id="words"></summary><div id="talk" class="talk"></div></details>
+ </section>
+</main>
+<footer><div id="downloads" class="links"></div><p id="rights"></p></footer>
+</div>
+<div id="feedback" role="status" aria-live="polite"></div>
+<noscript>请启用 JavaScript，或直接打开对应的 MP4 和讲义。 / Enable JavaScript or open the MP4 and guide directly.</noscript>
+<script>
+/* INLINE_SCRIPT */
+</script>
+</body></html>
