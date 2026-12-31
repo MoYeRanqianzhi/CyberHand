@@ -1543,19 +1543,7 @@ impl App {
             menu.title.push_str("    ");
             menu.title.push_str(&summary);
         }
-        if self.outbox.unsent() != 0 {
-            menu.items.insert(
-                1,
-                Item::new(
-                    format!(
-                        "{}    {}",
-                        self.controls.tr("取回未发输入", "Recover draft"),
-                        self.outbox.unsent()
-                    ),
-                    Command::Unsent,
-                ),
-            );
-        }
+        menu.items.splice(1..1, self.recovery_choices());
         let pages = self.show_pages();
         if pages.count > 0 {
             let label = self.controls.tr("未关闭的卡片", "Open cards");
@@ -2730,7 +2718,8 @@ impl App {
                     .to_owned(),
                 )?;
             }
-            Sessions => self.open_sessions(events)?,
+            Sessions => self.open_sessions(events, false)?,
+            UnsentSessions => self.open_sessions(events, true)?,
             New | Pin(_) => {
                 let target = match cmd {
                     Pin(id) => Some(id),

@@ -51,6 +51,16 @@ impl Outbox {
             .count()
     }
 
+    // Expose a count per pin, never a file name, spoken content or
+    // message preview. A failed reader can outlive the recent list.
+    pub fn sessions(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for pin in self.failed.values().filter_map(|b| b.pin.as_deref()) {
+            *counts.entry(pin).or_insert(0) += 1;
+        }
+        counts
+    }
+
     fn capacity(&self, bytes: usize) -> Result<()> {
         // Waiting entries are bounded independently of the model inbox.
         // Keep enough room for a full ten-minute PCM take and clipboard
@@ -327,6 +337,7 @@ impl App {
     }
 
     fn hint_unsent(&mut self) {
+        self.refresh_sessions();
         if let Some(v) = &mut self.preview
             && (!v.panel.active() || v.panel.expires.is_some())
             && v.picker.line.is_none()
@@ -406,6 +417,7 @@ impl App {
         if !self.try_restore(key) {
             return Err("draft_in_use");
         }
+        self.refresh_sessions();
         self.sync_tray();
         Ok(())
     }
@@ -437,11 +449,10 @@ impl App {
                     )
                     .into()
             }
-        } else if let Some(pin) = self.outbox.failed.values().find_map(|b| b.pin.as_ref()) {
-            format!(
-                "{}  /resume {pin}",
-                c.tr("请切回原会话", "Return to the original session")
-            )
+        } else if self.outbox.unsent() > 0 {
+            // Do not require copying a UUID from a three-second toast.
+            // A deliberate choice changes the pin, never submits a draft.
+            return self.open_sessions(events, true);
         } else if !self.outbox.pending.is_empty() {
             c.tr("正在读取附件或录音", "Still loading input").into()
         } else {
@@ -514,6 +525,13 @@ mod tests {
             .failed
             .insert(3, make("6b3ebc54-6a91-4d28-98df-ee938d3d122e", None));
         assert_eq!(app.outbox.count_for(Some("fresh")), 0);
+        assert_eq!(
+            app.outbox.sessions()["6b3ebc54-6a91-4d28-98df-ee938d3d122e"],
+            2
+        );
+        let only_other: Vec<_> = app.recovery_choices().collect();
+        assert_eq!(only_other.len(), 1);
+        assert_eq!(only_other[0].command, Some(crate::Command::UnsentSessions));
         app.controls.app.pinned_session = Some("6b3ebc54-6a91-4d28-98df-ee938d3d122e".into());
         app.restore_unsent().unwrap();
         assert_eq!(app.input().value(), "still editable");
@@ -523,6 +541,13 @@ mod tests {
             1
         );
         assert_eq!(app.outbox.unsent(), 2);
+        let here_and_elsewhere: Vec<_> = app.recovery_choices().collect();
+        assert_eq!(here_and_elsewhere.len(), 2);
+        assert_eq!(here_and_elsewhere[0].command, Some(crate::Command::Unsent));
+        assert_eq!(
+            here_and_elsewhere[1].command,
+            Some(crate::Command::UnsentSessions)
+        );
         assert_eq!(app.restore_unsent(), Err("recording_model_changed"));
     }
 

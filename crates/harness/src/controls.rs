@@ -219,6 +219,7 @@ pub enum Command {
     Path(std::path::PathBuf, bool),
     History(bool),
     Unsent,
+    UnsentSessions,
     Messages(crate::messages::View),
     Shows,
     HideShows,

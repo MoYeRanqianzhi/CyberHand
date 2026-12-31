@@ -39,7 +39,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |
-| `sessions`, `new`, `resume UUID`, `pin UUID` | List the 64 most recent IDs plus the current pin and parked drafts, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map. Switching restores that conversation’s own editor. Find parked edits in `draft_sessions` and check `parked_drafts` in status |
+| `sessions`, `new`, `resume UUID`, `pin UUID` | List the 64 most recent IDs plus the current pin, parked drafts and chats with unsent input, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map. Switching restores that conversation’s own editor. Find parked edits in `draft_sessions` and counts by conversation ID in `unsent_sessions`. Check `parked_drafts` in status |
 | `rename "Quarterly budget"` | Rename the pinned conversation without sending a model message. The pin stays unchanged |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |
@@ -61,7 +61,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 
 | Command | Action |
 | --- | --- |
-| `/unsent` | Restore a correction that could not load or was interrupted during loading. Return to its original conversation and recording model. Recovery copies exist in memory only until exit |
+| `/unsent` | Restore a correction that could not load or was interrupted during loading. If this chat has no unsent input, select a chat with unsent input and run `/unsent` there. Return to the recording model for a voice take. Recovery copies exist in memory only until exit |
 | `/help`, `/status` | List commands or inspect live activity, queued changes and the pinned chat. Press Enter on the first status row to restore a pending question, including a hidden one |
 | `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |

@@ -180,11 +180,7 @@ impl App {
                 self.outbox.loading().to_string(),
             ));
         }
-        if self.outbox.unsent() != 0 {
-            let mut item = Item::new(c.tr("取回未发输入", "Recover draft"), Command::Unsent);
-            item.hint = self.outbox.unsent().to_string();
-            rows.push(item);
-        }
+        rows.extend(self.recovery_choices());
         if let Some(status) = self.voice_status() {
             rows.push(line(status, ""));
         }

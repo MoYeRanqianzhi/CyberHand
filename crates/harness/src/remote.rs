@@ -594,6 +594,13 @@ pub(super) fn history(home: &Path, mut response: Value, sessions: Option<bool>) 
                 .flatten()
                 .filter_map(Value::as_str),
         );
+        let extra = extra.chain(
+            response["unsent_sessions"]
+                .as_object()
+                .into_iter()
+                .flat_map(|counts| counts.keys())
+                .map(String::as_str),
+        );
         let recent = Session::recent_including(&home.join("agent"), 64, extra)?;
         // Preserve the ID array and keep display text out of ordinary
         // machine-readable status checks unless explicitly requested.
@@ -1559,6 +1566,7 @@ impl App {
             Sessions { .. } => {
                 let mut status = self.remote_status();
                 status["draft_sessions"] = json!(self.drafts.sessions().collect::<Vec<_>>());
+                status["unsent_sessions"] = json!(self.outbox.sessions());
                 return status;
             }
             Rename { title } => {

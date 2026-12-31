@@ -8,7 +8,34 @@ use uuid::Uuid;
 use winit::event_loop::ActiveEventLoop;
 
 impl App {
-    pub(super) fn open_sessions(&mut self, events: &ActiveEventLoop) -> Result<()> {
+    // The tray and /status must offer actions with the same scope as
+    // /unsent. Never promise recovery into another conversation.
+    pub(super) fn recovery_choices(&self) -> impl Iterator<Item = crate::Item> {
+        let c = &self.controls;
+        let here = self.outbox.count_for(c.app.pinned_session.as_deref());
+        let other = self.outbox.unsent() - here;
+        [
+            (here > 0).then(|| {
+                crate::Item::new(
+                    format!("{}    {here}", c.tr("取回未发输入", "Recover draft")),
+                    crate::Command::Unsent,
+                )
+            }),
+            (other > 0).then(|| {
+                crate::Item::new(
+                    format!(
+                        "{}    {other}",
+                        c.tr("其他会话中的未发输入", "Unsent in other chats")
+                    ),
+                    crate::Command::UnsentSessions,
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn open_sessions(&mut self, events: &ActiveEventLoop, recovery: bool) -> Result<()> {
         // Loading, empty and error are still a picker, never an expiring
         // notice. A quick second Enter cannot submit the underlying draft.
         let mut panel = Panel::choices(
@@ -16,6 +43,7 @@ impl App {
             Vec::new(),
         );
         panel.sessions = Some(Uuid::new_v4());
+        panel.recovery_sessions = recovery;
         self.panel(events, panel)?;
         self.scan_sessions();
         Ok(())
@@ -47,16 +75,26 @@ impl App {
                 _ => None,
             }
         });
-        let extra = self
-            .controls
-            .app
-            .pinned_session
-            .iter()
-            .map(String::as_str)
-            .chain(self.drafts.sessions())
-            .chain(highlighted)
+        let recovery = self.preview.as_ref().unwrap().panel.recovery_sessions;
+        let mut extra: Vec<_> = self
+            .outbox
+            .sessions()
+            .into_keys()
+            .filter(|pin| !recovery || Some(*pin) != self.controls.app.pinned_session.as_deref())
             .map(str::to_owned)
-            .collect::<Vec<_>>();
+            .collect();
+        if !recovery {
+            extra.extend(
+                self.controls
+                    .app
+                    .pinned_session
+                    .iter()
+                    .map(String::as_str)
+                    .chain(self.drafts.sessions())
+                    .chain(highlighted)
+                    .map(str::to_owned),
+            );
+        }
         self.session_scan = Some(id);
         let start = || -> Result<()> {
             let proxy = self.engine.proxy.clone().context("missing event loop")?;
@@ -66,7 +104,7 @@ impl App {
                     let result = cyberhand_config::home().and_then(|home| {
                         Session::recent_including(
                             &home.join("agent"),
-                            64,
+                            if recovery { 0 } else { 64 },
                             extra.iter().map(String::as_str),
                         )
                     });
@@ -94,19 +132,29 @@ impl App {
             return;
         }
         let c = &self.controls;
+        let recovery = view.panel.recovery_sessions;
         let title = match recent {
             Ok(sessions) if !sessions.is_empty() => {
-                let rows = c.session_rows(sessions, &self.drafts);
-                let title = c.tr(
-                    "最近会话     Enter 恢复并固定",
-                    "Recent conversations     Enter to pin",
-                );
+                let rows = c.session_rows(sessions, &self.drafts, &self.outbox.sessions());
+                let title = if recovery {
+                    c.tr(
+                        "未发输入    切换后用 /unsent 取回",
+                        "Switch chats, then use /unsent",
+                    )
+                } else {
+                    c.tr(
+                        "最近会话     Enter 恢复并固定",
+                        "Recent conversations     Enter to pin",
+                    )
+                };
                 if view.panel.refresh_choices(title, rows) {
                     view.panel.sessions = Some(id);
+                    view.panel.recovery_sessions = recovery;
                     view.window.request_redraw();
                 }
                 return;
             }
+            Ok(_) if recovery => c.tr("没有可切换的会话", "No other chat available"),
             Ok(_) => c.tr("还没有会话", "No conversations yet"),
             Err(_) => c.tr(
                 "无法读取会话，请重试",
@@ -150,13 +198,19 @@ mod tests {
         let get = || Session::recent_including(&store, 64, [pin.as_str(), pin.as_str()]);
         let recent = get()?;
         assert_eq!(recent.len(), 65);
-        let mut panel = Panel::choices("Sessions", c.session_rows(recent, &Default::default()));
+        let mut panel = Panel::choices(
+            "Sessions",
+            c.session_rows(recent, &Default::default(), &Default::default()),
+        );
         assert_eq!(panel.accept(), Some(Command::Pin(pin.clone())));
         panel.step(false);
         let selected = panel.accept();
         assert_ne!(selected, Some(Command::Pin(pin.clone())));
         cyberhand_computer_use::session::title::rename(&store, &pin, "Quiet conversation")?;
-        assert!(panel.refresh_choices("Sessions", c.session_rows(get()?, &Default::default())));
+        assert!(panel.refresh_choices(
+            "Sessions",
+            c.session_rows(get()?, &Default::default(), &Default::default())
+        ));
         assert_eq!(panel.accept(), selected);
         let result = remote::history(
             home,
@@ -165,6 +219,19 @@ mod tests {
         )?;
         assert_eq!(result["sessions"].as_array().unwrap().len(), 65);
         assert_eq!(result["session_titles"][&pin], "Quiet conversation");
+        // The same journal may have no parked editor and no longer be
+        // pinned. A pending correction alone must still make it reachable.
+        let unsent = std::collections::BTreeMap::from([(pin.as_str(), 2)]);
+        let response = remote::history(home, json!({"unsent_sessions": unsent}), Some(false))?;
+        assert_eq!(response["sessions"].as_array().unwrap().len(), 65);
+        assert!(response.get("session_titles").is_none());
+        let rows = c.session_rows(
+            Session::recent_including(&store, 0, [pin.as_str()])?,
+            &Default::default(),
+            &unsent,
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].hint.contains("Unsent 2"));
         Ok(())
     }
 }

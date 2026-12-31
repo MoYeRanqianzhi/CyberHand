@@ -134,6 +134,7 @@ impl Controls {
         &self,
         recent: Vec<cyberhand_computer_use::session::Summary>,
         drafts: &crate::drafts::Drafts,
+        unsent: &std::collections::BTreeMap<&str, usize>,
     ) -> Vec<Item> {
         recent
             .into_iter()
@@ -151,11 +152,13 @@ impl Controls {
                     }
                     .into()
                 });
-                let hint = if drafts.sessions().any(|id| id == s.id) {
-                    format!("{}  {}", self.tr("草稿", "Draft"), &s.id[..8])
-                } else {
-                    s.id[..8].to_owned()
-                };
+                let mut hint = s.id[..8].to_owned();
+                if drafts.sessions().any(|id| id == s.id) {
+                    hint = format!("{}  {hint}", self.tr("草稿", "Draft"));
+                }
+                if let Some(count) = unsent.get(s.id.as_str()) {
+                    hint = format!("{} {count}  {hint}", self.tr("未发", "Unsent"));
+                }
                 Item::choice(label, hint, Command::Pin(s.id), checked)
             })
             .collect()
@@ -819,7 +822,11 @@ mod tests {
         assert_eq!(
             Panel::choices(
                 "Sessions",
-                restarted.session_rows(Session::recent(&agent, 64)?, &Default::default())
+                restarted.session_rows(
+                    Session::recent(&agent, 64)?,
+                    &Default::default(),
+                    &Default::default()
+                )
             )
             .accept(),
             Some(Command::Pin(first.clone()))
