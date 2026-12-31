@@ -20,6 +20,7 @@ from http.server import ThreadingHTTPServer
 from benchmark import log, observe_idle
 from harness import Exchange, Question, Xvfb, until
 from resident import environment
+from title_peer import serve_title
 
 
 class Detector(Question):
@@ -52,7 +53,10 @@ class Detector(Question):
             self.server.observed.put(data)
             return self.respond({"finished": True, "directed_to_agent": answer})
         assert self.path == "/v1/chat/completions"
-        return Exchange(json.loads(data)).serve(self)
+        payload = json.loads(data)
+        if serve_title(self, payload):
+            return
+        return Exchange(payload).serve(self)
 
 
 def write_audio(pipe, tone, stop):

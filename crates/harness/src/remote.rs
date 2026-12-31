@@ -740,6 +740,9 @@ async fn serve(
 /// Bound both partial frames and UI waiters. Dropping the server revokes
 /// queued requests and releases the listener before the app returns.
 pub struct Server {
+    // Unlike a foreground turn, this I/O reactor is alive for the whole
+    // app session. Metadata tasks are cancelled on application shutdown.
+    pub handle: tokio::runtime::Handle,
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -747,6 +750,7 @@ pub struct Server {
 impl Server {
     pub fn start(proxy: EventLoopProxy<Event>, board: Board) -> Result<Self> {
         let runtime = runtime::runtime()?;
+        let handle = runtime.handle().clone();
         let mut listener = {
             let _entered = runtime.enter();
             LocalListener::bind(&cyberhand_config::home()?, CHANNEL)?
@@ -779,6 +783,7 @@ impl Server {
                 runtime.shutdown_timeout(Duration::from_millis(200));
             })?;
         Ok(Self {
+            handle,
             stop: Some(stop),
             worker: Some(worker),
         })

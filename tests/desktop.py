@@ -22,6 +22,7 @@ import traceback
 
 from PIL import Image
 from resident import cursor_presented, service
+from title_peer import serve_title
 
 if not __debug__:
     raise SystemExit("The focus and hit-test guards require Python assertions")
@@ -88,10 +89,12 @@ class LocalModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(data)
+        if serve_title(self, request):
+            return
         # The Messages API carries the same pixels in a base64 source.
         self.server.counts.append(data.count(b"image/jpeg"))
         scenario = self.server.scenario
-        request = json.loads(data)
         if scenario == "stop":
             self.interrupt(request)
             return

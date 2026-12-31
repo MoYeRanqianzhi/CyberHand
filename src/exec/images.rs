@@ -585,6 +585,15 @@ impl Driver<'_, '_> {
 impl Runtime for Driver<'_, '_> {
     type Output = Finish;
 
+    fn first_response(
+        &mut self,
+        client: &cyberhand_model_api::Client,
+        id: &str,
+        prompt: &cyberhand_model_api::Prompt<'_>,
+    ) {
+        self.turn.naming.start(client, id, prompt);
+    }
+
     fn check(&self) -> Result<()> {
         self.turn.operator.stop_token().check()
     }

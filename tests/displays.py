@@ -20,6 +20,7 @@ import time
 
 from PIL import Image
 from resident import connection, environment, flags, invoke, service
+from title_peer import serve_title
 
 ptr, number, xid = c.c_void_p, c.c_int, c.c_ulong
 
@@ -235,6 +236,8 @@ class LocalModel(BaseHTTPRequestHandler):
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if serve_title(self, payload):
+            return
         url = payload["messages"][-1]["content"][0]["image_url"]["url"]
         self.server.image = url.split(",", 1)[1]
         done = {"type": "handoff", "completed": True, "text": "ok"}

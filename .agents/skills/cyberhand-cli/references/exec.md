@@ -23,6 +23,8 @@ cyberhand exec --session UUID "Check the next order"
 
 Repeat any target flags. Task notes persist across resumes. The executor can `read`, `write`, `edit`, `glob`, `grep`, `move` and `delete` notes. HTTP history compacts automatically.
 
+A new standalone HTTP task also requests a short `title` from the same model. The request excludes the desktop observation. Check `title_usage` separately when returned.
+
 Image-based execution with native tool calls also offers `annotate` on the observed display. Image pins use `"screenshot":true` with the current observation. The executor cannot supply file paths or choose a different drawing session. Use [screen annotations](desktop.md#screen-annotations) with the same task UUID to inspect or edit its ink.
 
 The HTTP agent loop retries transient inference failures up to ten times. The first three retries are immediate unless the service asks it to wait. Later delays grow to one minute. If a desktop action may already have reached the target, inspect its effect before issuing another request.

@@ -124,6 +124,7 @@ impl Drop for Dictation {
 #[derive(Default)]
 pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
+    pub title_runtime: Option<tokio::runtime::Handle>,
     pub conversation: interaction::Conversation,
     pub browsers: interaction::Browsers,
     // A published explanation remains visible after the request and when
@@ -242,6 +243,10 @@ impl Engine {
                 .with_browsers(self.browsers.clone())
                 .with_annotations(self.annotations.clone())
                 .with_conversation(self.conversation.clone());
+            let ui = match &self.title_runtime {
+                Some(handle) => ui.with_title_runtime(handle.clone()),
+                None => ui,
+            };
             #[cfg(target_os = "linux")]
             let ui = match &self.wayland_access {
                 Some(access) => ui.with_wayland_access(access.clone()),

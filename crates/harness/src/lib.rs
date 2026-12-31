@@ -2553,11 +2553,15 @@ impl App {
             .pinned_session
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("No pinned conversation"))?;
-        cyberhand_computer_use::session::title::rename(
+        let title = cyberhand_computer_use::session::title::rename(
             &cyberhand_config::home()?.join("agent"),
             id,
             title,
-        )
+        )?;
+        if let Some(run) = &self.engine.run {
+            run.control.title_changed(id, title.clone());
+        }
+        Ok(title)
     }
 
     // IPC and the editor must invalidate the same session state. Leave
@@ -3371,6 +3375,9 @@ pub fn run() -> Result<()> {
             app.controls.available = false;
             eprintln!("Harness control unavailable: {e:#}");
         });
+    if let Ok(server) = &_server {
+        app.engine.title_runtime = Some(server.handle.clone());
+    }
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)
 }

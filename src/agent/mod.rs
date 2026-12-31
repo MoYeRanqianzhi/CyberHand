@@ -255,6 +255,7 @@ impl Output {
 }
 
 struct Host {
+    naming: crate::activity::Naming,
     env: Rc<Environment>,
     browser: crate::browser::host::Client,
     log: Session,
@@ -311,6 +312,7 @@ impl Host {
     fn new(env: Rc<Environment>, log: Session, profile: String, images: bool) -> Self {
         let pointers = desktop::pointers(&log);
         Self {
+            naming: Default::default(),
             browser: env
                 .browsers
                 .client(&env.home, &log.id, log.id != env.main_session),
@@ -462,6 +464,14 @@ impl Host {
     // Record the accepted input synchronously before allowing inference.
     // A stop may leave only this request and its interruption in the log.
     fn admit(&mut self, client: &Client, request: String, mut history: History) -> Result<Context> {
+        self.naming.prepare(
+            &self.log,
+            &request,
+            self.branch.is_none(),
+            self.interaction
+                .as_ref()
+                .and_then(|ui| ui.title_runtime.clone()),
+        );
         let setup = self.setup();
         let instructions = setup.instructions(
             client,
@@ -736,6 +746,14 @@ impl Host {
 
 impl Runtime for Host {
     type Output = Value;
+    fn first_response(
+        &mut self,
+        client: &Client,
+        id: &str,
+        prompt: &cyberhand_model_api::Prompt<'_>,
+    ) {
+        self.naming.start(client, id, prompt);
+    }
     fn take_compaction(&mut self) -> Option<Compact> {
         self.interaction.as_ref()?.take_compaction()
     }
@@ -1176,13 +1194,16 @@ async fn run_request(
     host.output = output;
     host.voice = message.voice;
     host.interaction = ui;
+    if let Some(ui) = &host.interaction {
+        host.naming.live = ui.activity();
+    }
     if host.interaction.is_some() {
         // A desktop application also has to stop while a model, an audio
         // response or a user question is pending, before the first action.
         env.desktop_started.notify_one();
     }
     let local = tokio::task::LocalSet::new();
-    let result = local
+    let mut result = local
         .run_until(async {
             let stop = async {
                 tokio::select! {
@@ -1252,11 +1273,14 @@ async fn run_request(
     if !env.user_stopped() {
         env.mcp_retirement.drain().await;
         host.publish_prefix();
-        if result.is_ok() {
+        if let Ok(receipt) = &mut result {
             restored?;
+            host.naming.finish(receipt).await;
         }
         return result;
     }
+    // Revoke metadata inference before making any permitted stop report.
+    host.naming = Default::default();
     let had_jobs = !host.jobs.is_empty() || host.script_context.is_some();
     host.jobs.clear();
     if is_duplex {

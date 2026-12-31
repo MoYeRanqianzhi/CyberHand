@@ -30,6 +30,7 @@ import wave
 
 from benchmark import log, observe_idle, resources
 from resident import connection, environment, flags, service
+from title_peer import serve_title
 
 
 # Logical editor coordinates. True means the desktop below the glass
@@ -501,6 +502,8 @@ class Question(BaseHTTPRequestHandler):
             self.server.transcribed.set()
             return self.respond({"text": "inserted"})
         payload = json.loads(body)
+        if serve_title(self, payload):
+            return
         if self.path == "/v1/audio/speech":
             assert payload["input"] == "Read the original"
             self.server.narrations.append(payload["input"])
@@ -1183,7 +1186,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
     assert original["text"] == "Select the item" and original["options"] == ["A", "B"]
     assert control("messages", "--before", entries[0]["id"])["messages"] == entries[1:]
     assert "Select the item" not in str(control("status"))
-    assert first in control("sessions")["sessions"]
+    recent = control("sessions")
+    assert first in recent["sessions"] and "session_titles" not in recent
+    assert control("rename", "Quarterly review")["title"] == "Quarterly review"
+    assert control("sessions", "--titles")["session_titles"][first] == "Quarterly review"
     fresh = control("new")["pinned_session"]
     assert first != fresh == pin()
     assert not control("messages")["messages"]

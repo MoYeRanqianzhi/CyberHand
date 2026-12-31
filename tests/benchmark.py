@@ -17,6 +17,7 @@ import time
 import uuid
 
 from resident import connection, environment, invoke, service
+from title_peer import serve_title
 
 
 def resources(pid):
@@ -285,7 +286,10 @@ def benchmark_agent(binary, samples, idle):
         def do_POST(self):
             data = self.rfile.read(int(self.headers["Content-Length"]))
             elapsed = (time.perf_counter_ns() - self.server.sent) / 1e6
-            messages = json.loads(data)["messages"]
+            payload = json.loads(data)
+            if serve_title(self, payload):
+                return
+            messages = payload["messages"]
             tool = next((m for m in reversed(messages) if m["role"] == "tool"), None)
             if tool:
                 receipt = json.loads(tool["content"])

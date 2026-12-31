@@ -324,9 +324,18 @@ fn session_storage(root: &Path, path: &Path) -> bool {
     let Some(agent) = root.ancestors().nth(2) else {
         return false;
     };
-    let Some(dir) = path.parent().filter(|dir| dir.ends_with("sessions")) else {
+    let Some(dir) = path.parent() else {
         return false;
     };
+    // The presentation index is a separate writer. Replacing either
+    // file through write/edit could discard an active user's rename.
+    if matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("session_index.jsonl" | "session_index.lock")
+    ) && (dir == agent || Some(dir) == agent.parent() || dir == agent.join("children"))
+    {
+        return true;
+    }
     dir == agent.join("sessions")
         || dir == agent.join("children/sessions")
         || agent
@@ -865,7 +874,10 @@ pub(super) fn read(
     }
     // Keep large recording payloads out of plain text even when the model
     // reads a different journal or uses another spelling of this path.
-    if session_storage(&canonical, &path) && path.extension().is_some_and(|ext| ext == "jsonl") {
+    if session_storage(&canonical, &path)
+        && path.parent().is_some_and(|p| p.ends_with("sessions"))
+        && path.extension().is_some_and(|ext| ext == "jsonl")
+    {
         ensure!(
             args.get("modality").is_none(),
             "use the current session log for speech"

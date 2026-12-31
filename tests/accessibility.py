@@ -18,6 +18,7 @@ import threading
 import time
 
 from resident import connection, cursor_presented, service
+from title_peer import serve_title
 
 binary = str(Path(sys.argv[1]).resolve())
 daemon = "--daemon" in sys.argv[2:]
@@ -305,6 +306,8 @@ class SemanticModel(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         request = json.loads(body)
+        if serve_title(self, request):
+            return
         assert b"image_url" not in body
         names = {tool["function"]["name"] for tool in request["tools"]}
         assert {"glob", "grep", "handoff"} <= names and "screenshot" not in names
@@ -349,6 +352,8 @@ class TwoPointers(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if serve_title(self, body):
+            return
         try:
             if body["model"] == "worker":
                 # Neither execution model can finish until both have read

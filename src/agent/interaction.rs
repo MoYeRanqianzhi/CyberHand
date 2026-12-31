@@ -3,6 +3,7 @@
 //! both requests belong to the same conversation.
 pub use super::conversation::Conversation;
 use super::{Host, Message, Output, Part, files, voice};
+pub use crate::activity::Activity;
 pub use crate::browser::host::{BrowserTask, Browsers};
 use crate::config::{FileAccess, Model};
 use anyhow::{Context, Result, bail, ensure};
@@ -277,6 +278,7 @@ impl CompactionState {
 }
 
 struct Shared {
+    activity: crate::activity::Live,
     jobs: Registry,
     model: OnceLock<(Model, String)>,
     inbox: Mutex<Inbox>,
@@ -355,6 +357,19 @@ impl PendingPresentation {
 pub struct Control(Arc<Shared>);
 
 impl Control {
+    /// Read the latest display state without admitting another message.
+    pub fn activity(&self) -> Activity {
+        self.0.activity.snapshot()
+    }
+
+    /// Reflect an already persisted user edit. A stale control for a
+    /// different pin must never receive the new conversation's name.
+    pub fn title_changed(&self, session: &str, name: String) {
+        if self.0.model.get().is_some_and(|(_, id)| id == session) {
+            self.0.activity.rename(name);
+        }
+    }
+
     pub fn tasks(&self) -> Vec<TaskInfo> {
         self.0
             .jobs
@@ -469,6 +484,7 @@ impl Control {
 /// main model has access to this interface. Children get their own inboxes.
 pub struct Interaction {
     shared: Arc<Shared>,
+    pub(super) title_runtime: Option<tokio::runtime::Handle>,
     presentation: Option<PendingPresentation>,
     pub(super) conversation: Option<Conversation>,
     pub(super) user_voice: Option<voice::UserVoice>,
@@ -489,6 +505,7 @@ impl Interaction {
         post: impl Fn(Event) -> Result<()> + Send + Sync + 'static,
     ) -> (Control, Self) {
         let shared = Arc::new(Shared {
+            activity: Default::default(),
             jobs: Registry::default(),
             model: OnceLock::new(),
             inbox: Mutex::default(),
@@ -502,6 +519,7 @@ impl Interaction {
             Control(shared.clone()),
             Self {
                 shared,
+                title_runtime: None,
                 presentation: None,
                 conversation: None,
                 user_voice: None,
@@ -516,6 +534,24 @@ impl Interaction {
                 post: Box::new(post),
             },
         )
+    }
+
+    pub(super) fn activity(&self) -> crate::activity::Live {
+        self.shared.activity.clone()
+    }
+
+    /// Applications with a resident reactor can keep an independent
+    /// title request alive after the short-lived foreground worker exits.
+    pub fn with_title_runtime(mut self, handle: tokio::runtime::Handle) -> Self {
+        self.title_runtime = Some(handle);
+        self
+    }
+
+    /// Subscribe to display changes without adding private text to the
+    /// event queue. The receiver reads the latest snapshot through Control.
+    pub fn with_activity_listener(self, notify: impl Fn() + Send + Sync + 'static) -> Self {
+        self.shared.activity.listen(notify);
+        self
     }
 
     /// Enable the embedded Harness guides, its foreground scripting tool

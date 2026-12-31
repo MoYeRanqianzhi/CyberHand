@@ -67,6 +67,35 @@ async fn desktop_cli(home: &Path, command: &str, args: &[&str], input: &str) -> 
 // Accept one loopback HTTP/1 request per connection. Production signaling
 // emits a JSON body with a known length. No screen data enters diagnostics.
 async fn request(server: &TcpListener) -> Result<(TcpStream, Value)> {
+    // A title can race a worker's next observation. Service metadata on
+    // its own connection without advancing the desktop action script.
+    loop {
+        let (mut socket, body) = next_request(server).await?;
+        let messages = body.get("input").unwrap_or(&body["messages"]);
+        let naming = messages
+            .as_array()
+            .and_then(|items| items.last())
+            .and_then(|m| m["content"].as_str())
+            .is_some_and(|s| s.starts_with("Name this conversation for the user's session list."));
+        if !naming {
+            return Ok((socket, body));
+        }
+        ensure!(
+            !body.to_string().contains("<runtime>"),
+            "title included a live observation"
+        );
+        let reply = if body.get("input").is_some() {
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Inspect desktop"}]}]})
+        } else if body.get("system").is_some() {
+            json!({"stop_reason":"end_turn","content":[{"type":"text","text":"Inspect desktop"}]})
+        } else {
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"Inspect desktop"}}]})
+        };
+        let _ = respond(&mut socket, reply).await;
+    }
+}
+
+async fn next_request(server: &TcpListener) -> Result<(TcpStream, Value)> {
     let (socket, _) = server.accept().await?;
     let mut reader = BufReader::new(socket);
     let mut n = 0;

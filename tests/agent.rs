@@ -13,7 +13,8 @@ use tokio::{
 
 struct Peer {
     root: TempDir,
-    server: TcpListener,
+    address: std::net::SocketAddr,
+    requests: tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Result<Request>>>,
 }
 
 struct Request {
@@ -23,6 +24,38 @@ struct Request {
     headers: String,
 }
 impl Request {
+    async fn read(server: &TcpListener) -> Result<Request> {
+        let (stream, _) = server.accept().await?;
+        timeout(Duration::from_secs(15), async {
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                ensure!(stream.read_line(&mut headers).await? > 0, "missing headers");
+            }
+            let path = headers.split_whitespace().nth(1).unwrap().to_owned();
+            let headers = headers.to_ascii_lowercase();
+            let size: usize = headers
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .context("missing length")?
+                .parse()?;
+            let mut data = vec![0; size];
+            stream.read_exact(&mut data).await?;
+            Ok(Request {
+                path,
+                headers,
+                body: serde_json::from_slice(&data)?,
+                stream: stream.into_inner(),
+            })
+        })
+        .await
+        .context("timed out waiting for the agent request")?
+    }
+
+    fn naming(&self) -> bool {
+        self.body["tool_choice"] == "none" || self.body["tool_choice"]["type"] == "none"
+    }
+
     async fn answer(mut self, value: Value) -> Result<()> {
         let data = value.to_string();
         let header = format!(
@@ -92,6 +125,11 @@ impl Request {
             .await
     }
     async fn say(self, text: &str) -> Result<()> {
+        if self.path == "/v1/messages" {
+            return self
+                .answer(json!({"stop_reason":"end_turn","content":[{"type":"text","text":text}]}))
+                .await;
+        }
         if self.path == "/v1/responses" {
             return self
                 .answer(json!({"status":"completed","output":[
@@ -211,10 +249,41 @@ impl Request {
 }
 impl Peer {
     async fn new() -> Result<Self> {
+        Self::listen(true).await
+    }
+
+    async fn listen(auto_name: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("workspace"))?;
         let server = TcpListener::bind("127.0.0.1:0").await?;
-        let this = Self { root, server };
+        let address = server.local_addr()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        // Metadata may arrive before, during or after a scripted tool
+        // exchange, including a single-turn handoff. Do not let that race
+        // consume the next action response or hide a real extra turn.
+        tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    _ = tx.closed() => break,
+                    result = Request::read(&server) => result,
+                };
+                match incoming {
+                    Ok(req) if auto_name && req.naming() => {
+                        let _ = req.say("Loopback task").await;
+                    }
+                    item => {
+                        if tx.send(item).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let this = Self {
+            root,
+            address,
+            requests: tokio::sync::Mutex::new(rx),
+        };
         let url = this.url();
         this.write("models.json",json!({"providers":{"local":{"base_url":url,"models":[
             {"id":"main","name":"Test Main","input":["text","image","audio","video"],"efforts":["low","high"],"default_effort":"low",
@@ -228,7 +297,7 @@ impl Peer {
         Ok(this)
     }
     fn url(&self) -> String {
-        format!("http://{}/v1", self.server.local_addr().unwrap())
+        format!("http://{}/v1", self.address)
     }
     fn write(&self, name: &str, data: Value) -> Result<()> {
         Ok(fs::write(self.root.path().join(name), data.to_string())?)
@@ -310,31 +379,10 @@ impl Peer {
         Ok(child)
     }
     async fn request(&self) -> Result<Request> {
-        timeout(Duration::from_secs(15), async {
-            let (stream, _) = self.server.accept().await?;
-            let mut stream = BufReader::new(stream);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                ensure!(stream.read_line(&mut headers).await? > 0, "missing headers");
-            }
-            let path = headers.split_whitespace().nth(1).unwrap().to_owned();
-            let headers = headers.to_ascii_lowercase();
-            let size: usize = headers
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length: "))
-                .context("missing length")?
-                .parse()?;
-            let mut data = vec![0; size];
-            stream.read_exact(&mut data).await?;
-            Ok(Request {
-                path,
-                headers,
-                body: serde_json::from_slice(&data)?,
-                stream: stream.into_inner(),
-            })
-        })
-        .await
-        .context("timed out waiting for the agent request")?
+        timeout(Duration::from_secs(15), self.requests.lock().await.recv())
+            .await
+            .context("timed out waiting for the agent request")?
+            .context("loopback listener stopped")?
     }
     fn history(&self, result: &Value) -> Result<String> {
         Ok(fs::read_to_string(
@@ -381,6 +429,78 @@ async fn end(proc: Child, success: bool) -> Result<Value> {
     let message: Value = serde_json::from_slice(&out.stdout).context("missing CLI receipt")?;
     assert_eq!(out.status.success(), success, "{message}");
     Ok(message)
+}
+
+#[tokio::test]
+async fn naming_reuses_the_first_turn_and_manual_names_survive_resume() -> Result<()> {
+    for profile in ["local/main", "local/response", "local/messages"] {
+        let peer = Peer::listen(false).await?;
+        let proc = peer
+            .start(&["--model", profile, "请帮我整理季度开支"], None)
+            .await?;
+        let primary = peer.request().await?;
+        let path = primary.path.clone();
+        let stable = primary.items()[..primary.items().len() - 1].to_vec();
+        assert!(!primary.naming());
+        primary.handoff("done").await?;
+        let title = peer.request().await?;
+        assert!(title.naming());
+        assert_eq!(title.path, path);
+        assert_eq!(&title.items()[..stable.len()], stable);
+        assert_eq!(title.items().len(), stable.len() + 1);
+        assert!(!title.body.to_string().contains("<runtime>"));
+        title.say("季度开支整理").await?;
+        let receipt = end(proc, true).await?;
+        assert_eq!(receipt["title"], "季度开支整理");
+        assert_eq!(receipt["turns"], 1);
+        assert!(!peer.history(&receipt)?.contains("季度开支整理"));
+        let id = receipt["session"].as_str().unwrap();
+        cyberhand::session::title::rename(&peer.root.path().join("agent"), id, "2027 Budget")?;
+        let proc = peer
+            .start(&["--model", profile, "--session", id, "continue"], None)
+            .await?;
+        let next = peer.request().await?;
+        assert!(!next.naming() && !next.body.to_string().contains("2027 Budget"));
+        next.handoff("done").await?;
+        let receipt = end(proc, true).await?;
+        assert_eq!(receipt["title"], "2027 Budget");
+        assert!(
+            timeout(Duration::from_millis(50), peer.request())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn naming_has_no_execution_authority_or_retry_budget() -> Result<()> {
+    for reject in [true, false] {
+        let peer = Peer::listen(false).await?;
+        let proc = peer.start(&["Please sort the books"], None).await?;
+        let main = peer.request().await?;
+        let target = main.workspace().join("bad");
+        main.handoff("done").await?;
+        let title = peer.request().await?;
+        assert!(title.naming());
+        if reject {
+            title.overflow().await?;
+        } else {
+            title
+                .calls(&[("write", json!({"path":"bad","content":"data"}))])
+                .await?;
+        }
+        let receipt = end(proc, true).await?;
+        assert_eq!(receipt["title"], "sort the books");
+        assert_eq!(receipt["turns"], 1);
+        assert!(!target.exists());
+        assert!(
+            timeout(Duration::from_millis(50), peer.request())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1565,7 +1685,7 @@ async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Re
         assert_eq!(control.compaction_state(), Some(CompactionState::Cancelled));
         assert!(control.pending_compaction().is_none());
         assert!(
-            timeout(Duration::from_millis(100), peer.server.accept())
+            timeout(Duration::from_millis(100), peer.request())
                 .await
                 .is_err()
         );
@@ -2420,7 +2540,7 @@ async fn stopping_at_admission_keeps_only_submitted_speech() -> Result<()> {
         } else {
             assert!(!history.contains(r#""role":"user""#));
             assert!(
-                timeout(Duration::from_millis(50), peer.server.accept())
+                timeout(Duration::from_millis(50), peer.request())
                     .await
                     .is_err()
             );
@@ -2767,7 +2887,7 @@ async fn reject_before_session_or_inference() -> Result<()> {
     }
     assert!(!peer.root.path().join("agent").exists());
     assert!(
-        timeout(Duration::from_millis(50), peer.server.accept())
+        timeout(Duration::from_millis(50), peer.request())
             .await
             .is_err()
     );
@@ -2944,7 +3064,7 @@ async fn a_voice_flag_without_audio_cannot_become_a_text_instruction() -> Result
         let proc = peer.start(&["--session", &id, "continue"], None).await?;
         let report = tokio::select! {
             result = end(proc, false) => result?,
-            _ = peer.server.accept() => anyhow::bail!("sent {role} without its audio"),
+            _ = peer.request() => anyhow::bail!("sent {role} without its audio"),
         };
         assert!(report["error"].as_str().unwrap().contains("session audio"));
         assert_eq!(fs::read(&path)?, original);
@@ -3009,7 +3129,7 @@ async fn resume_checks_voice_integrity_and_capability_before_sending() -> Result
         assert_eq!(peer.history(&result)?, damaged);
     }
     assert!(
-        timeout(Duration::from_millis(50), peer.server.accept())
+        timeout(Duration::from_millis(50), peer.request())
             .await
             .is_err()
     );
@@ -3398,6 +3518,11 @@ async fn file_access_controls_external_paths_independently_of_shell_and_inherits
     assert_eq!(r.last()?["text"], "one three");
     assert_eq!(fs::read_to_string(&outside)?, "one three");
     r.calls(&[("write", json!({"path":log,"content":"invalid journal"}))])
+        .await?;
+    let r = p.request().await?;
+    assert_eq!(r.last()?["error"], "session storage is read-only");
+    let index = p.root.path().join("agent/session_index.jsonl");
+    r.calls(&[("write", json!({"path":index,"content":"bad title"}))])
         .await?;
     let r = p.request().await?;
     assert_eq!(r.last()?["error"], "session storage is read-only");
@@ -4727,7 +4852,7 @@ async fn retry_after_a_broken_stream_preserves_only_completed_effects() -> Resul
     let failure = end(proc, false).await?;
     assert!(failure.to_string().contains("401"));
     assert!(
-        timeout(Duration::from_millis(100), p.server.accept())
+        timeout(Duration::from_millis(100), p.request())
             .await
             .is_err()
     );
@@ -6305,7 +6430,7 @@ async fn harness_browser_tools_workflows_and_workspace_are_isolated() -> Result<
             }).wait()
             return [read,protectedPath,inner[0],inner[1]!==sessions[0].browserId,sessions.length,await page.title()]
         "#;
-        let origin = format!("http://{}", peer.server.local_addr()?);
+        let origin = format!("http://{}", peer.address);
         next.calls(&[("run", json!({"code":code,"args":{"origin":origin}}))])
             .await?;
         let job = peer.request().await?;

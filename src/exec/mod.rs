@@ -68,6 +68,7 @@ impl Drop for ActionCount<'_> {
 }
 
 struct Turn<'a> {
+    naming: &'a mut crate::activity::Naming,
     request: &'a Request<'a>,
     stop: &'a Stop,
     started: Instant,
@@ -184,6 +185,10 @@ impl<'a> Request<'a> {
             _ => String::new(),
         };
         let memory = memory::Memory::for_session(&task.session, task.operator.stop_token());
+        let mut naming = crate::activity::Naming::default();
+        if recipient == StopRecipient::ExecutionModel {
+            naming.prepare(&task.session, self.task, !live, None);
+        }
         task.session.record_event(
             "user",
             self.task,
@@ -207,6 +212,7 @@ impl<'a> Request<'a> {
         let mut sky = None;
         let mut stats = Stats::default();
         let mut turn = Turn {
+            naming: &mut naming,
             request: self,
             stop,
             started: Instant::now(),
@@ -262,6 +268,7 @@ impl<'a> Request<'a> {
             out["retries"] = json!(stats.retries);
         }
         let result = if result.as_ref().is_err_and(|e| e.is::<Takeover>()) {
+            naming = Default::default();
             let mut session = task.interrupt(out);
             if admitted && recipient == StopRecipient::ExecutionModel {
                 // HTTP uses a new text-only request. Live transports may
@@ -354,6 +361,12 @@ impl<'a> Request<'a> {
         }
         if usage != Usage::default() {
             out["usage"] = json!(usage);
+        }
+        if result.is_ok()
+            && recipient == StopRecipient::ExecutionModel
+            && out["reason"] != "user_stop"
+        {
+            naming.finish(out).await;
         }
         result
     }

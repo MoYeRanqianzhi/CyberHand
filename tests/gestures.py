@@ -25,6 +25,7 @@ import tkinter as tk
 from PIL import Image
 from displays import bind, number, ptr, xid, xvfb
 from resident import connection, environment, invoke, service
+from title_peer import serve_title
 
 
 class Keyboard:
@@ -299,7 +300,10 @@ def exercise(binary, env):
                 pass
 
             def do_POST(self):
-                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if serve_title(self, payload):
+                    return
+                requests.append(payload)
                 step = len(requests) - int(direct)
                 tool = "computer_use" if direct else "computer"
                 if step == 0:
