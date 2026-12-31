@@ -1024,6 +1024,30 @@ impl App {
         Ok(())
     }
 
+    /// A queued Continue or a typed turn can start immediately after an
+    /// old writer exits. In that path there is no idle frame to release
+    /// the previous binding. Adopt the worker's *admitted* route, even
+    /// if the picker has already advanced again during file loading.
+    fn bind_admitted_input(&mut self, destination: InputProfile) {
+        if self.controls.bound_input.is_none()
+            || self.input().device_state() != crate::audio::State::Off
+        {
+            // A real recording owns its service until it is submitted,
+            // discarded or moved to /unsent. Merely being busy does not.
+            return;
+        }
+        self.controls.bound_input = Some(destination);
+        let voice = self.controls.voice();
+        self.input_mut().set_voice(voice);
+        // set_task configures an open editor. A hidden editor may be
+        // restored before the event loop reaches its next idle callback.
+        if let Some(resources) = &mut self.resources {
+            resources
+                .recorder
+                .configure(&self.controls, self.engine.sharing_desktop());
+        }
+    }
+
     fn may_rearm(&self, pin: Option<&str>, origin: &InputProfile) -> bool {
         pin.is_some()
             && self.controls.app.pinned_session.as_deref() == pin
@@ -1136,6 +1160,8 @@ impl App {
                 self.engine.last_result = None;
                 if let Some(parked) = parked {
                     self.shelve_recording(parked, destination);
+                } else {
+                    self.bind_admitted_input(destination);
                 }
                 self.admitted(events)?;
             }
@@ -1303,6 +1329,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_text_or_continue_releases_a_retired_live_microphone_route() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join("models.json"),
+            r#"{
+            "providers":{
+              "live":{"api":"qwen-realtime","base_url":"ws://127.0.0.1:9/live",
+                "models":[{"id":"a","input":["text","live_audio","live_video"]}]},
+              "http":{"base_url":"http://127.0.0.1:9/v1",
+                "models":[{"id":"b","input":["text","audio"]},{"id":"c"}]}
+            }}"#,
+        )?;
+        let mut app = App::default();
+        app.controls.load(home.path())?;
+        let select = |id: &str| Command::Apply(Setting::Model(id.into()), false);
+        app.change_profile(select("live/a"))?;
+        assert!(app.controls.live_audio().is_some());
+        // No idle callback occurs between preemption and admission.
+        app.engine.preparing = true;
+        app.change_profile(select("http/b"))?;
+        let admitted = app.controls.chosen_input();
+        app.change_profile(select("http/c"))?;
+        assert!(app.controls.live_audio().is_some());
+        app.bind_admitted_input(admitted);
+        assert!(app.controls.live_audio().is_none());
+        assert_eq!(app.controls.bound_input.as_ref().unwrap().model, "http/b");
+        assert_eq!(app.controls.selected, "http/c");
+        assert_eq!(app.controls.voice(), crate::input::Voice::Native);
+        assert!(app.input_mut().begin_speech());
+        app.bind_admitted_input(app.controls.chosen_input());
+        assert_eq!(app.controls.bound_input.as_ref().unwrap().model, "http/b");
+        app.input_mut().discard_recording();
+        app.engine.preparing = false;
+        app.release_profile();
+        assert_eq!(app.controls.voice(), crate::input::Voice::Unavailable);
+        Ok(())
+    }
 
     #[test]
     fn result_hints_use_typed_facts_without_exposing_the_prompt_or_url() {
