@@ -643,7 +643,8 @@ impl Host {
         let run = ChildRun(host);
         let handle = tokio::task::spawn_local(async move {
             let mut run = run;
-            Box::pin(run.0.drive(client, context, None))
+            let mut stats = super::Stats::default();
+            Box::pin(run.0.drive(client, context, None, &mut stats))
                 .await
                 .map(Output::data)
         });

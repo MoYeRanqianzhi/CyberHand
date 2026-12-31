@@ -512,14 +512,26 @@ impl Host {
         })
     }
 
+    // The progress callback runs only for completed model responses.
+    // A retry, a partial summary or an output limit can still add usage
+    // before the caller cancels the future. Keep the counters in the
+    // caller's frame so that cancellation cannot discard that work.
+    fn account(&mut self, stats: &Stats) {
+        self.metrics.model.clone_from(&self.profile);
+        self.metrics.effort.clone_from(&self.effort);
+        self.metrics.usage = stats.usage;
+        self.metrics.compactions = stats.compactions;
+        self.metrics.retries = stats.retries;
+    }
+
     async fn drive(
         &mut self,
         client: Client,
         context: Context,
         live_screen: Option<cyberhand_model_api::LiveScreen>,
+        stats: &mut Stats,
     ) -> Result<Value> {
         let id = self.log.id.clone();
-        let mut stats = Stats::default();
         // Keep capture failures on the same journal and guidance path as
         // inference failures. A paused reader loses its socket and cache.
         let env = self.env.clone();
@@ -547,9 +559,10 @@ impl Host {
         let result = tokio::select! {
             biased;
             _ = client.persistent_expired() => Err(anyhow::anyhow!("persistent reasoning deadline reached")),
-            result = Box::pin(core::run(&client, &id, context, self, &mut stats)) => result,
+            result = Box::pin(core::run(&client, &id, context, self, stats)) => result,
             result = Box::pin(share) => result,
         };
+        self.account(stats);
         let mut report = match result {
             Ok(value) => value,
             Err(e) => {
@@ -572,9 +585,9 @@ impl Host {
                     let cause = cyberhand_model_api::request_diagnostic(&e)
                         .map(|reason| format!(" ({reason})"))
                         .unwrap_or_default();
-                    self.log.record("failed", &format!(
+                    self.log.record_event("failed", &format!(
                         "Run failed{cause}. Verify possible partial effects before repeating actions."
-                    ))?;
+                    ), json!({"run":self.metrics}))?;
                 }
                 return Err(e);
             }
@@ -1281,6 +1294,7 @@ async fn run_request(
         env.desktop_started.notify_one();
     }
     let local = tokio::task::LocalSet::new();
+    let mut stats = Stats::default();
     let mut result = local
         .run_until(async {
             let stop = async {
@@ -1338,7 +1352,7 @@ async fn run_request(
             tokio::select! {
                 biased;
                 result = stop => result,
-                result = Box::pin(host.drive(client, context, live_screen)) => result,
+                result = Box::pin(host.drive(client, context, live_screen, &mut stats)) => result,
             }
         })
         .await;
@@ -1411,9 +1425,17 @@ async fn run_request(
             receipt["cleanup_errors"]["guidance"] = json!(error.to_string());
         }
     }
-    if let Err(error) = host.log.record(
+    host.account(&stats);
+    receipt["usage"] = json!(host.metrics.usage);
+    receipt["turns"] = json!(host.metrics.turns);
+    receipt["retries"] = json!(host.metrics.retries);
+    receipt["compactions"] = json!(host.metrics.compactions);
+    receipt["context_tokens"] = json!(host.metrics.context_tokens);
+    receipt["context_estimated"] = json!(host.metrics.estimated);
+    if let Err(error) = host.log.record_event(
         "interrupted",
         "User stopped desktop control. Never retry without user authorization.",
+        json!({"run":host.metrics}),
     ) {
         receipt["cleanup_errors"]["session"] = json!(error.to_string());
     }

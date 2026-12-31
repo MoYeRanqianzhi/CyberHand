@@ -2211,6 +2211,11 @@ async fn interactive_requests_wake_wait_and_never_cross_a_handoff() -> Result<()
     assert_eq!(result["reason"], "user_stop");
     let history = peer.history(&result)?;
     assert!(!history.contains("stale"));
+    let terminal: Value = serde_json::from_str(history.lines().last().unwrap())?;
+    assert_eq!(terminal["role"], "interrupted");
+    assert_eq!(terminal["details"]["run"]["turns"], result["turns"]);
+    assert!(result["turns"].as_u64().unwrap() > 0);
+    assert_eq!(terminal["details"]["run"]["usage"], result["usage"]);
     assert_eq!(history.matches(r#""role":"task_result""#).count(), 1);
     assert_eq!(history.matches(r#""role":"interrupted""#).count(), 1);
     let proc = peer
@@ -5053,6 +5058,15 @@ async fn retry_after_a_broken_stream_preserves_only_completed_effects() -> Resul
     let history = p.history(&end(proc, true).await?)?;
     assert_eq!(history.matches(r#""role":"intent""#).count(), 2);
     assert_eq!(history.matches(r#""role":"failed""#).count(), 1);
+    let event: Value = serde_json::from_str(
+        history
+            .lines()
+            .find(|line| line.contains(r#""role":"failed""#))
+            .unwrap(),
+    )?;
+    let metrics = &event["details"]["run"];
+    assert_eq!(metrics["turns"], 2);
+    assert!(metrics["retries"].as_u64().unwrap() > 0);
     assert_eq!(
         fs::read_to_string(root.join("note"))?,
         "verified-externally"

@@ -87,6 +87,7 @@ fn wall_ms() -> u64 {
 #[derive(Default)]
 pub struct Summary {
     pub latest: Option<Metrics>,
+    pub outcome: Option<&'static str>,
     // Only a final handoff at the actual end of the journal is eligible.
     // Even a checkpoint that keeps this handoff in context invalidates it.
     eligible: Option<(u64, u64)>,
@@ -99,10 +100,23 @@ impl Summary {
         Session::visit_records(&home.join("agent"), pin, |event| {
             summary.eligible = None;
             match event.role.as_str() {
-                "done" | "handoff" => {
+                // Never show another request's spend after a failure, a
+                // process exit, or an interruption before the first reply.
+                // Duplex playback interruptions are not terminal events.
+                "user" => summary = Self::default(),
+                "done" | "handoff" | "failed" | "interrupted"
+                    if event.details["playback"] != true =>
+                {
                     summary.latest = serde_json::from_value(event.details["run"].clone()).ok();
-                    summary.eligible = Some((event.id, event.timestamp_ms));
                     summary.compacted = false;
+                    summary.outcome = Some(match event.role.as_str() {
+                        "failed" => "failed",
+                        "interrupted" => "interrupted",
+                        _ => {
+                            summary.eligible = Some((event.id, event.timestamp_ms));
+                            "completed"
+                        }
+                    });
                 }
                 "compaction" => summary.compacted = true,
                 _ => {}
@@ -374,7 +388,11 @@ impl App {
         let title = if self.engine.run.is_some() {
             c.tr("当前请求", "Current request")
         } else {
-            c.tr("最近完成的请求", "Last completed request")
+            match self.context.summary.outcome {
+                Some("interrupted") => c.tr("最近停止的请求", "Last request stopped"),
+                Some("failed") => c.tr("最近失败的请求", "Last request failed"),
+                _ => c.tr("最近完成的请求", "Last completed request"),
+            }
         };
         self.panel(events, Panel::choices(title, lines))
     }
@@ -799,6 +817,22 @@ mod tests {
         assert!(summary.compacted);
         assert!(summary.window(&c, time).is_none());
         assert_eq!(summary.latest.unwrap().context_tokens, 50_000);
+        for role in ["failed", "interrupted"] {
+            log.record("user", "next request")?;
+            assert!(Summary::read(root, &log.id)?.latest.is_none());
+            let failed = Metrics {
+                context_tokens: 41_234,
+                retries: 3,
+                ..metrics.clone()
+            };
+            log.record_event(role, "incomplete", serde_json::json!({"run":failed}))?;
+            let summary = Summary::read(root, &log.id)?;
+            assert_eq!(summary.outcome, Some(role));
+            assert!(summary.window(&c, time).is_none());
+            assert!(!summary.compacted);
+            assert_eq!(summary.latest.as_ref().unwrap().context_tokens, 41_234);
+            assert_eq!(summary.latest.unwrap().retries, 3);
+        }
         Ok(())
     }
 }

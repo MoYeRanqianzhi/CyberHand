@@ -43,7 +43,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `rename "Quarterly budget"` | Rename the pinned conversation without sending a model message. The pin stays unchanged |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |
-| `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
+| `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint. `outcome` distinguishes completed, interrupted and failed requests. Usage includes only reported counters |
 
 Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply until reload or exit. Model and effort selections work during a task. Compare `model` and `effort` with `active_model` and `active_effort`. Check `profile_pending` for changes awaiting a compatible inference or the next task. A busy instance accepts `reload` once and sets `reload_pending` until it can safely refresh. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 

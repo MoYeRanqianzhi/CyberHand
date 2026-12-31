@@ -599,6 +599,7 @@ fn history(home: &Path, mut response: Value, sessions: Option<bool>) -> Result<V
     } else if let Some(pin) = response["pinned_session"].as_str() {
         let summary = Summary::read(home, pin)?;
         response["metrics"] = json!(summary.latest);
+        response["outcome"] = json!(summary.outcome);
         response["compacted"] = json!(summary.compacted);
     }
     Ok(response)
@@ -1578,6 +1579,9 @@ impl App {
                 let mut reply = self.remote_status();
                 reply["context_window"] = json!(self.controls.context_window());
                 reply["metrics"] = json!(self.metrics());
+                if self.engine.run.is_some() {
+                    reply["outcome"] = json!("running");
+                }
                 return reply;
             }
             Tasks => {
