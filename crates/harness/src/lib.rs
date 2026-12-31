@@ -80,6 +80,18 @@ fn edit_modifier(modifiers: ModifiersState) -> bool {
     modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key())
 }
 
+/// A late clipboard reply can span a task finish, a new request on the
+/// same pin or a model change. Keep that text editable in all three cases
+/// but never silently send it to a different recipient.
+#[derive(PartialEq)]
+struct PasteTarget {
+    request: Option<u64>,
+    task: input::Task,
+    pin: Option<String>,
+    model: String,
+    question: bool,
+}
+
 struct Preview {
     previous: Option<focus::Previous>,
     window: Arc<Window>,
@@ -96,6 +108,7 @@ struct Preview {
     frame: Frame,
     opened: Instant,
     changed: Instant,
+    paste: Option<clipboard::Pending<PasteTarget>>,
     next: Instant,
     mouse: [f32; 2],
     pointing: bool,
@@ -256,6 +269,7 @@ impl Preview {
             opened: now,
             next: now,
             changed: now,
+            paste: None,
             mouse: [0.; 2],
             pointing: false,
             hover: false,
@@ -343,6 +357,10 @@ impl Preview {
     // and the current command selection. Schedule the paint now. Winit
     // delivers it after this event, once the actions have been refreshed.
     fn invalidate_edit(&mut self) {
+        self.panel.loading_context = None;
+        if let Some(paste) = &mut self.paste {
+            paste.edited();
+        }
         self.refresh = true;
         self.tooltip.aim(None);
         self.frame.hovered = None;
@@ -694,6 +712,10 @@ impl Preview {
     }
 
     fn activate(&mut self, enter: bool) {
+        if let Some(pending) = &mut self.paste {
+            pending.defer();
+            return;
+        }
         if self.picker.line.is_some()
             || self.input.command().is_some()
             || (self.panel.active() && self.panel.expires.is_none())
@@ -1691,6 +1713,10 @@ impl App {
             return Ok(());
         }
         if let Some(v) = &mut self.preview {
+            if let Some(pending) = &mut v.paste {
+                pending.defer();
+                return Ok(());
+            }
             if v.input.command().is_some() {
                 return Ok(());
             }
@@ -1751,7 +1777,8 @@ impl App {
         }
         if shortcut == Shortcut::Wake {
             if self.preview.as_ref().is_some_and(|view| {
-                view.input.recording() != audio::State::Off
+                view.paste.is_some()
+                    || view.input.recording() != audio::State::Off
                     || (!view.input.native()
                         && !view.input.empty()
                         && view.input.command().is_none()
@@ -2994,6 +3021,100 @@ impl App {
         Ok(())
     }
 
+    fn paste_target(&self) -> PasteTarget {
+        PasteTarget {
+            request: self.engine.run.as_ref().map(|r| r.id),
+            task: self.input().task,
+            pin: self.controls.app.pinned_session.clone(),
+            model: self.controls.selected.clone(),
+            question: self.pending_question(),
+        }
+    }
+
+    fn finish_paste(
+        &mut self,
+        events: &ActiveEventLoop,
+        id: WindowId,
+        result: Result<clipboard::Clip>,
+    ) -> Result<()> {
+        use clipboard::{AfterPaste, Clip};
+        let Some((target, before)) = self.pasting.take() else {
+            return Ok(());
+        };
+        if target != id {
+            return Ok(());
+        }
+        if let Some(editor) = self.providers.as_mut().filter(|e| e.id() == id) {
+            if editor.changed == before
+                && let Ok(Clip::Text(text)) = result
+            {
+                editor.paste(&text);
+            }
+            return Ok(());
+        }
+        if self.delivery.as_ref().is_some_and(|v| v.id() == Some(id)) {
+            return self.paste_reply(match &result {
+                Ok(Clip::Text(text)) => Some(text),
+                _ => None,
+            });
+        }
+        let destination = self.paste_target();
+        let Some(v) = self.preview.as_mut().filter(|v| v.window.id() == id) else {
+            return Ok(());
+        };
+        let Some(pending) = v.paste.take() else {
+            return Ok(());
+        };
+        let after = pending.finish(destination);
+        if after == AfterPaste::Discard
+            || v.changed != before
+            || self.engine.preparing
+            || v.showcase.is_some()
+            || self.snip.is_some()
+            || (v.panel.active()
+                && v.panel.expires.is_none()
+                && v.picker.line.is_none()
+                && v.input.command().is_none())
+        {
+            // A delayed conversion must not replace a newer command menu.
+            if !v.panel.active() || v.panel.expires.is_some() {
+                v.notice("草稿已更改，未粘贴或发送", "Draft changed. Paste cancelled");
+            }
+            return Ok(());
+        }
+        let picking = v.picker.line.is_some();
+        let pasted = match result {
+            Ok(Clip::Text(text)) if picking => v.picker.line.as_mut().unwrap().insert_plain(&text),
+            _ if picking => false,
+            Ok(Clip::Text(text)) => v.input.insert_plain(&text),
+            Ok(Clip::Image(bytes)) => v.input.paste_image(bytes),
+            Ok(Clip::Files(paths)) => v.input.attach_files(paths),
+            Err(_) => false,
+        };
+        v.update_edit();
+        if !pasted {
+            v.notice("无法粘贴此内容，未发送", "Cannot paste. Nothing sent");
+            return Ok(());
+        }
+        v.sync_picker(&self.controls, false);
+        if after == AfterPaste::DestinationChanged {
+            v.notice("任务或模型已更改，草稿未发送", "Target changed. Draft kept");
+        } else if after == AfterPaste::Submit
+            && !picking
+            && v.input.command().is_none()
+            && !v.panel.settings
+            && self.engine.dictation.is_none()
+        {
+            // A paste must never activate a command, start recording or
+            // turn an empty submission into a stop after a late key press.
+            v.submit_draft(true);
+            if let Some(command) = v.request.take() {
+                return self.execute(events, command);
+            }
+        }
+        Ok(())
+    }
+
     fn route(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
         if self
             .providers
@@ -3097,11 +3218,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|view| view.id() == Some(id) && view.can_paste());
             if reply || editor.is_some() {
-                self.pasting = Some((id, editor.map_or_else(Instant::now, |v| v.changed)));
-                if reply && let Some(view) = &mut self.delivery {
-                    view.manual_reply();
-                    self.clear_listener();
-                }
+                let before = editor.map_or_else(Instant::now, |v| v.changed);
                 let proxy = self.engine.proxy.clone().unwrap();
                 let clipboard = self.clipboard.clone();
                 std::thread::Builder::new()
@@ -3109,6 +3226,16 @@ impl App {
                     .spawn(move || {
                         let _ = proxy.send_event(Event::Paste(id, clipboard.read(reply)));
                     })?;
+                // Only claim the paste after worker creation succeeds.
+                // The event loop cannot drain its result until we return.
+                self.pasting = Some((id, before));
+                if reply {
+                    self.delivery.as_mut().unwrap().begin_paste();
+                    self.clear_listener();
+                } else {
+                    let target = self.paste_target();
+                    self.preview.as_mut().unwrap().paste = Some(clipboard::Pending::new(target));
+                }
                 return Ok(());
             }
         }
@@ -3301,46 +3428,8 @@ impl ApplicationHandler<Event> for App {
                 None
             }
             Event::Paste(id, result) => {
-                if let Some((target, before)) = self.pasting.take()
-                    && id == target
-                    && !self.engine.preparing
-                {
-                    if let Some(editor) = self
-                        .providers
-                        .as_mut()
-                        .filter(|e| e.id() == id && e.changed == before)
-                    {
-                        if let Ok(clipboard::Clip::Text(text)) = result {
-                            editor.paste(&text);
-                        }
-                    } else if let Some(view) = self.delivery.as_mut().filter(|v| v.id() == Some(id))
-                    {
-                        if let Ok(clipboard::Clip::Text(text)) = result {
-                            view.paste(&text);
-                        }
-                    } else if let Some(v) = self
-                        .preview
-                        .as_mut()
-                        .filter(|v| v.window.id() == id && v.changed == before)
-                    {
-                        let pasted = match result {
-                            Ok(clipboard::Clip::Text(text)) if v.picker.line.is_some() => {
-                                v.picker.line.as_mut().unwrap().insert_plain(&text)
-                            }
-                            _ if v.picker.line.is_some() => false,
-                            Ok(clipboard::Clip::Text(text)) => v.input.insert_plain(&text),
-                            Ok(clipboard::Clip::Image(bytes)) => v.input.paste_image(bytes),
-                            Ok(clipboard::Clip::Files(paths)) => v.input.attach_files(paths),
-                            Err(_) => false,
-                        };
-                        v.update_edit();
-                        if pasted {
-                            v.sync_picker(&self.controls, false);
-                        } else {
-                            v.notice("无法粘贴此内容", "Cannot paste this content");
-                        }
-                    }
-                }
+                let result = self.finish_paste(events, id, result);
+                self.check(events, result);
                 None
             }
             Event::Invoke(cmd) => Some(cmd),

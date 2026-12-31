@@ -139,7 +139,6 @@ pub struct State {
     generation: u64,
     pin: Option<String>,
     loading: bool,
-    show_when_loaded: Option<bool>,
     pub summary: Summary,
     pub last: Option<CompactionState>,
     job: Option<Job>,
@@ -183,7 +182,6 @@ impl State {
         self.loading = false;
         self.summary = Summary::default();
         self.last = None;
-        self.show_when_loaded = None;
     }
 }
 
@@ -267,7 +265,12 @@ impl App {
         if self.context.generation == id && self.context.pin == self.controls.app.pinned_session {
             self.context.loading = false;
             self.context.summary = summary.unwrap_or_default();
-            if let Some(usage) = self.context.show_when_loaded.take() {
+            if let Some(usage) = self
+                .preview
+                .as_mut()
+                .filter(|v| v.panel.expires.is_some_and(|end| end > Instant::now()))
+                .and_then(|v| v.panel.loading_context.take())
+            {
                 self.show_context(events, usage)?;
             }
         }
@@ -283,11 +286,9 @@ impl App {
         }
         let c = &self.controls;
         if self.context.loading && self.engine.run.is_none() {
-            self.context.show_when_loaded = Some(usage);
-            return self.panel(
-                events,
-                Panel::notice(c.tr("正在读取会话", "Reading conversation")),
-            );
+            let mut panel = Panel::notice(c.tr("正在读取会话", "Reading conversation"));
+            panel.loading_context = Some(usage);
+            return self.panel(events, panel);
         }
         let Some(m) = self.metrics() else {
             return self.panel(

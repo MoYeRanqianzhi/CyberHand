@@ -504,6 +504,7 @@ enum Hint {
     Transcribing,
     TranscriptionFailed,
     CannotInsert,
+    PasteFailed,
     WakePaused,
     WakeRetry,
 }
@@ -538,6 +539,7 @@ impl Hint {
                 "转写失败，请重试或输入文字",
                 "Dictation failed. Retry or type",
             ),
+            Self::PasteFailed => ("粘贴未完成，未提交回答", "Paste failed. Reply not sent"),
             Self::CannotInsert => (
                 "无法插入转写，请检查光标和长度",
                 "Check selection and text length",
@@ -607,6 +609,9 @@ pub struct Window {
     line: Line,
     page: Document,
     editor: Reply,
+    // Scoped to the question window, independent of any editor draft
+    // or other card. Hiding or replacing this window cancels delivery.
+    paste: Option<crate::clipboard::Pending<()>>,
     selected: usize,
     hovered: Hit,
     pressed: Hit,
@@ -787,6 +792,7 @@ impl Window {
     }
 
     fn unmount(&mut self) {
+        self.paste = None;
         self.restore_focus();
         if let Some(surface) = self.surface.take() {
             surface.window.set_visible(false);
@@ -901,11 +907,40 @@ impl Window {
             && self.page.rows > 0
     }
 
-    pub fn paste(&mut self, text: &str) {
-        if self.page.rows > 0 && !self.using_voice() && self.editor.input.insert_plain(text) {
-            self.selected = self.page.rows - 1;
-            self.layout();
+    pub fn begin_paste(&mut self) {
+        self.manual_reply();
+        self.paste = Some(crate::clipboard::Pending::new(()));
+    }
+
+    fn defer_submit(&mut self) -> bool {
+        if let Some(pending) = &mut self.paste {
+            pending.defer();
+            return true;
         }
+        false
+    }
+
+    /// Insert into Other before resolving the intent. Never release the
+    /// originally selected option on failure or after a manual edit.
+    fn paste(&mut self, text: Option<&str>) -> bool {
+        use crate::clipboard::AfterPaste;
+        let Some(pending) = self.paste.take() else {
+            return false;
+        };
+        let after = pending.finish(());
+        if self.page.rows == 0 || !self.visible() || !self.waiting() || self.using_voice() {
+            return false;
+        }
+        if after != AfterPaste::Discard
+            && text.is_some_and(|text| self.editor.input.insert_plain(text))
+        {
+            self.selected = self.page.rows - 1;
+            self.hint(Hint::Ready);
+            self.layout();
+            return after == AfterPaste::Submit && self.editor.answer().is_some();
+        }
+        self.hint(Hint::PasteFailed);
+        false
     }
 
     pub fn id(&self) -> Option<WindowId> {
@@ -1027,6 +1062,7 @@ impl Window {
             line,
             page,
             editor,
+            paste: None,
             selected: 0,
             hovered: Hit::None,
             pressed: Hit::None,
@@ -1139,6 +1175,9 @@ impl Window {
     }
 
     fn layout(&mut self) {
+        if let Some(pending) = &mut self.paste {
+            pending.edited();
+        }
         let Some(surface) = &mut self.surface else {
             return;
         };
@@ -1447,7 +1486,9 @@ impl Window {
                     }
                 } else if std::mem::take(&mut self.pressed) == self.hovered {
                     match self.hovered {
-                        Hit::Submit if self.frame.action == Action::Send => {
+                        Hit::Submit
+                            if self.frame.action == Action::Send || self.paste.is_some() =>
+                        {
                             return Ok(Decision::Submit);
                         }
                         Hit::File(i) => self.copy_file(i, clipboard),
@@ -1531,7 +1572,8 @@ impl Window {
                     }
                     _ if self.page.rows == 0 => {}
                     Key::Named(NamedKey::Enter)
-                        if !key.repeat && self.frame.action == Action::Send =>
+                        if !key.repeat
+                            && (self.frame.action == Action::Send || self.paste.is_some()) =>
                     {
                         return Ok(Decision::Submit);
                     }
@@ -1795,7 +1837,11 @@ impl App {
             if matches!(answer, Answer::Choice(i) if i >= card.options.len()) {
                 return Err("invalid_answer");
             }
-            if view.has_take() || view.transcription.is_some() || !view.editor.input.empty() {
+            if view.has_take()
+                || view.transcription.is_some()
+                || view.paste.is_some()
+                || !view.editor.input.empty()
+            {
                 return Err("busy");
             }
             view.restore_focus();
@@ -1984,6 +2030,13 @@ impl App {
         Ok(())
     }
 
+    pub fn paste_reply(&mut self, text: Option<&str>) -> Result<()> {
+        if self.delivery.as_mut().is_some_and(|view| view.paste(text)) {
+            self.delivery_decision(Decision::Submit)?;
+        }
+        Ok(())
+    }
+
     pub fn delivery_event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
         let view = self
             .shows
@@ -2030,6 +2083,9 @@ impl App {
         let Some(view) = self.delivery.as_mut().filter(|v| v.waiting()) else {
             return Ok(());
         };
+        if key == Shortcut::Wake && view.defer_submit() {
+            return Ok(());
+        }
         if !view.visible() || !view.supports_voice() {
             return self.focus_delivery(events);
         }
@@ -2145,6 +2201,7 @@ impl App {
                         })?;
                 }
             }
+            Decision::Submit if view.defer_submit() => return Ok(()),
             Decision::Submit => {
                 self.engine.playback = None;
                 let answer = if view.other() {
@@ -2195,6 +2252,101 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    // The UI state machine can be exercised on a private desktop without
+    // accessing the real clipboard, network, microphone or global hotkeys.
+    // Deliver clipboard data late to reproduce the race deterministically.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens a native editor and question card on a test desktop"]
+    fn native_paste_cannot_submit_the_default_option_or_a_changed_draft() -> Result<()> {
+        use crate::{
+            clipboard::{Clip, Pending},
+            tray::Event,
+        };
+        use winit::{
+            application::ApplicationHandler, event_loop::EventLoop,
+            platform::windows::EventLoopBuilderExtWindows,
+        };
+
+        fn check(events: &ActiveEventLoop) -> Result<()> {
+            let mut app = App::default();
+            app.show(events)?;
+            let (reply, mut rx) = oneshot::channel();
+            let card = Card {
+                options: vec!["First".into(), "Second".into()],
+                wait_for_reply: true,
+                ..report(0, 0)
+            };
+            app.present(
+                events,
+                Presentation {
+                    card: Some(card),
+                    speech: None,
+                    wait_for_reply: true,
+                    reply,
+                    history: None,
+                },
+            )?;
+            app.delivery.as_mut().unwrap().begin_paste();
+            app.delivery_decision(Decision::Submit)?;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            app.paste_reply(None)?;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            app.delivery.as_mut().unwrap().begin_paste();
+            app.answer_shortcut(events, crate::Shortcut::Wake)?;
+            app.delivery_decision(Decision::Submit)?;
+            app.paste_reply(Some("A different answer"))?;
+            assert!(matches!(rx.try_recv()??, Answer::Text(s) if s == "A different answer"));
+
+            let target = app.paste_target();
+            let editor = app.preview.as_mut().unwrap();
+            editor.input.insert_plain("First ");
+            editor.update();
+            let id = editor.window.id();
+            editor.paste = Some(Pending::new(target));
+            app.pasting = Some((id, editor.changed));
+            editor.activate(true);
+            assert!(editor.request.is_none());
+            app.controls.selected = "other/model".into();
+            app.finish_paste(events, id, Ok(Clip::Text("part".into())))?;
+            assert_eq!(app.input().value(), "First part");
+            assert!(app.engine.run.is_none());
+
+            let target = app.paste_target();
+            let editor = app.preview.as_mut().unwrap();
+            editor.paste = Some(Pending::new(target));
+            app.pasting = Some((id, editor.changed));
+            editor.activate(false);
+            editor.input.insert_plain(" edited");
+            editor.update();
+            app.finish_paste(events, id, Ok(Clip::Text("omitted".into())))?;
+            assert_eq!(app.input().value(), "First part edited");
+            assert!(app.engine.run.is_none());
+            Ok(())
+        }
+
+        struct Check(Option<Result<()>>);
+        impl ApplicationHandler<Event> for Check {
+            fn resumed(&mut self, events: &ActiveEventLoop) {
+                self.0 = Some(check(events));
+                events.exit();
+            }
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+        }
+        let events = EventLoop::<Event>::with_user_event()
+            .with_any_thread(true)
+            .build()?;
+        let mut app = Check(None);
+        events.run_app(&mut app)?;
+        app.0.context("test desktop did not resume")?
     }
 
     #[test]

@@ -48,6 +48,8 @@ Model, effort, mic, shortcut, appearance, continuous input and voice wake change
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
+After a paste, Enter waits for successful insertion. A failed paste never confirms a default answer. If `send --draft` returns `draft_pending`, let the clipboard, selection or snip finish and verify the draft before submitting.
+
 Send, stop and compaction commands acknowledge receipt. Check `status` for completion. While `compacting` is true, `compaction_state` is `queued` or `running`. Look for `completed`, `unchanged`, `cancelled` or `failed` before relying on an updated summary. The journal may contain an older checkpoint even if a later attempt failed.
 
 ## Slash commands

@@ -182,6 +182,9 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    // The visible loading panel owns the right to display a late result.
+    // Replacing it, editing the draft or hiding the window revokes it.
+    pub loading_context: Option<bool>,
     pub loading_annotations: Option<uuid::Uuid>,
     // A drawing can change while a submenu is open. Revisit the parent
     // by identity to fetch fresh state instead of restoring stale rows.

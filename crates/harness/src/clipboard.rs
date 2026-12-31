@@ -12,6 +12,55 @@ pub enum Clip {
     Image(Arc<[u8]>),
 }
 
+/// The clipboard owner may be slow or may render an image on demand.
+/// Keep one explicit send intent with the destination that started the
+/// paste. Repeated Enter, mouse and hotkey events coalesce. Changing the
+/// input invalidates the insertion, while changing the recipient only
+/// cancels automatic delivery and leaves the pasted draft for inspection.
+pub(super) struct Pending<T> {
+    destination: T,
+    send: bool,
+    edited: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AfterPaste {
+    Discard,
+    Insert,
+    Submit,
+    DestinationChanged,
+}
+
+impl<T: PartialEq> Pending<T> {
+    pub fn new(destination: T) -> Self {
+        Self {
+            destination,
+            send: false,
+            edited: false,
+        }
+    }
+
+    pub fn defer(&mut self) {
+        self.send = true;
+    }
+
+    pub fn edited(&mut self) {
+        self.edited = true;
+    }
+
+    pub fn finish(self, current: T) -> AfterPaste {
+        if self.edited {
+            AfterPaste::Discard
+        } else if !self.send {
+            AfterPaste::Insert
+        } else if current != self.destination {
+            AfterPaste::DestinationChanged
+        } else {
+            AfterPaste::Submit
+        }
+    }
+}
+
 const MAX: usize = 32 << 20;
 
 #[cfg(target_os = "linux")]
@@ -596,6 +645,24 @@ fn copy(_: &winit::window::Window, text: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_the_original_unedited_paste_can_release_one_submit() {
+        use super::{AfterPaste, Pending};
+        let mut editor = Pending::new(41);
+        editor.defer();
+        editor.defer();
+        assert_eq!(editor.finish(41), AfterPaste::Submit);
+        let mut reply = Pending::new(());
+        reply.defer();
+        reply.edited();
+        reply.defer();
+        assert_eq!(reply.finish(()), AfterPaste::Discard);
+        let mut late = Pending::new(41);
+        late.defer();
+        assert_eq!(late.finish(42), AfterPaste::DestinationChanged);
+        assert_eq!(Pending::new(41).finish(41), AfterPaste::Insert);
+    }
+
     use super::*;
 
     #[cfg(target_os = "linux")]

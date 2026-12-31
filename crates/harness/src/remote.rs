@@ -918,6 +918,11 @@ impl App {
             _ => {}
         }
         let parts = if draft {
+            // An explicit --draft snapshots the same editor as Enter. A
+            // pending clipboard conversion must not omit its attachment.
+            if self.pasting.is_some() || self.selecting || self.encoding_snip {
+                return Err("draft_pending");
+            }
             let input = self.input();
             if text.is_some()
                 || !files.is_empty()
