@@ -820,13 +820,32 @@ impl Session {
     /// List the newest journals within one store. An unreadable or partially
     /// created entry must not keep unrelated conversations out of the picker.
     pub fn recent(home: &Path, limit: usize) -> Result<Vec<Summary>> {
-        let root = home.join("sessions");
-        if limit == 0 || !root.try_exists()? {
+        if limit == 0 {
             return Ok(Vec::new());
         }
-        let logs = match paged_logs(&root)? {
-            Some(logs) => logs,
-            None => listed_logs(&root)?,
+        Self::recent_including(home, limit, std::iter::empty())
+    }
+
+    /// Include requested conversations outside the recent window, in
+    /// caller order, without re-reading the title index for every UUID.
+    /// This keeps a quiet pinned journal and pending drafts addressable
+    /// without pretending a rename was a new conversation turn.
+    pub fn recent_including<'a>(
+        home: &Path,
+        limit: usize,
+        include: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<Summary>> {
+        let root = home.join("sessions");
+        if !root.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let logs = if limit == 0 {
+            Vec::new()
+        } else {
+            match paged_logs(&root)? {
+                Some(logs) => logs,
+                None => listed_logs(&root)?,
+            }
         };
         let mut entries = std::collections::BinaryHeap::from(logs);
         let mut sessions = Vec::new();
@@ -835,6 +854,13 @@ impl Session {
                 break;
             };
             if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl"))
+                && let Ok(summary) = Self::preview(home, id)
+            {
+                sessions.push(summary);
+            }
+        }
+        for id in include {
+            if !sessions.iter().any(|s| s.id == id)
                 && let Ok(summary) = Self::preview(home, id)
             {
                 sessions.push(summary);

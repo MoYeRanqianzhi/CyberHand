@@ -2548,6 +2548,39 @@ mod tests {
             assert_eq!(app.input().value(), "");
             assert_eq!(app.input().voice_seconds(), Some(13));
             assert_eq!(app.input().device_state(), State::Paused);
+            // A list opened with /resume has already consumed the slash
+            // line. After a refused switch, two more presses still select
+            // the same UUID, without turning into a voice submission.
+            let other = Command::Pin("00000000-0000-4000-8000-000000000002".into());
+            app.panel(
+                events,
+                Panel::choices(
+                    "Sessions",
+                    vec![
+                        crate::Item::new("Earlier", Command::Pin("unselected".into())),
+                        crate::Item::new("Selected", other.clone()),
+                    ],
+                ),
+            )?;
+            app.preview.as_mut().unwrap().panel.step(true);
+            for _ in 0..3 {
+                let v = app.preview.as_mut().unwrap();
+                v.activate(true);
+                let cmd = v.request.take().expect("retain the picker");
+                assert_eq!(cmd, other);
+                v.sync_picker(&app.controls, false);
+                let editing = v.panel.owns_choice(&cmd);
+                assert!(editing);
+                app.execute_from(events, cmd, editing)?;
+                assert_eq!(
+                    app.preview.as_ref().unwrap().panel.accept(),
+                    Some(other.clone())
+                );
+                assert_eq!(app.input().voice_seconds(), Some(13));
+                assert_eq!(app.input().device_state(), State::Paused);
+                assert!(app.engine.run.is_none());
+            }
+            app.preview.as_mut().unwrap().dismiss_panel();
             app.input_mut().discard_recording();
             app.change_profile(select("a"))?;
             crate::messages::open_test_history(&mut app, events, &home.path().join("agent"))?;

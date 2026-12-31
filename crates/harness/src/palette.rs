@@ -196,6 +196,9 @@ pub struct Panel {
     // The visible loading panel owns the right to display a late result.
     // Replacing it, editing the draft or hiding the window revokes it.
     pub loading_context: Option<bool>,
+    // A delayed journal scan may update only this exact open list.
+    // A title event starts a newer scan and invalidates the older one.
+    pub(super) sessions: Option<uuid::Uuid>,
     pub loading_annotations: Option<uuid::Uuid>,
     // A drawing can change while a submenu is open. Revisit the parent
     // by identity to fetch fresh state instead of restoring stale rows.
@@ -843,11 +846,35 @@ impl Panel {
         self.rows.get(self.selected)
     }
 
-    /// Replace a live tray page by action identity. A tooltip-only
+    /// A standalone picker has no slash source, but Enter still belongs
+    /// to this command until it succeeds or the user dismisses the list.
+    /// In particular a second Enter must never send the recording under
+    /// a failed session switch or model save.
+    pub(super) fn owns_choice(&self, command: &Command) -> bool {
+        if !matches!(
+            command,
+            Command::Rename(_)
+                | Command::Pin(_)
+                | Command::New
+                | Command::Apply(Setting::Model(_) | Setting::Effort(..), _)
+        ) {
+            return false;
+        }
+        self.source.is_some()
+            || self
+                .selected_item()
+                .is_some_and(|i| match (&i.command, command) {
+                    // S changes only the persistence flag, not the selected model.
+                    (Some(Command::Apply(a, _)), Command::Apply(b, _)) => a == b,
+                    (selected, _) => selected.as_ref() == Some(command),
+                })
+    }
+
+    /// Replace a live menu page by action identity. A tooltip-only
     /// update must leave scrolling and an in-flight press untouched.
     /// When the rows really change, never transfer an old press to a
     /// new target, even if the row label and screen location coincide.
-    pub fn refresh_tray(&mut self, title: &str, rows: Vec<Item>) -> bool {
+    pub fn refresh_choices(&mut self, title: &str, rows: Vec<Item>) -> bool {
         if self.title == title && self.rows == rows {
             return false;
         }
@@ -864,6 +891,7 @@ impl Panel {
             next.center_selection();
         }
         next.popup = self.popup.take();
+        next.pending = next.popup.is_some();
         *self = next;
         true
     }

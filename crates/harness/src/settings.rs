@@ -130,20 +130,12 @@ impl Controls {
         Ok(())
     }
 
-    pub fn sessions(&self, home: &Path, drafts: &crate::drafts::Drafts) -> Result<Panel> {
-        use cyberhand_computer_use::session::Session;
-        let store = home.join("agent");
-        let mut recent = Session::recent(&store, 64)?;
-        // Keep parked edits reachable even after newer journals push a
-        // draft's session beyond the normal recent-history cutoff.
-        for id in drafts.sessions() {
-            if !recent.iter().any(|s| s.id == id)
-                && let Ok(session) = Session::summary(&store, id)
-            {
-                recent.push(session);
-            }
-        }
-        let rows = recent
+    pub fn session_rows(
+        &self,
+        recent: Vec<cyberhand_computer_use::session::Summary>,
+        drafts: &crate::drafts::Drafts,
+    ) -> Vec<Item> {
+        recent
             .into_iter()
             .map(|s| {
                 let checked = Some(&s.id) == self.app.pinned_session.as_ref();
@@ -166,17 +158,7 @@ impl Controls {
                 };
                 Item::choice(label, hint, Command::Pin(s.id), checked)
             })
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
-            return Ok(Panel::notice(self.tr("还没有会话", "No conversations yet")));
-        }
-        Ok(Panel::choices(
-            self.tr(
-                "最近会话     Enter 恢复并固定",
-                "Recent conversations     Enter to pin",
-            ),
-            rows,
-        ))
+            .collect()
     }
 
     pub fn settings(&self, wayland: bool) -> Panel {
@@ -835,7 +817,11 @@ mod tests {
         );
         assert!(!restarted.app.glass_cursor);
         assert_eq!(
-            restarted.sessions(home, &Default::default())?.accept(),
+            Panel::choices(
+                "Sessions",
+                restarted.session_rows(Session::recent(&agent, 64)?, &Default::default())
+            )
+            .accept(),
             Some(Command::Pin(first.clone()))
         );
         assert_eq!(

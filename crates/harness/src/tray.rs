@@ -22,6 +22,10 @@ pub enum Event {
     Control(crate::remote::Request),
     Annotations(uuid::Uuid, anyhow::Result<crate::annotations::Menu>),
     Context(u64, anyhow::Result<crate::context::Summary>),
+    Sessions(
+        uuid::Uuid,
+        anyhow::Result<Vec<cyberhand_computer_use::session::Summary>>,
+    ),
     Compacted(u64, anyhow::Result<bool>),
     Messages(Box<crate::messages::Loaded>),
     Replayed(std::sync::Arc<std::sync::atomic::AtomicBool>, bool),

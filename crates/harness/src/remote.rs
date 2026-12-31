@@ -583,9 +583,18 @@ impl Receipt {
 
 // History traversal never blocks the winit event loop. Resolve the pin
 // from its receipt rather than the file, which may have un-reloaded edits.
-fn history(home: &Path, mut response: Value, sessions: Option<bool>) -> Result<Value> {
+pub(super) fn history(home: &Path, mut response: Value, sessions: Option<bool>) -> Result<Value> {
     if let Some(titles) = sessions {
-        let recent = Session::recent(&home.join("agent"), 64)?;
+        // Resolve against the UI's actual pin, including unsaved draft
+        // pins, even when 64 other journals have been modified since.
+        let extra = response["pinned_session"].as_str().into_iter().chain(
+            response["draft_sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str),
+        );
+        let recent = Session::recent_including(&home.join("agent"), 64, extra)?;
         // Preserve the ID array and keep display text out of ordinary
         // machine-readable status checks unless explicitly requested.
         if titles {
@@ -1559,6 +1568,7 @@ impl App {
                 let Ok(name) = self.rename_session(&title) else {
                     return error("session_unavailable");
                 };
+                self.refresh_sessions();
                 return json!({"status":"ok","pinned_session":self.controls.app.pinned_session,"title":name});
             }
             Annotate { .. } => {

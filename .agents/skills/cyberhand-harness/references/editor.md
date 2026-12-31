@@ -39,7 +39,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |
-| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map. Switching restores that conversation’s own editor. Find parked edits in `draft_sessions` and check `parked_drafts` in status |
+| `sessions`, `new`, `resume UUID`, `pin UUID` | List the 64 most recent IDs plus the current pin and parked drafts, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map. Switching restores that conversation’s own editor. Find parked edits in `draft_sessions` and check `parked_drafts` in status |
 | `rename "Quarterly budget"` | Rename the pinned conversation without sending a model message. The pin stays unchanged |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |
@@ -65,7 +65,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/help`, `/status` | List commands or check the task, model and pin |
 | `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
-| `/resume`, `/pin` | Select and pin a recent conversation or append its full main-session UUID |
+| `/resume`, `/pin` | Select a conversation or append its full main-session UUID. A failed switch keeps the selection. Press Esc to return to the draft |
 | `/rename New title` | Set a one-line title of up to 80 characters, even during a task |
 | `/settings`, `/shortcuts`, `/mic` | Open [settings](settings.md), jump to **Keyboard shortcuts** or choose a microphone |
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |

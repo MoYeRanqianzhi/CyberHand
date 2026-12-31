@@ -115,7 +115,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 | `/ultrahand` | 切换 Ultrahand 并行协作，也可用 `/ultrahand on` 或 `/ultrahand off`。Enter 保存，S 仅本次生效 |
 | `/persistent` | 在支持的模型上切换持续模式，也可指定 `on` 或 `off`。Enter 保存，S 仅本次生效 |
 | `/new` | 新建并固定主会话 |
-| `/resume`、`/pin` | 从最近 64 个主会话中选择，也可以在指令后直接加完整 UUID。切换会话后自动固定 |
+| `/resume`、`/pin` | 从最近 64 个主会话中选择，列表还会补上当前固定会话和有草稿的会话。也可以在指令后直接加完整 UUID。切换失败时保留所选行，按 Esc 返回草稿 |
 | `/rename 新标题` | 重命名当前固定会话。运行中也可用，标题限一行，最多 80 个字符。只改显示名称，不会把命令发给模型 |
 | `/tasks`、`/stop` | 查看任务和浏览器。选中后按 Enter 继续或单步执行暂停的浏览器脚本，或选择停止。`/stop ID` 取消单项，省略 ID 则停止整组任务 |
 | `/force-stop`、`/continue`、`/retry` | 强制中断，或继续已停止的任务。`/retry` 与 `/continue` 等效 |
@@ -297,7 +297,7 @@ chh tasks
 
 | 子命令 | 作用 |
 | --- | --- |
-| `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近的会话 ID，新建并固定会话，或切换固定会话。加 `sessions --titles` 可读到按 ID 索引的 `session_titles` |
+| `sessions`、`new`、`resume UUID`、`pin UUID` | 列出最近的会话 ID，新建并固定会话，或切换固定会话。与 `/resume` 列表范围相同。加 `sessions --titles` 可读到按 ID 索引的 `session_titles` |
 | `rename "新标题"` | 修改当前固定会话的显示名称，保留原有 UUID、消息和草稿 |
 | `tasks`、`stop [ID]`、`force-stop` | 列出任务，停止单项或整组，或强制中断 |
 | `browser-resume ID PAUSE_ID [--step]` | 按 `tasks` 中浏览器的 `id` 和 `debug.pauseId` 继续或单步执行浏览器脚本 |

@@ -22,6 +22,7 @@ mod remote;
 mod render;
 mod runtime;
 mod selection;
+mod sessions;
 mod settings;
 mod show;
 mod snip;
@@ -661,15 +662,7 @@ impl Preview {
             // Keep the exact query (including caret and any draft behind
             // it) until a fallible write succeeds. Otherwise retrying Enter
             // after a missing session can submit the unrelated draft.
-            if self.panel.source.is_some()
-                && matches!(
-                    &cmd,
-                    Command::Rename(_)
-                        | Command::New
-                        | Command::Pin(_)
-                        | Command::Apply(Setting::Model(_) | Setting::Effort(..), _)
-                )
-            {
+            if self.panel.owns_choice(&cmd) {
                 self.request = Some(cmd);
                 return;
             }
@@ -1454,6 +1447,7 @@ struct App {
     snip: Option<snip::Selection>,
     encoding_snip: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
+    session_scan: Option<uuid::Uuid>,
 }
 
 impl App {
@@ -2736,14 +2730,7 @@ impl App {
                     .to_owned(),
                 )?;
             }
-            Sessions => {
-                let panel = cyberhand_config::home()
-                    .and_then(|home| c.sessions(&home, &self.drafts))
-                    .unwrap_or_else(|_| {
-                        Panel::notice(c.tr("无法读取会话", "Cannot read conversations"))
-                    });
-                self.panel(events, panel)?;
-            }
+            Sessions => self.open_sessions(events)?,
             New | Pin(_) => {
                 let target = match cmd {
                     Pin(id) => Some(id),
@@ -2950,7 +2937,11 @@ impl App {
 
     fn consume_query(&mut self) {
         if let Some(view) = &mut self.preview {
-            if view.picker.line.is_some() {
+            if view.panel.source.is_none() {
+                // A list opened from the tray may be in front of an
+                // unrelated command or draft. Consume only that list.
+                view.dismiss_panel();
+            } else if view.picker.line.is_some() {
                 view.end_picker();
             } else {
                 view.input.set_command("");
@@ -3629,7 +3620,7 @@ impl App {
             let editing = self
                 .preview
                 .as_ref()
-                .is_some_and(|view| view.panel.source.is_some());
+                .is_some_and(|view| view.panel.owns_choice(&cmd));
             self.execute_from(events, cmd, editing)?;
         }
         // A disconnect or a dropped file can dismiss the device list
@@ -3692,6 +3683,10 @@ impl ApplicationHandler<Event> for App {
                 self.check(events, result);
                 None
             }
+            Event::Sessions(id, recent) => {
+                self.sessions_loaded(id, recent);
+                None
+            }
             Event::Compacted(id, result) => {
                 let result = self.compact_finished(events, id, result);
                 self.check(events, result);
@@ -3719,6 +3714,7 @@ impl ApplicationHandler<Event> for App {
                 {
                     run.control.title_suggested(&session, title);
                 }
+                self.refresh_sessions();
                 None
             }
             Event::Agent(id, signal) => {

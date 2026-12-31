@@ -90,7 +90,7 @@ impl TrayMenu {
         self.back = controls.tr("←  返回", "←  Back");
         let rows = Self::rows(menu);
         let changed = if let Some(root) = &mut self.parent {
-            if !root.refresh_tray(ROOT, rows) {
+            if !root.refresh_choices(ROOT, rows) {
                 return;
             }
             let item = root.selected_item().expect("tray always has input");
@@ -103,10 +103,10 @@ impl TrayMenu {
                 true
             } else {
                 self.panel
-                    .refresh_tray(&item.label, Self::submenu(self.back, item))
+                    .refresh_choices(&item.label, Self::submenu(self.back, item))
             }
         } else {
-            self.panel.refresh_tray(ROOT, rows)
+            self.panel.refresh_choices(ROOT, rows)
         };
         if changed {
             self.dirty = true;
