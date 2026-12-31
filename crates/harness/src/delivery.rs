@@ -536,8 +536,8 @@ impl Hint {
             ),
             Self::Transcribing => ("正在转写，Esc 取消转写", "Transcribing… Esc to cancel"),
             Self::TranscriptionFailed => (
-                "转写失败，请重试或输入文字",
-                "Dictation failed. Retry or type",
+                "转写失败，回车重试或切换到文字",
+                "Press Enter to retry or switch to text",
             ),
             Self::PasteFailed => ("粘贴未完成，未提交回答", "Paste failed. Reply not sent"),
             Self::CannotInsert => (
@@ -705,6 +705,9 @@ impl Window {
     /// both leave the final submit gesture to the person answering.
     pub fn start_recording(&mut self, controls: &crate::Controls, defer: bool) {
         self.manual_reply();
+        // Taking the microphone leaves the default option. An empty,
+        // cancelled or failed take is never consent to that option.
+        self.selected = self.page.rows.saturating_sub(1);
         self.parked_voice = false;
         self.recorder.configure(controls, false);
         self.recorder.defer |= defer;
@@ -721,6 +724,7 @@ impl Window {
     /// question has only just become visible. A timeout leaves it eligible
     /// for the next keyword until the user actually chooses an answer.
     pub fn start_automatic(&mut self, controls: &crate::Controls, take: audio::WakeTake) {
+        self.selected = self.page.rows.saturating_sub(1);
         self.parked_voice = false;
         self.recorder = audio::Recorder::from_wake(take, controls.app.microphone.as_deref());
         self.recorder.configure(controls, false);
@@ -2330,6 +2334,28 @@ mod tests {
             app.input_mut().set_voice(Voice::Unavailable);
             assert!(!app.shortcut_scope().accepts(Shortcut::Retake));
 
+            // Reproduce an accepted voice reply followed by an ASR error.
+            // The same PCM must remain available for retry. Cancelling it
+            // and pressing Enter cannot accept the preselected first row.
+            let question = app.delivery.as_mut().unwrap();
+            question.voice = Voice::Dictation;
+            let take = audio::WakeTake::new();
+            assert!(take.append(&[91; audio::PACKET]));
+            let expected = take.accepted(audio::PACKET).unwrap();
+            question.start_automatic(&app.controls, take);
+            question.pause_reply();
+            question.end_automatic();
+            question.dictating(44);
+            assert!(question.transcript(44, Err(anyhow!("offline"))));
+            assert!(question.other() && question.recording_ready());
+            assert_eq!(question.recorder.export()?.blocking_recv()?, expected);
+            app.delivery_decision(Decision::CancelVoice)?;
+            app.delivery_decision(Decision::Submit)?;
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            app.delivery.as_mut().unwrap().selected = 0;
             app.delivery.as_mut().unwrap().begin_paste();
             app.delivery_decision(Decision::Submit)?;
             assert!(matches!(

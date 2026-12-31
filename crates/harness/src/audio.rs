@@ -448,6 +448,19 @@ impl WakeTake {
         let guard = self.take.lock().unwrap();
         Some(wav(&guard.as_ref()?.pcm[..end]))
     }
+
+    // Only the final accepted pause fixes the endpoint. Earlier checks
+    // may be superseded by more speech. A manual ASR retry must replay the
+    // exact accepted utterance, excluding audio collected while waiting
+    // for the turn decision. Keep the same PCM allocation for the editor.
+    pub fn accepted(&self, end: usize) -> Option<Vec<u8>> {
+        let mut guard = self.take.lock().unwrap();
+        let take = guard.as_mut()?;
+        take.pcm.get_mut(end..)?.zeroize();
+        take.pcm.truncate(end);
+        take.meter.samples.store(end, Ordering::Release);
+        Some(wav(&take.pcm))
+    }
 }
 
 pub struct Stream {
@@ -908,6 +921,22 @@ mod tests {
         let export = recorder.export()?;
         recorder.discard();
         assert_eq!(export.blocking_recv()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn retrying_accepted_speech_excludes_the_detectors_wait_time() -> Result<()> {
+        let take = WakeTake::new();
+        let mut recorder = Recorder::from_wake(take.clone(), None);
+        assert!(take.append(&[41; PACKET]));
+        let expected = take.wav(PACKET).unwrap();
+        assert!(take.append(&[0; PACKET]));
+        assert_eq!(take.accepted(PACKET).unwrap(), expected);
+        recorder.set(State::Paused)?;
+        assert!(!recorder.automatic());
+        for _ in 0..2 {
+            assert_eq!(recorder.export()?.blocking_recv()?, expected);
+        }
         Ok(())
     }
 

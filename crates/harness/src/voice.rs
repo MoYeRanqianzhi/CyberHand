@@ -398,7 +398,7 @@ impl Service {
                         Verdict::Ignore => return Ok(None),
                         Verdict::Accept => {
                             ensure!(!input.is_closed(), "microphone unavailable");
-                            return Ok(take.wav(turn.end));
+                            return Ok(take.accepted(turn.end));
                         }
                     }
                 }
@@ -892,6 +892,13 @@ impl App {
             Signal::End(result) => {
                 let target = job.target;
                 let stale = target.is_some_and(|t| !self.still_listening(t));
+                if !stale
+                    && matches!(&result, Ok(Some(_)))
+                    && self.controls.voice() == Voice::Dictation
+                    && let Some(target) = target
+                {
+                    self.retain_dictation(target);
+                }
                 self.clear_listener();
                 if stale {
                     self.sync_tray();
@@ -913,6 +920,26 @@ impl App {
         }
         self.sync_tray();
         Ok(())
+    }
+
+    // Transfer only an accepted take to the regular paused recorder.
+    // A rejected turn, stale target, timeout or explicit cancellation
+    // still goes directly through clear_listener and retains no samples.
+    fn retain_dictation(&mut self, target: Target) {
+        match target {
+            Target::Instruction(_) | Target::Guidance(_) => {
+                if let Some(editor) = &mut self.preview {
+                    editor.input.pause_recording();
+                    editor.refresh_state();
+                }
+            }
+            Target::Card(_) => {
+                if let Some(card) = &mut self.delivery {
+                    card.manual_reply();
+                    card.pause_reply();
+                }
+            }
+        }
     }
 
     fn deliver_voice(
