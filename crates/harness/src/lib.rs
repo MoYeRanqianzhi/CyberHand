@@ -719,8 +719,11 @@ impl Preview {
         };
         match action {
             Action::Voice => {
-                self.input.activate(enter);
-                self.update();
+                self.request = Some(if self.input.native() {
+                    Command::EditorSegment(Segment::Begin)
+                } else {
+                    Command::Voice(true)
+                })
             }
             Action::Disabled => {}
             Action::Transcribe => self.finish_dictation(),
@@ -1304,14 +1307,15 @@ impl Preview {
                             Target::Speech
                                 if !self.panel.active() || self.panel.expires.is_some() =>
                             {
-                                if self.input.toggle_voice() {
-                                    self.update();
-                                }
+                                self.request = Some(Command::Voice(
+                                    !self.input.native()
+                                        && self.input.recording() == audio::State::Off,
+                                ));
                             }
                             Target::Segment(action)
                                 if !self.panel.active() || self.panel.expires.is_some() =>
                             {
-                                self.segment(action);
+                                self.request = Some(Command::EditorSegment(action));
                             }
                             Target::Button => self.activate(false),
                             _ => {}
@@ -1700,6 +1704,14 @@ impl App {
             Shortcut::Focus => {
                 if let Some(v) = &mut self.preview {
                     v.showcase = None;
+                    // Refresh the source for /quote and /selected even
+                    // if the existing editor only needs to regain focus.
+                    // Do not cancel an ongoing voice take on focus alone.
+                    if !v.window.has_focus()
+                        && let Some(previous) = focus::Previous::capture()
+                    {
+                        v.previous = Some(previous);
+                    }
                     v.focus();
                     return Ok(());
                 }
@@ -1738,7 +1750,10 @@ impl App {
             return self.wake_editor(events, true);
         }
         if self.preview.is_none() {
-            if !matches!(shortcut, Shortcut::ToggleInput | Shortcut::VoiceOnce) {
+            if !matches!(shortcut, Shortcut::ToggleInput | Shortcut::VoiceOnce)
+                && !(matches!(shortcut, Shortcut::Resume | Shortcut::Retake)
+                    && self.input().recording() == audio::State::Paused)
+            {
                 return Ok(());
             }
             self.show(events)?;
@@ -1926,15 +1941,69 @@ impl App {
                 // Change the active interval only after a requested save
                 // succeeds. A write error leaves the current mic live.
                 self.controls.app.microphone = device;
+                // A device change cuts off a pending wake decision. Move
+                // its existing samples to manual control before detaching.
+                if let Some(v) = &mut self.preview
+                    && v.recorder.automatic()
+                {
+                    v.input.pause_recording();
+                    v.refresh_state();
+                }
+                if let Some(v) = &mut self.delivery
+                    && v.automatic()
+                {
+                    v.pause_reply();
+                }
                 self.clear_listener();
                 self.voice_failed = false;
                 if let Some(v) = &mut self.preview {
                     v.recorder.select(self.controls.app.microphone.as_deref());
-                    v.update();
+                    v.refresh_state();
+                }
+                if let Some(v) = &mut self.delivery {
+                    v.select_microphone(self.controls.app.microphone.as_deref());
                 }
             }
         }
         Ok(())
+    }
+
+    // Moving focus to the editor is allowed while a question is open.
+    // Starting a second recorder would send the same speech to two tools.
+    // An explicit text switch or Pause always remains available.
+    fn editor_can_record(&mut self) -> bool {
+        let answering = self.delivery.as_ref().is_some_and(|view| {
+            view.recording() == audio::State::Listening || view.transcription.is_some()
+        });
+        if answering || self.engine.dictation.is_some() {
+            if let Some(v) = &mut self.preview {
+                if answering {
+                    v.notice(
+                        "请先暂停或提交语音回答",
+                        "Pause or send the spoken reply first",
+                    );
+                } else {
+                    v.notice("正在转写…", "Transcribing…");
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    // A parked recording may be the only draft. Quit confirmation must
+    // see it even after the user has switched to an empty text editor.
+    fn confirm_exit(&self) -> bool {
+        self.input().task != Task::Idle
+            || !self.input().empty()
+            || self.profile_in_use()
+            || self.selecting
+            || self.encoding_snip
+            || self.pasting.is_some()
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|v| v.picker.line.is_some())
     }
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
@@ -2069,10 +2138,20 @@ impl App {
                 if self.preview.is_none() {
                     self.show(events)?;
                 }
+                if enabled && !self.editor_can_record() {
+                    return Ok(());
+                }
                 let v = self.preview.as_mut().unwrap();
                 let voice = v.input.native() || v.input.recording() != audio::State::Off;
                 if enabled != voice && v.input.toggle_voice() {
                     v.update();
+                }
+            }
+            EditorSegment(segment) => {
+                if (segment == Segment::Pause || self.editor_can_record())
+                    && let Some(v) = &mut self.preview
+                {
+                    v.segment(segment);
                 }
             }
             Attach => {
@@ -2167,11 +2246,13 @@ impl App {
             }
             Key(Shortcut::HideAll) => {}
             Key(shortcut) => self.shortcut(events, shortcut)?,
-            Hide | Quit if task != Task::Idle || !self.input().empty() => {
-                if let Some(v) = &mut self.preview
-                    && v.input.cancel_voice()
-                {
-                    v.update();
+            Hide | Quit if self.confirm_exit() => {
+                if let Some(v) = &mut self.preview {
+                    v.input.pause_recording();
+                    v.refresh_state();
+                }
+                if let Some(view) = &mut self.delivery {
+                    view.pause_reply();
                 }
                 self.panel(
                     events,
@@ -2380,6 +2461,17 @@ impl App {
                     Panel::notice(c.tr(
                         "任务完成后可切换会话",
                         "Switch conversations after this task finishes",
+                    )),
+                )?;
+            }
+            New | Pin(_) if self.profile_in_use() => {
+                // A new pin would orphan the unfinished take or the
+                // current journal writer. Keep both the pin and the draft.
+                self.panel(
+                    events,
+                    Panel::notice(c.tr(
+                        "录音或压缩结束后可切换会话",
+                        "Switch after recording or compaction finishes",
                     )),
                 )?;
             }

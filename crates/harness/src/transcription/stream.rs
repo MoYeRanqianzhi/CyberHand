@@ -36,6 +36,18 @@ pub struct Live {
     partial: watch::Receiver<String>,
     end: oneshot::Sender<End>,
     result: oneshot::Receiver<Result<String>>,
+    // Keep the endpoint identity, never the credential. A long pause
+    // must not cause buffered speech to follow a new model selection.
+    original: Online,
+}
+
+#[derive(Debug)]
+struct IdleExpired;
+
+impl std::fmt::Display for IdleExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("recording paused past streaming idle limit")
+    }
 }
 
 struct End {
@@ -46,7 +58,7 @@ struct End {
 }
 
 enum Source<'a> {
-    Microphone(mpsc::Receiver<Frame>, oneshot::Receiver<End>),
+    Microphone(mpsc::Receiver<Frame>, oneshot::Receiver<End>, Duration),
     Recording(&'a [u8]),
 }
 
@@ -59,6 +71,10 @@ impl Online {
     }
 
     pub fn start(&self) -> Result<(mpsc::Sender<Frame>, Live)> {
+        self.start_with_idle(TIMEOUT)
+    }
+
+    fn start_with_idle(&self, idle: Duration) -> Result<(mpsc::Sender<Frame>, Live)> {
         let (tx, rx) = mpsc::channel(64);
         let (end, finish) = oneshot::channel();
         let (progress, partial) = watch::channel(String::new());
@@ -72,7 +88,7 @@ impl Online {
                         tokio::select! {
                             biased;
                             _ = reply.closed() => bail!("recording cancelled"),
-                            answer = service.run(Source::Microphone(rx, finish), Some(&progress)) => answer,
+                            answer = service.run(Source::Microphone(rx, finish, idle), Some(&progress)) => answer,
                         }
                     })
                 });
@@ -87,6 +103,7 @@ impl Online {
                 partial,
                 end,
                 result,
+                original: Self::new(&self.url, &self.key_env),
             },
         ))
     }
@@ -120,14 +137,14 @@ impl Online {
                         write(&mut writer, Message::Binary(frame.to_vec().into())).await?;
                     }
                 }
-                Source::Microphone(mut packets, mut end) => {
+                Source::Microphone(mut packets, mut end, idle) => {
                     let mut next = 0;
                     let end = loop {
                         tokio::select! {
                             biased;
                             done = &mut end => break done?,
-                            frame = timeout(TIMEOUT, packets.recv()) => {
-                                send_frame(&mut writer, &mut next, frame?.context("capture ended")?).await?;
+                            frame = timeout(idle, packets.recv()) => {
+                                send_frame(&mut writer, &mut next, frame.context(IdleExpired)?.context("capture ended")?).await?;
                             }
                         }
                     };
@@ -208,7 +225,14 @@ impl Live {
             complete,
             tail: pcm[complete * BLOCK..].to_vec(),
         });
-        timeout(TIMEOUT, self.result).await??
+        match timeout(TIMEOUT, self.result).await?? {
+            // No end marker was sent on a local idle timeout. Replay once,
+            // only when the user explicitly submits this complete take.
+            // Never issue a second request on auth errors, malformed frames,
+            // early finals, a cancelled editor or an uncertain final receipt.
+            Err(e) if e.is::<IdleExpired>() => self.original.recorded(pcm).await,
+            other => other,
+        }
     }
 }
 
@@ -273,6 +297,38 @@ mod tests {
         };
         let (text, ()) = tokio::try_join!(live.finish(&pcm), reply)?;
         assert_eq!(text, "Final.");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_long_pause_replays_the_whole_take_once_on_submit() -> Result<()> {
+        let (server, online) = service().await?;
+        let (_sender, live) = online.start_with_idle(Duration::from_millis(50))?;
+        let mut peer = accept(&server).await?;
+        // Wait for the peer to close rather than guessing when its timer
+        // fired. No end marker means this interim stream cannot commit.
+        assert!(!matches!(
+            timeout(Duration::from_secs(3), peer.next()).await?,
+            Some(Ok(Message::Binary(_) | Message::Text(_)))
+        ));
+        let pcm = vec![3; BLOCK + 2];
+        let receive = async {
+            let mut peer = accept(&server).await?;
+            for frame in pcm.chunks(BLOCK) {
+                assert_eq!(peer.next().await.unwrap()?.into_data().as_ref(), frame);
+            }
+            assert_eq!(
+                peer.next().await.unwrap()?.into_text()?.as_str(),
+                r#"{"type":"end"}"#
+            );
+            peer.send(Message::Text(
+                r#"{"type":"final","text":"Recovered."}"#.into(),
+            ))
+            .await?;
+            anyhow::Ok(())
+        };
+        let (text, ()) = tokio::try_join!(live.finish(&pcm), receive)?;
+        assert_eq!(text, "Recovered.");
         Ok(())
     }
 

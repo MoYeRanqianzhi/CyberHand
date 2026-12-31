@@ -184,13 +184,13 @@ impl App {
     /// Give a spoken question a visible reply surface without changing who
     /// may answer. An audio error alone is not a manual reply gesture.
     pub fn reveal_spoken_question(&mut self, events: &ActiveEventLoop) -> Result<()> {
-        if let Some((text, reply)) = self
+        if let Some(((text, reply), id)) = self
             .engine
             .playback
             .as_mut()
-            .and_then(|p| p.question.take())
+            .and_then(|p| p.question.take().map(|item| (item, p.question_id.clone())))
         {
-            self.present(
+            self.present_with_id(
                 events,
                 Presentation {
                     card: Some(Card {
@@ -204,6 +204,9 @@ impl App {
                     // same message, not a second show from the model.
                     history: None,
                 },
+                // An IPC caller may already hold the ID of the spoken
+                // question. Mounting it cannot invalidate that receipt.
+                Some(id),
             )?;
         }
         Ok(())

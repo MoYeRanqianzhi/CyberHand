@@ -499,6 +499,8 @@ enum Hint {
     Full,
     NoSamples,
     Microphone,
+    Retained,
+    Parked,
     Transcribing,
     TranscriptionFailed,
     CannotInsert,
@@ -525,6 +527,11 @@ impl Hint {
             Self::Microphone => (
                 "麦克风不可用，请检查设备和权限",
                 "Check microphone and permissions",
+            ),
+            Self::Retained => ("麦克风已断开，录音已保留", "Mic lost. Audio kept"),
+            Self::Parked => (
+                "已保留录音，可切回语音",
+                "Recording kept. Switch back anytime",
             ),
             Self::Transcribing => ("正在转写，Esc 取消转写", "Transcribing… Esc to cancel"),
             Self::TranscriptionFailed => (
@@ -614,6 +621,9 @@ pub struct Window {
     voice: Voice,
     recorder: audio::Recorder,
     recording: audio::State,
+    // A paused voice answer can be set aside while editing text. Only
+    // the selected medium goes to the question's single reply channel.
+    parked_voice: bool,
     manual_reply: bool,
     pub transcription: Option<u64>,
     blink: Instant,
@@ -627,6 +637,51 @@ impl Window {
 
     pub fn has_take(&self) -> bool {
         self.recording != audio::State::Off
+    }
+
+    fn using_voice(&self) -> bool {
+        self.has_take() && !self.parked_voice
+    }
+
+    pub(super) fn pause_reply(&mut self) {
+        if self.recording == audio::State::Listening
+            && self.recorder.set(audio::State::Paused).is_ok()
+        {
+            self.recording = audio::State::Paused;
+            self.editor.input.live_audio = false;
+            self.hint(Hint::Paused);
+        }
+    }
+
+    pub(super) fn select_microphone(&mut self, device: Option<&str>) {
+        self.recorder.select(device);
+        if self.recording == audio::State::Listening && self.recorder.set(self.recording).is_err() {
+            self.microphone_failed();
+        }
+    }
+
+    fn microphone_failed(&mut self) {
+        if self.recording_ready() {
+            self.pause_reply();
+            self.hint(Hint::Retained);
+        } else {
+            self.end_recording();
+            self.hint(Hint::Microphone);
+        }
+    }
+
+    fn toggle_answer(&mut self) {
+        self.manual_reply();
+        self.pause_reply();
+        self.parked_voice = !self.parked_voice;
+        if self.parked_voice {
+            // Default to the editable row so an empty Enter cannot
+            // accidentally submit the first choice instead of the take.
+            self.selected = self.page.rows.saturating_sub(1);
+            self.hint(Hint::Parked);
+        } else {
+            self.hint(Hint::Paused);
+        }
     }
 
     pub fn recording(&self) -> audio::State {
@@ -645,6 +700,7 @@ impl Window {
     /// both leave the final submit gesture to the person answering.
     pub fn start_recording(&mut self, controls: &crate::Controls, defer: bool) {
         self.manual_reply();
+        self.parked_voice = false;
         self.recorder.configure(controls, false);
         self.recorder.defer |= defer;
         self.editor.input.live_audio = false;
@@ -652,7 +708,7 @@ impl Window {
             self.recording = audio::State::Listening;
             self.hint(Hint::Listening);
         } else {
-            self.hint(Hint::Microphone);
+            self.microphone_failed();
         }
     }
 
@@ -660,6 +716,7 @@ impl Window {
     /// question has only just become visible. A timeout leaves it eligible
     /// for the next keyword until the user actually chooses an answer.
     pub fn start_automatic(&mut self, controls: &crate::Controls, take: audio::WakeTake) {
+        self.parked_voice = false;
         self.recorder = audio::Recorder::from_wake(take, controls.app.microphone.as_deref());
         self.recorder.configure(controls, false);
         self.recording = audio::State::Listening;
@@ -839,13 +896,13 @@ impl Window {
     pub fn can_paste(&self) -> bool {
         self.visible()
             && crate::edit_modifier(self.modifiers)
-            && !self.has_take()
+            && !self.using_voice()
             && self.editor.input.pending.is_empty()
             && self.page.rows > 0
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.page.rows > 0 && !self.has_take() && self.editor.input.insert_plain(text) {
+        if self.page.rows > 0 && !self.using_voice() && self.editor.input.insert_plain(text) {
             self.selected = self.page.rows - 1;
             self.layout();
         }
@@ -982,6 +1039,7 @@ impl Window {
             voice,
             recorder: audio::Recorder::default(),
             recording: audio::State::Off,
+            parked_voice: false,
             manual_reply: false,
             transcription: None,
             blink: Instant::now(),
@@ -1099,13 +1157,13 @@ impl Window {
         surface.window.request_redraw();
         self.frame.hover = (self.selected + 1) as f32;
         self.frame.action = if self.transcription.is_none()
-            && (self.has_take() || !self.other() || self.editor.answer().is_some())
+            && (self.using_voice() || !self.other() || self.editor.answer().is_some())
         {
             Action::Send
         } else {
             Action::Disabled
         };
-        self.frame.gesture[2] = if self.has_take() || self.transcription.is_some() {
+        self.frame.gesture[2] = if self.using_voice() || self.transcription.is_some() {
             2.
         } else {
             f32::from(self.voice != Voice::Unavailable)
@@ -1127,7 +1185,7 @@ impl Window {
     }
 
     fn footer(&mut self, hint: Hint) {
-        let insert = self.has_take() && self.voice == Voice::Dictation;
+        let insert = self.using_voice() && self.voice == Voice::Dictation;
         self.page.footer =
             Some(hint.footer(&mut self.line, self.frame.scale, self.page.submit, insert));
         self.repaint_body();
@@ -1148,6 +1206,8 @@ impl Window {
 
     fn end_recording(&mut self) {
         self.recording = audio::State::Off;
+        self.parked_voice = false;
+        self.editor.input.live_audio = false;
         self.editor.input.interim(String::new());
         self.recorder.discard();
     }
@@ -1186,8 +1246,7 @@ impl Window {
             }
             let status = self.recorder.snapshot();
             if status.failed {
-                self.end_recording();
-                self.hint(Hint::Microphone);
+                self.microphone_failed();
             } else if status.full {
                 self.recording = audio::State::Paused;
                 self.recorder.set(self.recording).ok();
@@ -1378,7 +1437,7 @@ impl Window {
                         self.manual_reply();
                     }
                     if let Hit::Row(i) = self.hovered
-                        && !self.has_take()
+                        && !self.using_voice()
                     {
                         self.selected = i;
                         if self.other() {
@@ -1413,7 +1472,7 @@ impl Window {
                     }
                 }
             }
-            WindowEvent::Ime(event) if self.page.rows > 0 && !self.has_take() => {
+            WindowEvent::Ime(event) if self.page.rows > 0 && !self.using_voice() => {
                 if self.editor.input.ime(event) {
                     self.manual_reply();
                     self.selected = self.page.rows - 1;
@@ -1477,7 +1536,7 @@ impl Window {
                         return Ok(Decision::Submit);
                     }
                     Key::Named(NamedKey::Enter | NamedKey::Escape) => {}
-                    _ if self.has_take() => {}
+                    _ if self.using_voice() => {}
                     Key::Character("c" | "C" | "x" | "X")
                         if crate::edit_modifier(self.modifiers) =>
                     {
@@ -1786,11 +1845,29 @@ impl App {
         Ok(())
     }
 
-    pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
-        self.end_snip(false, None);
-        if self.delivery.as_ref().is_some_and(Window::reviewing) {
-            self.delivery = None;
+    fn pause_editor_for_answer(&mut self) {
+        if let Some(editor) = &mut self.preview
+            && editor.input.recording() == audio::State::Listening
+        {
+            // Converting an automatic wake take to a paused manual one
+            // transfers its PCM before retiring the detector. No late
+            // endpoint decision may submit the answer as guidance.
+            editor.input.pause_recording();
+            editor.refresh_state();
+            self.cancel_spoken_turn();
         }
+    }
+
+    pub fn present(&mut self, events: &ActiveEventLoop, presentation: Presentation) -> Result<()> {
+        self.present_with_id(events, presentation, None)
+    }
+
+    pub(super) fn present_with_id(
+        &mut self,
+        events: &ActiveEventLoop,
+        presentation: Presentation,
+        question_id: Option<String>,
+    ) -> Result<()> {
         let Presentation {
             mut card,
             speech,
@@ -1800,6 +1877,11 @@ impl App {
         } = presentation;
         let shown = card.is_some();
         let narrated = speech.is_some();
+        // Audio-only questions return as soon as playback is armed.
+        // Pause first, before output can be captured by the editor.
+        if wait_for_reply {
+            self.pause_editor_for_answer();
+        }
         self.engine.playback = None;
         if let Some(text) = speech {
             let started = self
@@ -1836,6 +1918,14 @@ impl App {
             let _ = reply.send(Err(anyhow!("empty presentation")));
             return Ok(());
         };
+        // Narration alone has no surface. Do not dismiss an unfinished
+        // selection or history document just to play a sound.
+        if wait_for_reply {
+            self.end_snip(false, None);
+            if self.delivery.as_ref().is_some_and(Window::reviewing) {
+                self.delivery = None;
+            }
+        }
         let photo = card
             .image
             .as_deref()
@@ -1868,18 +1958,12 @@ impl App {
                     }));
                 }
                 if wait_for_reply {
-                    // A question takes ownership of the recording gestures.
-                    // Suspend a live guidance take rather than recording a
-                    // private reply into the pre-existing editor as well.
-                    if let Some(editor) = &mut self.preview
-                        && editor.input.recording() == audio::State::Listening
-                    {
-                        editor.input.pause_recording();
-                        editor.update();
-                    }
                     let view = self.delivery.as_mut().unwrap();
                     view.reply = Some(reply);
-                    view.question = Some((uuid::Uuid::new_v4().to_string(), card));
+                    view.question = Some((
+                        question_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+                        card,
+                    ));
                 } else if let Some(job) = &mut self.engine.playback {
                     job.receipt = Some((reply, true));
                 } else if narrated {
@@ -1931,6 +2015,17 @@ impl App {
     ) -> Result<()> {
         use crate::Shortcut;
         use audio::State;
+        if matches!(key, Shortcut::Retake | Shortcut::Resume)
+            && self
+                .delivery
+                .as_ref()
+                .is_some_and(|v| v.waiting() && v.has_take() && !v.visible())
+        {
+            self.focus_delivery(events)?;
+        }
+        if matches!(key, Shortcut::Resume | Shortcut::Retake) {
+            self.pause_editor_for_answer();
+        }
         let voice = self.input().native();
         let Some(view) = self.delivery.as_mut().filter(|v| v.waiting()) else {
             return Ok(());
@@ -1939,10 +2034,12 @@ impl App {
             return self.focus_delivery(events);
         }
         match key {
-            Shortcut::Wake if view.has_take() => self.delivery_decision(Decision::Submit),
+            Shortcut::Wake if view.using_voice() => self.delivery_decision(Decision::Submit),
+            Shortcut::Wake if view.parked_voice => view.focus(),
             Shortcut::Wake if !voice => view.focus(),
             Shortcut::ToggleInput if view.has_take() => {
-                self.delivery_decision(Decision::CancelVoice)
+                view.toggle_answer();
+                Ok(())
             }
             Shortcut::VoiceOnce | Shortcut::ToggleInput | Shortcut::Wake if !view.has_take() => {
                 view.focus()?;
@@ -1950,10 +2047,7 @@ impl App {
             }
             Shortcut::Pause if view.recording == State::Listening => {
                 view.manual_reply();
-                if view.recorder.set(State::Paused).is_ok() {
-                    view.recording = State::Paused;
-                    view.hint(Hint::Paused);
-                }
+                view.pause_reply();
                 Ok(())
             }
             Shortcut::Resume if view.recording == State::Paused => {
@@ -1970,6 +2064,9 @@ impl App {
     }
 
     fn delivery_decision(&mut self, decision: Decision) -> Result<()> {
+        if matches!(decision, Decision::Microphone) {
+            self.pause_editor_for_answer();
+        }
         let view = self.delivery.as_mut().unwrap();
         match decision {
             Decision::Browse(_) | Decision::Page(_) | Decision::Hide | Decision::CloseAll => {
@@ -2002,6 +2099,10 @@ impl App {
                     self.engine.dictation = None;
                 }
             }
+            Decision::Microphone if view.parked_voice => {
+                view.toggle_answer();
+                return Ok(());
+            }
             Decision::Microphone if !view.has_take() => {
                 if self.engine.dictation.is_none() {
                     self.engine.playback = None;
@@ -2009,7 +2110,7 @@ impl App {
                 }
                 return Ok(());
             }
-            Decision::Microphone | Decision::Submit if view.has_take() => {
+            Decision::Microphone | Decision::Submit if view.using_voice() => {
                 if view.transcription.is_some() {
                     return Ok(());
                 }

@@ -16,7 +16,9 @@ While waiting, `chh status` reports `next_recording_pending` as true and `record
 
 Use Alt+S to switch input modes or Alt+V to speak once and return to text. Alt+Space pauses, Alt+C resumes and Alt+R starts over, even mid-sentence. Type `/` for a command without leaving a recording. Alt+X can finish a take while another window has focus. Dictation still requires a separate send.
 
-Switching to text or hiding the editor pauses a manual recording. Return to voice to resume it. Esc cancels the current take. Changing the model or pinned conversation discards unsent audio.
+Switching to text, hiding the editor or opening quit confirmation pauses a manual recording. Alt+C can reopen a hidden recording and resume it. Esc cancels the current take. A model change keeps the current recording on its original service. Finish or cancel it before changing the pinned conversation.
+
+Questions pause the main recorder. Use Alt+S to park a voice answer, edit text or return to the same take. A spoken question keeps its ID when opened as a card. If the microphone disconnects after capturing samples, resume or send the retained audio.
 
 Spoken requests, guidance and replies stay in the pinned conversation across tools, stops and restarts. The unencrypted JSONL in `agent/sessions/` keeps the original audio even after compaction. Resuming sends active speech to the selected model. The agent can retrieve a specific archived recording on request. Use `/model` to select a compatible model or `/new` for an independent conversation.
 
@@ -106,7 +108,7 @@ For a custom transcription service, replace the model setting with a full endpoi
 }
 ```
 
-For live dictation, use a `wss://` URL or loopback `ws://` with the same key setting. The service must implement CyberHand's streaming protocol. Manual audio starts streaming when the microphone opens. Partial text replaces the previous hypothesis at the caret. The final text is one undoable edit. Press Enter again to send. Esc cancels. Automatic wake recordings wait for the turn service before transcription. Only spoken input and replies can use this fallback.
+For live dictation, use a `wss://` URL or loopback `ws://` with the same key setting. The service must implement CyberHand's streaming protocol. Manual audio starts streaming when the microphone opens. Partial text replaces the previous hypothesis at the caret. If a pause reaches the local 60-second idle timeout, submitting the take replays the complete audio once to the same endpoint. The final text is one undoable edit. Press Enter again to send. Esc cancels. Automatic wake recordings wait for the turn service before transcription. Only spoken input and replies can use this fallback.
 
 ## Voice wake
 

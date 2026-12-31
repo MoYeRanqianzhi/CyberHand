@@ -225,6 +225,9 @@ pub enum Command {
     Recall(String),
     Key(Shortcut),
     Voice(bool),
+    // The microphone is shared with Show. Have the application arbitrate
+    // recording gestures from the editor just as it does global shortcuts.
+    EditorSegment(crate::input::Segment),
     Submit(Action),
     Hide,
     Help,

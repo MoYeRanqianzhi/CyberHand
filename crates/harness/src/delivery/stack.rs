@@ -197,7 +197,13 @@ impl App {
                 v.focused() || v.page.offset > 0. || v.frame.pages.index + 1 < index
             });
         self.shows.push(card, photo)?;
-        if !hidden {
+        if self.snip.is_some() || self.delivery.as_ref().is_some_and(Window::reviewing) {
+            // Queue the new page behind the current reading or selection
+            // surface. settle_shows will reveal it without stealing focus.
+            if !reading {
+                self.shows.index = index;
+            }
+        } else if !hidden {
             let target = if reading { self.shows.index } else { index };
             let activate = self.shows.window.as_ref().is_some_and(|v| v.focused());
             if let Err(error) = self.open_page(events, target, activate) {
@@ -308,7 +314,7 @@ impl App {
         // A cancelled question may have been the last page of a hidden
         // stack. Keep the surviving selection stable on the next arrival.
         self.shows.index = pages.index;
-        if self.shows.hidden || self.delivery.is_some() {
+        if self.shows.hidden || self.delivery.is_some() || self.snip.is_some() {
             return;
         }
         if self

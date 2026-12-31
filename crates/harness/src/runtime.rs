@@ -468,6 +468,11 @@ impl App {
     }
 
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
+        // Double-tapping Send while ASR is in flight is idempotent. A
+        // second export could otherwise invalidate the first recording.
+        if action == Some(Action::Transcribe) && self.engine.dictation.is_some() {
+            return Ok(());
+        }
         if self
             .engine
             .remote_submission
@@ -599,7 +604,9 @@ impl App {
         v.update();
         if let Ok(text) = result {
             if v.input.insert_literal(&text) {
-                v.input.cancel_voice();
+                // A switch back to text may have parked this same take.
+                // Only a successful insertion retires its PCM and marker.
+                v.input.discard_recording();
                 v.update();
             } else {
                 v.notice(
@@ -1100,6 +1107,23 @@ mod tests {
             .load()
             .is_err()
         );
+    }
+
+    #[test]
+    fn exit_protects_voice_only_drafts_and_parked_recordings() {
+        for voice in [crate::input::Voice::Native, crate::input::Voice::Dictation] {
+            let mut app = App::default();
+            app.parked.set_voice(voice);
+            assert!(!app.confirm_exit());
+            assert!(app.parked.begin_speech());
+            assert!(app.confirm_exit());
+            app.parked.pause_recording();
+            assert!(app.confirm_exit());
+            assert!(app.parked.toggle_voice());
+            assert!(app.parked.empty() && app.confirm_exit());
+            app.parked.discard_recording();
+            assert!(!app.confirm_exit());
+        }
     }
 
     #[test]
