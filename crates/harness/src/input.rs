@@ -163,6 +163,54 @@ enum Mode {
     Paused(u64),
 }
 
+/// Roll back an unaccepted editor submission without retaining the undo
+/// history, IME composition or a second copy of a clipboard image. Native
+/// speech never owns the parked text, including edits made while loading.
+pub(super) struct Unsent {
+    text: Option<(String, bool, usize, usize)>,
+    files: Vec<Rc<Attachment>>,
+    voice: Option<(u64, bool)>,
+    next_id: u64,
+}
+
+impl Unsent {
+    pub fn can_restore(&self, input: &Input) -> bool {
+        input.pending.is_empty()
+            && !input.hovering_files
+            && !input.overflow
+            && input.files.is_empty()
+            && input.device_state() == crate::audio::State::Off
+            && input.duplex.is_none()
+            && input.command().is_none()
+            && if self.voice.is_some() {
+                input.voice == Voice::Native
+            } else {
+                input.empty()
+            }
+    }
+
+    pub fn restore(self, input: &mut Input) {
+        debug_assert!(self.can_restore(input));
+        input.next_id = input.next_id.max(self.next_id);
+        input.undo.clear();
+        if let Some((seconds, once)) = self.voice {
+            input.mode = Mode::Paused(seconds);
+            input.one_shot = once;
+            input.voice_selection = None;
+            // Use the current parked text and caret. This take's files
+            // were shared with the text editor, in the same visual order.
+            input.text.push_str(&OBJECT.repeat(self.files.len()));
+        } else if let Some((text, literal, cursor, anchor)) = self.text {
+            input.mode = Mode::Text;
+            input.text = text;
+            input.literal = literal;
+            input.cursor = cursor;
+            input.anchor = anchor;
+        }
+        input.files = self.files;
+    }
+}
+
 /// Each gesture names its intended transition. A release after the
 /// controls have changed must never discard an existing take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -949,6 +997,23 @@ impl Input {
             (Task::Stopping, _) => Action::Disabled,
             (Task::Stopped, _) => Action::Start,
         }
+    }
+
+    pub(super) fn unsent(&self) -> Unsent {
+        Unsent {
+            text: (!self.native())
+                .then(|| (self.text.clone(), self.literal, self.cursor, self.anchor)),
+            files: self.files.clone(),
+            voice: self.voice_seconds().map(|s| (s, self.one_shot)),
+            next_id: self.next_id,
+        }
+    }
+
+    pub(super) fn attached_bytes(&self) -> usize {
+        self.files
+            .iter()
+            .map(|file| file.source.retained_bytes())
+            .sum()
     }
 
     /// A reference is one editing unit. Its text and picture expand at

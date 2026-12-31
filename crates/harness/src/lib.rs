@@ -1408,6 +1408,7 @@ struct App {
     listener: Option<voice::Listener>,
     voice_failed: bool,
     engine: runtime::Engine,
+    outbox: runtime::Outbox,
     context: context::State,
     clipboard: clipboard::Clipboard,
     pasting: Option<(WindowId, Instant)>,
@@ -1478,6 +1479,19 @@ impl App {
         if let Some(summary) = self.activity_summary() {
             menu.title.push_str("    ");
             menu.title.push_str(&summary);
+        }
+        if self.outbox.unsent() != 0 {
+            menu.items.insert(
+                1,
+                Item::new(
+                    format!(
+                        "{}    {}",
+                        self.controls.tr("取回未发输入", "Recover draft"),
+                        self.outbox.unsent()
+                    ),
+                    Command::Unsent,
+                ),
+            );
         }
         let pages = self.show_pages();
         if pages.count > 0 {
@@ -1588,6 +1602,11 @@ impl App {
             {
                 v.panel = Panel::notice(notice);
                 v.refresh = false;
+            } else if self.outbox.unsent() != 0 && !v.panel.active() {
+                v.notice(
+                    "有未发出的输入，用 /unsent 取回",
+                    "Unsent input. Use /unsent to recover",
+                );
             } else if first_editor && self.controls.selected.is_empty() && !v.panel.active() {
                 v.panel = Panel::notice(self.controls.welcome());
                 v.refresh = false;
@@ -2037,6 +2056,7 @@ impl App {
         self.input().task != Task::Idle
             || !self.input().empty()
             || self.profile_in_use()
+            || self.outbox.unsent() != 0
             || self.selecting
             || self.encoding_snip
             || self.pasting.is_some()
@@ -2204,6 +2224,7 @@ impl App {
             }
             Path(_, _) => {}
             History(menu) => self.recall(events, menu)?,
+            Unsent => self.recover_unsent(events)?,
             Messages(target) => self.browse(events, target, false, None),
             Shows => self.restore_shows(events)?,
             HideShows => self.hide_shows()?,

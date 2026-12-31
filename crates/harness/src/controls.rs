@@ -218,6 +218,7 @@ pub enum Command {
     Move,
     Path(std::path::PathBuf, bool),
     History(bool),
+    Unsent,
     Messages(crate::messages::View),
     Shows,
     HideShows,
@@ -472,6 +473,21 @@ impl Controls {
             voice: self.selected_voice(),
             live_audio: profile.and_then(|p| p.live_audio.clone()),
         }
+    }
+
+    // Comparing a display ID alone could redirect an old voice recording
+    // to a replacement deployment after a reload or provider edit.
+    pub(super) fn same_recording_destination(&self, previous: &InputProfile) -> bool {
+        let current = self
+            .bound_input
+            .clone()
+            .unwrap_or_else(|| self.chosen_input());
+        current.model == previous.model
+            && current
+                .loaded
+                .models
+                .get(&current.model)
+                .is_some_and(|model| Some(model) == previous.loaded.models.get(&previous.model))
     }
 
     pub(super) fn request_profile(&self, control: &cyberhand::agent::interaction::Control) {
@@ -1140,6 +1156,11 @@ impl Controls {
                 "history",
                 self.tr("复用历史输入", "Reuse an earlier input"),
                 History(true),
+            ),
+            (
+                "unsent",
+                self.tr("取回未发送的输入", "Recover unsent input"),
+                Unsent,
             ),
             (
                 "messages",

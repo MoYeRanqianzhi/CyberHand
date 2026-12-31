@@ -22,6 +22,9 @@ use std::{
 use tokio::sync::oneshot;
 use winit::event_loop::EventLoopProxy;
 
+mod outbox;
+pub(super) use outbox::Outbox;
+
 pub const CONTINUE: &str = "Continue the stopped task. Verify any partial effects before resuming.";
 
 pub enum Fragment {
@@ -89,6 +92,9 @@ pub enum Signal {
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
     Guidance(interaction::Guidance, Result<Message>),
+    // A local draft has a recovery snapshot on the UI thread. Its
+    // receipt must not clear the next draft or hide the editor again.
+    EditorLoaded(u64, Result<Message>),
     Finished(Result<serde_json::Value>),
 }
 
@@ -582,6 +588,11 @@ impl App {
             ensure!(self.input().task == Task::Stopped, "nothing to send");
             parts.push(Fragment::Text(CONTINUE.into()));
         }
+        if action == Some(Action::Steer)
+            && (recording.is_some() || parts.iter().any(|p| !matches!(p, Fragment::Text(_))))
+        {
+            return self.stage_guidance(Draft { parts, recording });
+        }
         self.engine.submit(
             &self.controls,
             Draft { parts, recording },
@@ -779,6 +790,12 @@ impl App {
             } else if detail.contains("32 MiB") || detail.contains("64 parts") {
                 c.tr("输入上限为 64 段、32 MiB", "Limit of 64 parts and 32 MiB")
                     .to_owned()
+            } else if detail == "too many pending drafts" {
+                c.tr(
+                    "待发内容较多，草稿已保留。用 /unsent 取回未发输入",
+                    "Draft kept. Use /unsent to recover earlier input",
+                )
+                .to_owned()
             } else if detail.contains("128 MiB") {
                 c.tr(
                     "待发送附件超过 128 MiB，草稿已保留",
@@ -940,6 +957,7 @@ impl App {
                     self.show(events)?;
                 }
             }
+            Signal::EditorLoaded(key, message) => self.editor_loaded(events, key, message)?,
             Signal::Guidance(ticket, message) => {
                 // A late file read from the cancelled turn must not unlock
                 // an editor already committed to the next submission.
@@ -1003,7 +1021,12 @@ impl App {
                     ));
                 }
                 self.engine.run = None;
-                let next_take = self.input_mut().disarm_next_take() && can_record;
+                // Stopping does not wait for cloud files. Detach all
+                // unaccepted snapshots now so late jobs cannot send to
+                // another turn, reopen it or clear its editor.
+                self.retire_guidance();
+                let next_take =
+                    self.input_mut().disarm_next_take() && can_record && self.outbox.unsent() == 0;
                 self.context.invalidate();
                 self.context.last = state.map(|state| match state {
                     s if s.active() && result.is_err() => CompactionState::Failed,

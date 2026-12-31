@@ -99,6 +99,8 @@ pub enum Operation {
         #[serde(default)]
         live_screen: bool,
     },
+    /// Restore the oldest unsent correction for this conversation without sending.
+    Unsent,
     /// Insert local files at the draft caret without sending it.
     Attach {
         /// Also show the editor, without starting a recording.
@@ -1098,6 +1100,8 @@ impl App {
                 )
         );
         status["reload_pending"] = json!(self.reload_later.is_some());
+        status["preparing_messages"] = json!(self.outbox.loading());
+        status["unsent_drafts"] = json!(self.outbox.unsent());
         // Activity is a fixed, localized work phase. Session titles and
         // model-proposed pointer captions stay out of default status JSON.
         if let Some(run) = &self.engine.run {
@@ -1300,6 +1304,10 @@ impl App {
                 }
                 return;
             }
+            Operation::Unsent => Ok(match self.restore_unsent() {
+                Ok(()) => self.remote_status(),
+                Err(reason) => error(reason),
+            }),
             Operation::Attach { files, focus } => {
                 let editing = self.preview.as_ref().is_some_and(|v| {
                     v.picker.line.is_some()
@@ -1367,6 +1375,7 @@ impl App {
                     || self.engine.run.is_some()
                     || self.engine.dictation.is_some()
                     || self.context.busy()
+                    || self.outbox.unsent() != 0
                     || self.selecting
                     || self.encoding_snip
                     || self.pasting.is_some()
@@ -1427,6 +1436,7 @@ impl App {
             | Continue
             | Send { .. }
             | Attach { .. }
+            | Unsent
             | Messages { .. } => {
                 unreachable!("event loop action")
             }
@@ -1821,6 +1831,7 @@ mod tests {
                 },
             ),
             (vec!["show"], Operation::Focus),
+            (vec!["unsent"], Operation::Unsent),
             (vec!["shows"], Operation::Shows { page: None }),
             (vec!["shows", "2"], Operation::Shows { page: Some(2) }),
             (vec!["hide-shows"], Operation::HideShows),
