@@ -8,6 +8,11 @@ use cyberhand_config::EFFORT_NONE;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+// This is the only suffix on a naming request. It replaces the volatile
+// observation so a screenshot, a tool result or the runtime clock cannot
+// become the subject or unnecessarily break the shared request prefix.
+const TITLE: &str = "Name this conversation for the user's session list. Return only a short, specific title in the user's language, at most 48 characters, on one line. Describe the user's goal. Omit private details, paths, credentials, quotes and formatting. This is a metadata request. Do not perform the task or call tools.";
+
 pub fn image_url(data: &[u8]) -> String {
     let mut url = String::from("data:image/jpeg;base64,");
     STANDARD.encode_string(data, &mut url);
@@ -142,7 +147,29 @@ impl Client {
     }
 
     pub(super) fn payload(&self, p: &Prompt<'_>, limit: Option<u32>) -> Result<Value> {
-        let budget = self.persistent.as_ref().filter(|_| !p.tools.is_empty());
+        self.build_payload(p, limit, false)
+    }
+
+    pub(super) fn title_payload(&self, p: &Prompt<'_>) -> Result<Value> {
+        ensure!(
+            self.api != Api::QwenRealtime,
+            "live sessions have no HTTP title request"
+        );
+        self.build_payload(p, Some(self.max_tokens().unwrap_or(256).min(256)), true)
+    }
+
+    fn build_payload(&self, p: &Prompt<'_>, limit: Option<u32>, title: bool) -> Result<Value> {
+        let budget = self
+            .persistent
+            .as_ref()
+            .filter(|_| !title && !p.tools.is_empty());
+        // A naming request must never start the execution model's long
+        // reasoning loop. Only request 'none' from models advertising it.
+        let effort = if title {
+            self.title_effort_off.then_some(EFFORT_NONE)
+        } else {
+            self.effort()
+        };
         let mut items = vec![];
         if self.api == Api::OpenaiCompletions {
             items.push(json!({"role":"system","content":p.instructions}));
@@ -161,6 +188,7 @@ impl Client {
             self.append(&mut items, exchange, budget.is_some())?;
         }
         match p.observation {
+            _ if title => items.push(json!({"role":"user","content":TITLE})),
             Some(Observation::Text(text)) => items.push(json!({"role":"user","content":text})),
             Some(Observation::Parts(parts)) => items.push(self.message(parts)),
             Some(Observation::Jpeg(bytes)) => {
@@ -186,6 +214,15 @@ impl Client {
                     "parameters":tool.parameters,"strict":false}),
                 Api::AnthropicMessages => json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters}),
             }).collect());
+            // Keep the cacheable local tool schemas identical. No tool
+            // dispatcher consumes this response, even on noncompliant
+            // endpoints. Hosted tools would execute remotely, so omit them.
+            if title {
+                body["tool_choice"] = match self.api {
+                    Api::AnthropicMessages => json!({"type":"none"}),
+                    _ => json!("none"),
+                };
+            }
         }
         match self.api {
             Api::QwenRealtime => unreachable!(),
@@ -197,7 +234,7 @@ impl Client {
                 if self.audio_output {
                     body["modalities"] = json!(["text"]);
                 }
-                if let Some(level) = self.effort() {
+                if let Some(level) = effort {
                     body["reasoning_effort"] = json!(level);
                 }
                 if let Some(limit) = limit {
@@ -211,7 +248,7 @@ impl Client {
                 if let Some(budget) = budget {
                     budget.apply(&mut body)?;
                     body["include"] = json!(["reasoning.encrypted_content"]);
-                } else if let Some(level) = self.effort() {
+                } else if let Some(level) = effort {
                     body["reasoning"] = json!({"effort":level});
                     // There is no reasoning to carry into the next tool
                     // call when it is off. Search can still add its sources.
@@ -230,7 +267,7 @@ impl Client {
                 // Messages has a separate switch. Sending "adaptive" with
                 // effort "none" can succeed and still produce thinking blocks.
                 // Omit both fields only when the provider should decide.
-                match self.effort() {
+                match effort {
                     Some(EFFORT_NONE) => body["thinking"] = json!({"type":"disabled"}),
                     Some(level) => {
                         body["thinking"] = json!({"type":"adaptive"});
@@ -240,7 +277,7 @@ impl Client {
                 }
             }
         }
-        if self.search && !p.tools.is_empty() {
+        if !title && self.search && !p.tools.is_empty() {
             // Provider-hosted calls are executed during inference. They have
             // no local function handler, including during transcript replay.
             match self.api {
@@ -285,6 +322,61 @@ mod tests {
     use crate::Tool;
     use cyberhand_config::Model;
     use std::collections::VecDeque;
+
+    #[test]
+    fn naming_reuses_the_accepted_prefix_without_forwarding_the_screen_or_enabling_tools()
+    -> Result<()> {
+        let prompt = Prompt {
+            instructions: "Stable instructions",
+            user: "Find the quarter's total",
+            history: &[],
+            exchanges: &VecDeque::new(),
+            observation: Some(Observation::Text("Private screen observation")),
+            tools: &[Tool {
+                name: "read".into(),
+                description: "Read note".into(),
+                parameters: json!({"type":"object"}),
+            }],
+        };
+        for api in [
+            "openai-completions",
+            "openai-responses",
+            "anthropic-messages",
+        ] {
+            let model: Model = serde_json::from_value(json!({
+                "id":"test", "api":api, "base_url":"https://example.test",
+                "type":"chat", "tools":true, "input":["text"], "output":["text"],
+                "efforts":["none","high"]
+            }))?;
+            let mut client = Client::new(&model, Some("high"), None)?;
+            let primary = client.payload(&prompt, None)?;
+            client.search = true;
+            let title = client.title_payload(&prompt)?;
+            assert_eq!(title["tools"], primary["tools"]);
+            assert_eq!(title["system"], primary["system"]);
+            assert_eq!(title["instructions"], primary["instructions"]);
+            let messages = if api == "openai-responses" {
+                "input"
+            } else {
+                "messages"
+            };
+            let main = primary[messages].as_array().unwrap();
+            let naming = title[messages].as_array().unwrap();
+            assert_eq!(main[..main.len() - 1], naming[..naming.len() - 1]);
+            assert_eq!(naming.last().unwrap()["content"], TITLE);
+            assert!(!title.to_string().contains("Private screen"));
+            assert!(title.get("web_search_options").is_none());
+            assert_eq!(
+                title["tool_choice"],
+                if api == "anthropic-messages" {
+                    json!({"type":"none"})
+                } else {
+                    json!("none")
+                }
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn reasoning_off_is_explicit_and_distinct_from_the_provider_default() -> Result<()> {

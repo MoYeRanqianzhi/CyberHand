@@ -218,6 +218,11 @@ pub trait Runtime {
     /// them without invalidating an otherwise reusable prompt prefix.
     fn progress(&mut self, _progress: Progress) {}
 
+    /// The provider has accepted the first complete prompt. A host can
+    /// reuse its stable prefix for out-of-band metadata (e.g. a title).
+    /// Never fire on a failed attempt or advance transcript state here.
+    fn first_response(&mut self, _client: &Client, _session: &str, _prompt: &Prompt<'_>) {}
+
     /// An editor may request a checkpoint while inference or a tool is in
     /// flight. Consume it at a boundary before accepting the next updates.
     fn take_compaction(&mut self) -> Option<Compact> {
@@ -454,6 +459,7 @@ pub async fn run<R: Runtime>(
     let mut recovering = false;
     let mut retries = Retries::default();
     let mut measured_view = 0;
+    let mut first = true;
     loop {
         runtime.check()?;
         if !recovering
@@ -596,6 +602,11 @@ pub async fn run<R: Runtime>(
             }
         }
         .await;
+        if first && response.is_ok() {
+            runtime.check()?;
+            runtime.first_response(client, session, &prompt);
+            first = false;
+        }
         drop(view);
         let (text, batch, usage) = match response {
             Ok(response) => response,

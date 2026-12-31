@@ -263,6 +263,8 @@ pub enum Event {
 /// cannot redirect observations to an HTTP image endpoint.
 pub struct Client {
     http: reqwest::Client,
+    local: bool,
+    title_effort_off: bool,
     endpoint: Url,
     headers: HeaderMap,
     session_header: Option<HeaderName>,
@@ -422,6 +424,23 @@ impl ResolvedRoute {
 }
 
 impl Client {
+    fn transport(local: bool) -> Result<reqwest::Client> {
+        // Never retry a potentially delivered action or follow a redirect
+        // carrying a screen image. Keep a local relay off system proxies.
+        let mut http = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(20))
+            // A long deadline need not leave a broken stream hanging for
+            // a day. Live streams refresh the idle bound on each read.
+            .read_timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(120));
+        if local {
+            http = http.no_proxy();
+        }
+        Ok(http.build()?)
+    }
+
     /// Validate connection settings offline. Desktop callers must also
     /// use Model::route to check the modalities for their input mode.
     pub fn validate_route(model: &Model, route: Route, effort: Option<&str>) -> Result<()> {
@@ -463,21 +482,13 @@ impl Client {
             value.set_sensitive(true);
             headers.insert(name, value);
         }
-        // Never retry a potentially delivered action or follow a redirect
-        // carrying a screen image. Keep a local relay off system proxies.
-        let mut http = reqwest::Client::builder()
-            .redirect(Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(20))
-            // A long deadline need not leave a broken stream hanging for
-            // a day. Live streams refresh the idle bound on each read.
-            .read_timeout(Duration::from_secs(600))
-            .timeout(Duration::from_secs(120));
-        if local {
-            http = http.no_proxy();
-        }
         Ok(Self {
-            http: http.build()?,
+            http: Self::transport(local)?,
+            local,
+            title_effort_off: model
+                .efforts
+                .iter()
+                .any(|s| s == cyberhand_config::EFFORT_NONE),
             endpoint,
             headers,
             session_header,
@@ -599,6 +610,45 @@ impl Client {
         }
         let response = request.send().await.map_err(retry::transport)?;
         retry::check_status(response).await
+    }
+
+    /// Prepare one independent metadata turn after the primary request
+    /// succeeded. The returned future owns only its wire payload and route.
+    /// A desktop host may run it on a longer-lived executor, so never reuse
+    /// a pooled connection tied to the main request's short-lived reactor.
+    pub fn title_request(
+        &self,
+        session: &str,
+        prompt: &Prompt<'_>,
+    ) -> Result<impl Future<Output = Result<(String, Usage)>> + Send + use<>> {
+        let headers = self.headers(session)?;
+        let endpoint = self.endpoint.clone();
+        let local = self.local;
+        let api = self.api;
+        let payload = self.title_payload(prompt)?;
+        Ok(async move {
+            let request = Self::transport(local)?
+                .post(endpoint)
+                .headers(headers)
+                .timeout(Duration::from_secs(12))
+                .json(&payload);
+            drop(payload);
+            let response = retry::check_status(request.send().await?).await?;
+            let mut stream = Stream::with_decoder(decode::Decoder::new(api), response).await?;
+            let mut title = String::new();
+            loop {
+                match stream.next().await? {
+                    Event::Text(delta) => {
+                        ensure!(title.len() + delta.len() <= 512, "oversized model title");
+                        title.push_str(&delta);
+                    }
+                    Event::Done { batch, usage } => {
+                        ensure!(batch.calls.is_empty(), "unexpected tool call in title");
+                        return Ok((title.trim().to_owned(), usage));
+                    }
+                }
+            }
+        })
     }
 
     /// Small request/response signaling messages share the same endpoint
