@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -32,10 +32,20 @@ struct Display {
     // The host bounds the number of allocated pointer IDs. Only allocate
     // presentation data when a real desktop lease is about to be opened.
     pointers: BTreeMap<String, Pointer>,
+    // All descendants share one physical desktop, but not their
+    // journals, task names or accessibility cursors. A root keeps only
+    // the most recent physical loan, regardless of the depth of the tree.
+    root: Weak<Shared>,
+    loan: Option<Loan>,
     chinese: bool,
     question: Option<Phase>,
     titled: bool,
     abort: Option<AbortHandle>,
+}
+
+enum Loan {
+    Child(Weak<Shared>, Labels),
+    Returned(Labels),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -198,6 +208,45 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_physical_child_can_return_the_pointer() {
+        let root = Live::default();
+        root.language(true);
+        root.rename("Root".into());
+        root.tool("wait");
+        let old = root.child();
+        let nested = old.child();
+        nested.tool("shell");
+        assert_eq!(nested.snapshot().summary, "正在执行命令");
+        drop(old.open("main", None, None).activate(true));
+        drop(nested.open("main", None, None).activate(true));
+        // Dropping an ancestor must not take the mouse from its child.
+        drop(old);
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Child(..))
+        ));
+        let pending = nested.open("main", None, None).activate(false);
+        drop(nested);
+        // A cancelled worker may still be releasing its last action.
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Child(..))
+        ));
+        drop(pending);
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Returned(_))
+        ));
+        root.rename("Updated".into());
+        root.tool("shell");
+        let late = root.child();
+        drop(late.open("main", None, None).activate(true));
+        drop(root.open("main", None, None).activate(true));
+        drop(late);
+        assert!(root.0.display.lock().unwrap().loan.is_none());
+    }
+
+    #[test]
     fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
         let live = Live::default();
         let count = Arc::new(AtomicUsize::new(0));
@@ -253,6 +302,9 @@ impl Opening {
     }
 
     pub fn activate(self, coordinate: bool) -> Step {
+        if coordinate {
+            self.live.claim_pointer(&self.labels);
+        }
         self.live.start_step(
             self.id,
             self.name,
@@ -311,6 +363,32 @@ struct Shared {
     cancelled: AtomicBool,
     title_saved: OnceLock<TitleSink>,
     changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        // A worker may still be unwinding after the parent's stop receipt.
+        // Return the cursor only after the last step has released it.
+        // The weak handle compares allocation identity without upgrading
+        // the dying owner or retaining a completed child in the root.
+        let display = self.display.get_mut().unwrap_or_else(|e| e.into_inner());
+        let Some(root) = display.root.upgrade() else {
+            return;
+        };
+        let mut parent = root.display.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Loan::Child(owner, labels)) = &parent.loan else {
+            return;
+        };
+        if !std::ptr::eq(owner.as_ptr(), self) {
+            return;
+        }
+        labels.set(
+            parent.pointers.get("main").and_then(|p| p.name.as_deref()),
+            parent.activity.title.as_deref(),
+            Some(&parent.activity.summary),
+        );
+        parent.loan = Some(Loan::Returned(labels.clone()));
+    }
 }
 
 type TitleSink = Box<dyn Fn(String, String) + Send + Sync>;
@@ -373,6 +451,33 @@ impl Live {
         }
     }
 
+    pub fn child(&self) -> Self {
+        let parent = self.0.display.lock().unwrap();
+        let child = Self::default();
+        {
+            let mut display = child.0.display.lock().unwrap();
+            display.chinese = parent.chinese;
+            display.root = if parent.root.strong_count() > 0 {
+                parent.root.clone()
+            } else {
+                Arc::downgrade(&self.0)
+            };
+        }
+        child
+    }
+
+    fn claim_pointer(&self, labels: &Labels) {
+        let mut display = self.0.display.lock().unwrap();
+        if let Some(root) = display.root.upgrade() {
+            drop(display);
+            root.display.lock().unwrap().loan =
+                Some(Loan::Child(Arc::downgrade(&self.0), labels.clone()));
+        } else {
+            // A later main-agent step supersedes every previous loan.
+            display.loan = None;
+        }
+    }
+
     pub fn language(&self, chinese: bool) {
         self.0.display.lock().unwrap().chinese = chinese;
     }
@@ -410,6 +515,9 @@ impl Live {
             return;
         }
         text.clone_into(&mut display.activity.summary);
+        if let Some(Loan::Returned(labels)) = &display.loan {
+            labels.set_summary(Some(text));
+        }
         for pointer in display.pointers.values() {
             if let Some(resting) = &pointer.resting {
                 resting.set_summary(Some(text));
@@ -555,6 +663,9 @@ impl Live {
             }
         }
         if display.activity.title != name {
+            if let Some(Loan::Returned(labels)) = &display.loan {
+                labels.set_title(name.as_deref());
+            }
             for pointer in display.pointers.values() {
                 pointer.labels.set_title(name.as_deref());
                 if let Some(resting) = &pointer.resting {

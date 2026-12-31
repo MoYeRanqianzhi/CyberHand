@@ -618,6 +618,9 @@ impl Host {
             drained: Some(drained),
         };
         let mut host = Host::new(self.env.clone(), log, model, images);
+        // Inherit the display language and return the shared physical
+        // cursor to the main task when the last child action winds down.
+        host.naming.live = self.naming.live.child();
         host.branch = Some(branch);
         host.inbox = Some(input);
         if resume.is_some() {
