@@ -48,7 +48,14 @@ def navigation(group):
     The isolated hint in Chinese ("one more h") is not a typed letter.
     """
     first=group[0]
-    entry=first.start+(min(.305,max(0.,first.lead-.04)) if first.start else 0.)
+    # At 30 fps an offset of 305 ms still shows the old title when a
+    # chapter link lands paused. Use the final frame
+    # before speech with 10 ms left, far enough inside that frame to avoid
+    # rounding back to its predecessor when the browser seeks in seconds.
+    # A longer lead need not delay the cut past its 350 ms transition.
+    frame=int(max(0.,min(.35,first.lead-.011))*first.fps)
+    offset=min(max(0.,first.lead-.01),frame/first.fps+.001)
+    entry=first.start+(offset if first.start else 0.)
     data={"entry":entry}
     for i,cue in enumerate(group):
         if cue.row["shot"].startswith("inputs:"):

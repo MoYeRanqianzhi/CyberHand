@@ -266,8 +266,14 @@ def materials(folder,cues):
         shot.update(navigation(group))
         shot["cues"]=[[c.start,c.row[lang]] for c in group]
         require(student==shot, "Player data changed: "+shot["id"])
-        require(shot["start"]<=student["entry"]<shot["start"]+group[0].lead,
-                "Player skips first phoneme: "+shot["id"])
+        lead=group[0].lead
+        offset=student["entry"]-shot["start"]
+        require(0.<=offset<=lead-.01+1e-6, "Player skips first phoneme: "+shot["id"])
+        if shot["start"]>0. and lead>=.345:
+            # This measures the decoded presentation frame. Checking
+            # only the nominal seek time can miss a ghost of the prior UI.
+            landed=int(offset*group[0].fps)/group[0].fps
+            require(art.step(0.,.35,landed)>.975, "Previous title still visible: "+shot["id"])
         require(alignment(other)==alignment(student), "Incompatible player landmarks: "+shot["id"])
         for kind in ("spelling", "switches"):
             for pos,marks in student.get(kind,{}).items():
