@@ -129,7 +129,7 @@ GitHub 草稿第 6599 帧原样进入中央屏。周围 8 屏分属不同工作�
 
 从本工作树根目录执行。`parallel/` 是本版，`launch/` 保留共用摄影机、图形和取景组件。不能把旧版的 `launch/negative.py`、`launch/deliver.py` 或 `launch/handoff.py` 当作本版入口。命令按素材依赖排序。中间文件在 `.cache/hands/`，候选交付目录为 `.cache/hands/final-delivery/`。`.cache/hands/delivery/` 保留 6,400 帧预览，`.cache/hands/extended-delivery/` 保留增补段第一轮预览。后者的 3290、3313、3347 帧会同时取到两个人数，2437、2449、2457 帧有时间叠字。已在交付版消除重影，[剪辑检查](../parallel/check_edit.py)会复验每个采样时刻的数字。旧文件不能混入本版。使用较旧缓存时先查清素材和指纹变化。光学脚本会跳过已有文件，改过的镜头请另选新目录拍摄再核对。
 
-本次使用 Windows、RTX 5070 Ti、Blender 5.3.1 Cycles、Python 3.12、支持 OpenGL 4.3 的 ModernGL、Pillow、NumPy、SciPy、OpenCV、PyAV、SoundFile 和 pyloudnorm。FFmpeg 需要 libx264、zscale、ebur128、AAC，另需 ffprobe。独立产品用仓库锁文件及本地 Rust 构建环境，原生取景需要对应的系统字体和可用 GPU。参考语音需 Windows 的 Huihui、Zira。摄影机与工具读取 `promo-video` 和 `promo-film` 同级工作树，也可用 `CYBERHAND_INK` 和 `CYBERHAND_HAND` 指向它们。大文件只留本机。
+本次使用 Windows、RTX 5070 Ti、Blender 5.3.1 Cycles、Python 3.12、支持 OpenGL 4.3 的 ModernGL、Pillow、NumPy、SciPy、OpenCV、PyAV、SoundFile 和 pyloudnorm。FFmpeg 需要 libx264、zscale、ebur128、AAC，另需 ffprobe。独立产品用仓库锁文件及本地 Rust 构建环境，原生取景需要对应的系统字体和可用 GPU。参考语音需 Windows 的 Huihui、Zira。摄影机与工具读取 `promo-video` 和 `promo-film` 同级工作树，也可用 `CYBERHAND_INK` 和 `CYBERHAND_HAND` 指向它们。中间帧和工作样例保留在本机。四份 MP4 通过[宣传片 Release](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/promo-2026-12-31) 分发。
 
 ### 共用光学和产品取景
 
