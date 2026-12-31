@@ -1,6 +1,18 @@
 {
   "cursor": "a37ac96acf18acc687bf12a89a6940ab51f2abfe1abb488857dac11a8db898fd",
   "frames": {
+    "en/bailian-active": {
+      "kind": "page",
+      "map": "a623b46a10",
+      "parent": "en/studio-active",
+      "sha256": "5a6f83e77c626bc9af6aad09dfa2e3e1052fab1f25d9425efe61a64a7a6d9bc5"
+    },
+    "en/bailian-added": {
+      "kind": "page",
+      "map": "11931ba2a6",
+      "parent": "en/studio-added",
+      "sha256": "ecbb92e5204c247aea156a26ee9f0e71c205ba7849330a019503b79222effddb"
+    },
     "en/bailian-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -12,6 +24,18 @@
       "map": "273d997765",
       "parent": "en/studio-deployed",
       "sha256": "b01b8284ed2458523588f3b0fa9811db83bc27c4c63941bff1f69ea797734bb1"
+    },
+    "en/claude-active": {
+      "kind": "page",
+      "map": "695005ab68",
+      "parent": "en/studio-active",
+      "sha256": "06d826a77cb04e03baea656f4d443db39c48cbe77169225ed7a3e4b4c85756f5"
+    },
+    "en/claude-added": {
+      "kind": "page",
+      "map": "bd795ab4ec",
+      "parent": "en/studio-added",
+      "sha256": "83b4486c4ae732ce253e69f1fe42fb089ecc9170612f90dc22507193b799a9cd"
     },
     "en/claude-channel": {
       "kind": "page",
@@ -25,6 +49,18 @@
       "parent": "en/studio-deployed",
       "sha256": "5b20fbf512d1008394617b912550c1586c5818dac140522575bddd2611191802"
     },
+    "en/cloud-active": {
+      "kind": "page",
+      "map": "1671195952",
+      "parent": "en/studio-active",
+      "sha256": "8ed18de941b8f68473283d586be69636d4baf6b3fdc68e687d9af47a0d581643"
+    },
+    "en/cloud-added": {
+      "kind": "page",
+      "map": "869f830ac3",
+      "parent": "en/studio-added",
+      "sha256": "e3a2b782479fbf6d2ef96769c074cb33758ab78503d2763ca46e00d388beb538"
+    },
     "en/cloud-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -36,6 +72,18 @@
       "map": "f0f1876102",
       "parent": "en/studio-deployed",
       "sha256": "f7dedeb903ca8cb823dabcc7e048a950e4426293c1fca3c5f27c3ef84dad102d"
+    },
+    "en/coding-active": {
+      "kind": "page",
+      "map": "9211ead0c6",
+      "parent": "en/studio-active",
+      "sha256": "3bb03e5d597472c60f709d4e48a9f5618f98dbca69af1b79d17406d06c15237d"
+    },
+    "en/coding-added": {
+      "kind": "page",
+      "map": "0d08b12cfa",
+      "parent": "en/studio-added",
+      "sha256": "229a57ef212b391258274927162b4d3dc11fd6ff2bbbd15d04beecb25c73c1e5"
     },
     "en/coding-channel": {
       "kind": "page",
@@ -49,6 +97,18 @@
       "parent": "en/studio-deployed",
       "sha256": "40ac17f71aa04272c3d2bba75f8a6b1f5025cb5222a9cee425afebef89d4f359"
     },
+    "en/deepseek-active": {
+      "kind": "page",
+      "map": "0a1bd8797d",
+      "parent": "en/studio-active",
+      "sha256": "d28c11bb1c414834ccd4e0270ff03d9a237469c395d43d1d196b0267011f962c"
+    },
+    "en/deepseek-added": {
+      "kind": "page",
+      "map": "6d80f38351",
+      "parent": "en/studio-added",
+      "sha256": "9cc04dcf7be31ad775971841524b33f82153eb703587fb0470f570fd69d7edd3"
+    },
     "en/deepseek-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -60,6 +120,18 @@
       "map": "57d48ff8ec",
       "parent": "en/studio-deployed",
       "sha256": "08fb2da2b3f081bb4838d9fd9f2ebff05a004ad37a4cefb6dcb2a02b1f460d20"
+    },
+    "en/glm-active": {
+      "kind": "page",
+      "map": "9109772922",
+      "parent": "en/studio-active",
+      "sha256": "6f6bb444714bb8bba16b8413d0e87f20b41b8abb1536b2bec91df00ac6c525f4"
+    },
+    "en/glm-added": {
+      "kind": "page",
+      "map": "b5810c328d",
+      "parent": "en/studio-added",
+      "sha256": "d0c5131aabe5a1d54a97e8b32f9478a7f3ce8af42ca568387c037fe88c8dc866"
     },
     "en/glm-channel": {
       "kind": "page",
@@ -157,6 +229,18 @@
       "parent": "en/welcome",
       "sha256": "d5604fbafcc26cc8f5294b940e5ec30ccebb4dc8a0dfef2c21526b7f88ca5fbe"
     },
+    "en/kimi-active": {
+      "kind": "page",
+      "map": "8718657842",
+      "parent": "en/studio-active",
+      "sha256": "284ade978f44f0ff727110a152bc00c5a7194746cf62e31cdc31901e9e6ba954"
+    },
+    "en/kimi-added": {
+      "kind": "page",
+      "map": "2d1e2f0b01",
+      "parent": "en/studio-added",
+      "sha256": "490ddfb11e1d53cd5e419707932a1a52d642c63a77a0fac578257499f11852f1"
+    },
     "en/kimi-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -175,6 +259,18 @@
       "parent": "en/welcome",
       "sha256": "26b1b3f9d0cffa26be915bc7d4047981a3ad734607cc7f715db68a62ba041ffd"
     },
+    "en/mimo-active": {
+      "kind": "page",
+      "map": "15ba9b6699",
+      "parent": "en/studio-active",
+      "sha256": "d8c09095f6b282fc40516b21cff5132ee9ef8998afa608eb6b2c171e05761ae7"
+    },
+    "en/mimo-added": {
+      "kind": "page",
+      "map": "3a132785bc",
+      "parent": "en/studio-added",
+      "sha256": "862116dc0b79289dbedacfc0301c0bfae312958546fab458041d8abe51fbae47"
+    },
     "en/mimo-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -186,6 +282,18 @@
       "map": "036ff245ac",
       "parent": "en/studio-deployed",
       "sha256": "ecd7d99b9d850bdbe89738876925ba10ec30719e246468ba78936d9c54dd3449"
+    },
+    "en/minimax-active": {
+      "kind": "page",
+      "map": "67b97e8d3a",
+      "parent": "en/studio-active",
+      "sha256": "1b378b9b3c6e7222babfd093a963d31137f53a7f8cfacd8559031c4c9bde8e86"
+    },
+    "en/minimax-added": {
+      "kind": "page",
+      "map": "4a61e63e91",
+      "parent": "en/studio-added",
+      "sha256": "61b6c3d8490248d0dba8b0f2ac1eb466059bd15b44a6da19aa4c9be775ae38c6"
     },
     "en/minimax-channel": {
       "kind": "page",
@@ -203,13 +311,13 @@
       "kind": "page",
       "map": "fff6e29488",
       "parent": "en/studio-active",
-      "sha256": "57430180be268e693dd39f5435dd264d63149d50fa7d351dcc97a9333568cd72"
+      "sha256": "003c046c9415e7c8c5bab8143af265dde397a1e1c00bfd66426a8a29048af6d5"
     },
     "en/openai-added": {
       "kind": "page",
       "map": "68cb5652e9",
       "parent": "en/studio-added",
-      "sha256": "eb8a943f0b0656c3dbc2314b6f0b800db7ce44c9df7430c1a07e4d6606d1781a"
+      "sha256": "1dbc3daed4992f1650df3a2c7dee17f02249c6d428e43b4e942a47e319ee12da"
     },
     "en/openai-address": {
       "kind": "page",
@@ -241,6 +349,12 @@
       "parent": "en/studio-deployed",
       "sha256": "f5a4f335af334942e03726030d8ffb0565bf1763e6327383cd7c844776978640"
     },
+    "en/openai-image": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "en/studio-deployed",
+      "sha256": "debfcdc0a3240edbe88b6f5413a775e264124c72346491f957666d088e9d130c"
+    },
     "en/openai-menu": {
       "kind": "page",
       "map": "b37b817308",
@@ -271,11 +385,29 @@
       "parent": "en/studio-start",
       "sha256": "e08b6ce20edf7e32f127874396e25786432f7a2b9fde085940c79ec27a7373e3"
     },
+    "en/openai-variable": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "en/studio-channel",
+      "sha256": "45fbf9702b4306814589357e40c4035d4a35b37c430e3ff7350b3f4c87ff93e5"
+    },
     "en/pick": {
       "kind": "line",
       "map": "",
       "parent": "en/welcome",
       "sha256": "847a2fe687143d7f557fe6c988190885a4cfa862a5e4f08bdfd2a99980aa6213"
+    },
+    "en/qwen-active": {
+      "kind": "page",
+      "map": "e2b3dd84c4",
+      "parent": "en/studio-active",
+      "sha256": "da34f392600015f28f77b75e9d4a6160414d3581666a40488e561680bb197b0d"
+    },
+    "en/qwen-added": {
+      "kind": "page",
+      "map": "102a6c04aa",
+      "parent": "en/studio-added",
+      "sha256": "629e0fbb0f036a8fdd2dc76052e5f29b4e9f489476d7c3d9af78f57d044b1a11"
     },
     "en/qwen-channel": {
       "kind": "page",
@@ -289,6 +421,18 @@
       "parent": "en/studio-deployed",
       "sha256": "20acd7c16e8748960748b47bd9a85b65282b9ac0cc149566d975a40d2f4f6e96"
     },
+    "en/qwencloud-active": {
+      "kind": "page",
+      "map": "b1d89202c2",
+      "parent": "en/studio-active",
+      "sha256": "b1c243fa93b0de63db3f61da38c33cc92e3c4ce1b3b4d8fbd78777e456a8ae5a"
+    },
+    "en/qwencloud-added": {
+      "kind": "page",
+      "map": "01b7af299b",
+      "parent": "en/studio-added",
+      "sha256": "df79000a31eaa050b020db689b38f7dd36884d5f674207e5bf68244b250e4e8e"
+    },
     "en/qwencloud-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -300,6 +444,18 @@
       "map": "7e0edba6c5",
       "parent": "en/studio-deployed",
       "sha256": "591f4a92cf15af8c7b7b5a0496081121339560aaa28447be3c5573f1c3ec0e81"
+    },
+    "en/relay-active": {
+      "kind": "page",
+      "map": "8cd4784490",
+      "parent": "en/studio-active",
+      "sha256": "c272c29a9df32a1e58109e529322703ead237bb6b0c7bc6fef0239e25bd285ed"
+    },
+    "en/relay-added": {
+      "kind": "page",
+      "map": "f767eb3e17",
+      "parent": "en/studio-added",
+      "sha256": "a04cb1e389f5dcedcea4444df4ed939745cb924fd5d6e70aa9849cffa4d61b67"
     },
     "en/relay-channel": {
       "kind": "page",
@@ -391,6 +547,18 @@
       "parent": "zh/studio-start",
       "sha256": "e08b6ce20edf7e32f127874396e25786432f7a2b9fde085940c79ec27a7373e3"
     },
+    "en/token-active": {
+      "kind": "page",
+      "map": "c2dd7d8e79",
+      "parent": "en/studio-active",
+      "sha256": "6a7cad85dbac2616a9ae0c0f3a7b473ff0670feb8ab6cfd52af59489456b838c"
+    },
+    "en/token-added": {
+      "kind": "page",
+      "map": "7243824de0",
+      "parent": "en/studio-added",
+      "sha256": "0a168240f6b51f19b5e7d76733f023a96b986229b9023f7c0972e95bf363bfe0"
+    },
     "en/token-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -409,6 +577,18 @@
       "parent": "zh/welcome",
       "sha256": "fc66529ad2bca24879e2423a7bf3adb8d138325b0d2181a246890b282461a69b"
     },
+    "zh/bailian-active": {
+      "kind": "page",
+      "map": "a623b46a10",
+      "parent": "zh/studio-active",
+      "sha256": "66816b763381c00d2f76c751e007c50d9fe38ae515cbeaee08ab7e076bb70c95"
+    },
+    "zh/bailian-added": {
+      "kind": "page",
+      "map": "11931ba2a6",
+      "parent": "zh/studio-added",
+      "sha256": "a57e6e41c649b901b75548c81cfdec4882f9f45cf17c8354c1574d7c5d067053"
+    },
     "zh/bailian-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -420,6 +600,18 @@
       "map": "273d997765",
       "parent": "zh/studio-deployed",
       "sha256": "049f3f9258136b85e2108098e1b1866d7deedda59d395407745fd8bf12cdd494"
+    },
+    "zh/claude-active": {
+      "kind": "page",
+      "map": "695005ab68",
+      "parent": "zh/studio-active",
+      "sha256": "5ef54cbe6f54fd00f2add76422fc757e72ad900b003d0e5902470d56e5501633"
+    },
+    "zh/claude-added": {
+      "kind": "page",
+      "map": "bd795ab4ec",
+      "parent": "zh/studio-added",
+      "sha256": "4af8feef7c36165cc468ef6d83bf1a985d319379013ec571b8ff657b23e96890"
     },
     "zh/claude-channel": {
       "kind": "page",
@@ -433,6 +625,18 @@
       "parent": "zh/studio-deployed",
       "sha256": "29a033a348d1f1239c44bf9f0cc3e566bd17c47dee21ee4e04204bfe3086e737"
     },
+    "zh/cloud-active": {
+      "kind": "page",
+      "map": "1671195952",
+      "parent": "zh/studio-active",
+      "sha256": "82f0f215f4f7a6b4aad211bc0c62dcf188924508deb574dba1c5aa44bd92cc04"
+    },
+    "zh/cloud-added": {
+      "kind": "page",
+      "map": "869f830ac3",
+      "parent": "zh/studio-added",
+      "sha256": "95e64a0f2765b0028b1c6d089c5457db8e8cb7a814c0a43a530341199219b02a"
+    },
     "zh/cloud-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -444,6 +648,18 @@
       "map": "f0f1876102",
       "parent": "zh/studio-deployed",
       "sha256": "61b6663ceb9ed6dcb8558dc0de88ea9142dca5e57c670f6c8d1541759c27d287"
+    },
+    "zh/coding-active": {
+      "kind": "page",
+      "map": "9211ead0c6",
+      "parent": "zh/studio-active",
+      "sha256": "461187a66a040b6eeef0bb338d23953f9375899c8314d5fe3f34e9d037b6c4e6"
+    },
+    "zh/coding-added": {
+      "kind": "page",
+      "map": "0d08b12cfa",
+      "parent": "zh/studio-added",
+      "sha256": "83f9a2134f03a8ed177da7ba1df8c3a9557c2248e6b5e17702bd6e9ded38af1f"
     },
     "zh/coding-channel": {
       "kind": "page",
@@ -457,6 +673,18 @@
       "parent": "zh/studio-deployed",
       "sha256": "ccc02022516282e177111ece35e520d3a7bb6568c46db871167997bd34d56336"
     },
+    "zh/deepseek-active": {
+      "kind": "page",
+      "map": "0a1bd8797d",
+      "parent": "zh/studio-active",
+      "sha256": "38efa3a347e07d5f7285a7db8e1aa31b7081fec85ed02ee70ca822690001075d"
+    },
+    "zh/deepseek-added": {
+      "kind": "page",
+      "map": "6d80f38351",
+      "parent": "zh/studio-added",
+      "sha256": "bcbf8b9bcdd4b1a56aa42a62ab1c803b4582035ac742cd46e3dabc0b109e06e7"
+    },
     "zh/deepseek-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -468,6 +696,18 @@
       "map": "57d48ff8ec",
       "parent": "zh/studio-deployed",
       "sha256": "57cf38f746bd83a2f0b378c91ae555f004a4034dac581b62ccec4d1de9e3cf11"
+    },
+    "zh/glm-active": {
+      "kind": "page",
+      "map": "9109772922",
+      "parent": "zh/studio-active",
+      "sha256": "d7e4d1c68dfe391a54a44f0d1fbd0e926515fabc148c20085cc5a6628de774fd"
+    },
+    "zh/glm-added": {
+      "kind": "page",
+      "map": "b5810c328d",
+      "parent": "zh/studio-added",
+      "sha256": "b9b355668071e06517e2a2fd80fa4e6ca07bb258e4cb1ad13de0e9dea0741806"
     },
     "zh/glm-channel": {
       "kind": "page",
@@ -565,6 +805,18 @@
       "parent": "zh/welcome",
       "sha256": "f385042c3c57d9ee8389ec02e063c1a699337f2358ef8730c977f74e5532b7de"
     },
+    "zh/kimi-active": {
+      "kind": "page",
+      "map": "8718657842",
+      "parent": "zh/studio-active",
+      "sha256": "d30a58dd5c335f0a192a0fc6bfbcd982329d338ec1bcb296445c55779e755fb8"
+    },
+    "zh/kimi-added": {
+      "kind": "page",
+      "map": "2d1e2f0b01",
+      "parent": "zh/studio-added",
+      "sha256": "1467197a3b77d8e248a1977e798bb0e3d6425db5aa7c3819ca9eec676bc54d78"
+    },
     "zh/kimi-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -583,6 +835,18 @@
       "parent": "zh/welcome",
       "sha256": "2ade88964ec5ff98878063eaddcd21c3b27e482605c3eeedef34923734d34aec"
     },
+    "zh/mimo-active": {
+      "kind": "page",
+      "map": "15ba9b6699",
+      "parent": "zh/studio-active",
+      "sha256": "0e75852ea5d5ea71c64bf9c09b5360fc30f2e0d1e4a790985d468aff047d661a"
+    },
+    "zh/mimo-added": {
+      "kind": "page",
+      "map": "3a132785bc",
+      "parent": "zh/studio-added",
+      "sha256": "b8ce79cc25ecfc32cecb4c7b16e30faa9eccae6711a5798064536e38a699359e"
+    },
     "zh/mimo-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -594,6 +858,18 @@
       "map": "036ff245ac",
       "parent": "zh/studio-deployed",
       "sha256": "816082402e77fb70775840c472f84e4d9ee1d1c9dcd989c193811c8e9f2d24d7"
+    },
+    "zh/minimax-active": {
+      "kind": "page",
+      "map": "67b97e8d3a",
+      "parent": "zh/studio-active",
+      "sha256": "c3edc0d699890449e749db4f5ac3b4386e8cf622a075255cde639160612dc1e9"
+    },
+    "zh/minimax-added": {
+      "kind": "page",
+      "map": "4a61e63e91",
+      "parent": "zh/studio-added",
+      "sha256": "3f60050f360d3a1aefc099355860a4dae7b3242438852e0c120872e8d3dfd00a"
     },
     "zh/minimax-channel": {
       "kind": "page",
@@ -611,13 +887,13 @@
       "kind": "page",
       "map": "fff6e29488",
       "parent": "zh/studio-active",
-      "sha256": "e7d4da7d6e4b25fbe79f498813baf28d5203c3873e21b0f25b43d3cb14e8ac78"
+      "sha256": "65c596b2ece2a37168a5077f985c57463a8bf58de25f3f28e8f51598cb5f23c7"
     },
     "zh/openai-added": {
       "kind": "page",
       "map": "68cb5652e9",
       "parent": "zh/studio-added",
-      "sha256": "852a403f538d22e4f12f783efda0ef1a5265cafcd402eeb555e00d1b5b7b7481"
+      "sha256": "a0b2304f4908d8dcc2f07a70fbfc346d86a92708aadac13fdaa4bf445011ee8c"
     },
     "zh/openai-address": {
       "kind": "page",
@@ -649,6 +925,12 @@
       "parent": "zh/studio-deployed",
       "sha256": "f8185d3781a023ef20f88bf7d351aecb47c126986fa886778c728fd13fb685af"
     },
+    "zh/openai-image": {
+      "kind": "page",
+      "map": "9c748a2966",
+      "parent": "zh/studio-deployed",
+      "sha256": "4a4d545d245d6f9fc5495d13503332cbe04d0fe76899d00e8214adea2675c75f"
+    },
     "zh/openai-menu": {
       "kind": "page",
       "map": "b37b817308",
@@ -679,11 +961,29 @@
       "parent": "zh/studio-start",
       "sha256": "41f157ea5c245bf528ad1e15a35888858e2f1f8765eef46a906f8afa4ac2c992"
     },
+    "zh/openai-variable": {
+      "kind": "page",
+      "map": "c6481a9a5f",
+      "parent": "zh/studio-channel",
+      "sha256": "af8541ecbb54e497de0114192da37f158c523efdf1c92daa5f3695d0e56f0afe"
+    },
     "zh/pick": {
       "kind": "line",
       "map": "",
       "parent": "zh/welcome",
       "sha256": "847a2fe687143d7f557fe6c988190885a4cfa862a5e4f08bdfd2a99980aa6213"
+    },
+    "zh/qwen-active": {
+      "kind": "page",
+      "map": "e2b3dd84c4",
+      "parent": "zh/studio-active",
+      "sha256": "bdc4255f762801f78b27130372186d648a69d66d1208bd83f3b1d49bd7b96f3c"
+    },
+    "zh/qwen-added": {
+      "kind": "page",
+      "map": "102a6c04aa",
+      "parent": "zh/studio-added",
+      "sha256": "b037b8713104e045c4e7dae3e911e77cd287075036ea605320674091534c8783"
     },
     "zh/qwen-channel": {
       "kind": "page",
@@ -697,6 +997,18 @@
       "parent": "zh/studio-deployed",
       "sha256": "b74bd87f0e4c86fbb15070cf81824571c29df13355c46fe1c287474f5b0cab67"
     },
+    "zh/qwencloud-active": {
+      "kind": "page",
+      "map": "b1d89202c2",
+      "parent": "zh/studio-active",
+      "sha256": "5a2d7a010a9035d0169ac3c0fd1d3fcad17fddfb6ab3836ef2762af951fc1876"
+    },
+    "zh/qwencloud-added": {
+      "kind": "page",
+      "map": "01b7af299b",
+      "parent": "zh/studio-added",
+      "sha256": "ac9d05c9e539808f0a383366db265d3ec814858320776abacb21bdf97a89eb78"
+    },
     "zh/qwencloud-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -708,6 +1020,18 @@
       "map": "7e0edba6c5",
       "parent": "zh/studio-deployed",
       "sha256": "479c000419101182a641d1690bf7e51f06ae817bfc84c09fe010fff0ded3da3d"
+    },
+    "zh/relay-active": {
+      "kind": "page",
+      "map": "8cd4784490",
+      "parent": "zh/studio-active",
+      "sha256": "4f180746f5fc91b78ed8e2448dbd6c687975c6febe4d70af5cd94462ec363b1f"
+    },
+    "zh/relay-added": {
+      "kind": "page",
+      "map": "f767eb3e17",
+      "parent": "zh/studio-added",
+      "sha256": "2bf3f3d7c9dae9e155cddb205d14fd4e1f17c79f6a3fdf6bf87e354ab3d811b2"
     },
     "zh/relay-channel": {
       "kind": "page",
@@ -799,6 +1123,18 @@
       "parent": "",
       "sha256": "41f157ea5c245bf528ad1e15a35888858e2f1f8765eef46a906f8afa4ac2c992"
     },
+    "zh/token-active": {
+      "kind": "page",
+      "map": "c2dd7d8e79",
+      "parent": "zh/studio-active",
+      "sha256": "f9be285d0768d743be1b7680096894f0acebbfed90224cb478752c1a72c9bc8e"
+    },
+    "zh/token-added": {
+      "kind": "page",
+      "map": "7243824de0",
+      "parent": "zh/studio-added",
+      "sha256": "6003625011ca82f6dfb9d016950d697bc38f61a12e508b2a7493c504e04f5bda"
+    },
     "zh/token-channel": {
       "kind": "page",
       "map": "c6481a9a5f",
@@ -819,6 +1155,74 @@
     }
   },
   "geometry": {
+    "01b7af299b": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"qwencloud/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwencloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"qwencloud/qwen3.8-flash\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
     "036ff245ac": {
       "Advanced": [
         290.0,
@@ -1207,6 +1611,68 @@
         32.0
       ]
     },
+    "0a1bd8797d": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"deepseek/deepseek-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"deepseek\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "0aa7b43f24": {
       "Close": [
         1001.0,
@@ -1275,6 +1741,74 @@
         34.0
       ]
     },
+    "0d08b12cfa": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"coding/qwen3.7-plus\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"coding\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"coding/qwen3.7-plus\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
     "0ec8b19d80": {
       "Close": [
         1001.0,
@@ -1319,6 +1853,266 @@
         39.0
       ],
       "Provider(\"studio\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "102a6c04aa": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"qwen/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwen\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"qwen/qwen3.8-flash\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "11931ba2a6": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"bailian/qwen-plus\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"bailian\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"bailian/qwen-plus\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "15ba9b6699": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"mimo/mimo-v2.6-pro\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"mimo\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "1671195952": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"cloud/gemma4:31b\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"cloud\")": [
         25.0,
         171.0,
         222.0,
@@ -1523,6 +2317,142 @@
         356.0,
         361.0,
         32.0
+      ]
+    },
+    "2d1e2f0b01": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"kimi/kimi-k3.1-pro\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"kimi\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"kimi/kimi-k3.1-pro\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "3a132785bc": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"mimo/mimo-v2.6-pro\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"mimo\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"mimo/mimo-v2.6-pro\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
       ]
     },
     "3c4d066ee7": {
@@ -1967,6 +2897,74 @@
         671.0,
         102.0,
         36.0
+      ]
+    },
+    "4a61e63e91": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"minimax/MiniMax-M4\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"minimax\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"minimax/MiniMax-M4\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
       ]
     },
     "4b040c8589": {
@@ -2745,6 +3743,68 @@
         32.0
       ]
     },
+    "67b97e8d3a": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"minimax/MiniMax-M4\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"minimax\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "68cb5652e9": {
       "Close": [
         1001.0,
@@ -2807,6 +3867,204 @@
         36.0
       ],
       "Use(\"openai/gpt-5.4-mini\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "695005ab68": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"claude/claude-sonnet-4-6\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"claude\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "6d80f38351": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"deepseek/deepseek-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"deepseek\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"deepseek/deepseek-flash\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "7243824de0": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"token/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"token\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"token/qwen3.8-flash\")": [
         877.0,
         225.0,
         89.0,
@@ -3301,6 +4559,322 @@
         36.0
       ]
     },
+    "869f830ac3": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"cloud/gemma4:31b\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"cloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"cloud/gemma4:31b\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "8718657842": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"kimi/kimi-k3.1-pro\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"kimi\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "8cd4784490": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"relay/openai/gpt-5.4-mini\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"relay\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "9109772922": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"glm/glm-5.4\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"glm\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "9211ead0c6": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"coding/qwen3.7-plus\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"coding\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "9c748a2966": {
       "Advanced": [
         290.0,
@@ -3757,6 +5331,130 @@
         36.0
       ]
     },
+    "a623b46a10": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"bailian/qwen-plus\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"bailian\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "b1d89202c2": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"qwencloud/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwencloud\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
     "b208fbe528": {
       "Close": [
         1001.0,
@@ -4081,6 +5779,142 @@
         32.0
       ]
     },
+    "b5810c328d": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"glm/glm-5.4\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"glm\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"glm/glm-5.4\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
+    "bd795ab4ec": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"claude/claude-sonnet-4-6\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"claude\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"claude/claude-sonnet-4-6\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
+      ]
+    },
     "c14eb8eaa1": {
       "Close": [
         1001.0,
@@ -4125,6 +5959,68 @@
         39.0
       ],
       "Provider(\"go\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ]
+    },
+    "c2dd7d8e79": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"token/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"token\")": [
         25.0,
         171.0,
         222.0,
@@ -4209,6 +6105,68 @@
         130.0,
         361.0,
         38.0
+      ]
+    },
+    "e2b3dd84c4": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"qwen/qwen3.8-flash\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"qwen\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
       ]
     },
     "f0f1876102": {
@@ -4597,6 +6555,74 @@
         356.0,
         361.0,
         32.0
+      ]
+    },
+    "f767eb3e17": {
+      "Close": [
+        1001.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Edit(\"relay/openai/gpt-5.4-mini\")": [
+        290.0,
+        208.0,
+        740.0,
+        98.0
+      ],
+      "EditProvider": [
+        786.0,
+        24.0,
+        132.0,
+        34.0
+      ],
+      "Field(\"search\")": [
+        27.0,
+        83.0,
+        222.0,
+        37.0
+      ],
+      "Maximize": [
+        967.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "Minimize": [
+        933.0,
+        24.0,
+        34.0,
+        34.0
+      ],
+      "NewModel": [
+        904.0,
+        155.0,
+        126.0,
+        36.0
+      ],
+      "NewProvider": [
+        28.0,
+        657.0,
+        220.0,
+        39.0
+      ],
+      "Provider(\"relay\")": [
+        25.0,
+        171.0,
+        222.0,
+        57.0
+      ],
+      "Reload": [
+        928.0,
+        671.0,
+        102.0,
+        36.0
+      ],
+      "Use(\"relay/openai/gpt-5.4-mini\")": [
+        877.0,
+        225.0,
+        89.0,
+        34.0
       ]
     },
     "fff6e29488": {

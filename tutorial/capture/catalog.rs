@@ -34,7 +34,7 @@ pub(crate) fn course_catalog(
                     pix: &mut pixels, fonts: &mut fonts, maximized: false, scale, clip: [0., h],
                 };
                 let geo = layout::paint(&mut painter, p, w, h, false);
-                if full || matches!(key, "channel" | "deployed") {
+                if full || matches!(key, "channel" | "deployed" | "added" | "active") {
                     let mut regions = serde_json::Map::new();
                     for hit in &geo.hits {
                         let r = hit.rect;
@@ -95,6 +95,22 @@ pub(crate) fn course_catalog(
             let g = expose(&page, "protocol")?;
             field(&mut page, &g, "base_url", url)?;
             let g = expose(&page, "address")?;
+            if id == "openai" {
+                // Photograph the alternative without storing an environment
+                // name in the main example. No variable is ever resolved.
+                field(&mut page, &g, "api_key_env", "OPENAI_API_KEY")?;
+                expose(&page, "variable")?;
+                // Discard this unsaved draft instead of simulating the
+                // confirmation sheet when leaving a dirty form.
+                page = Page::new(Catalog::open(home)?, lang, "");
+                let reset = expose(&page, "start")?;
+                click(&mut page, &reset, Action::NewProvider)?;
+                field(&mut page, &g, "id", id)?;
+                click(&mut page, &g, Action::Select("api"))?;
+                let menu = expose(&page, "menu")?;
+                click(&mut page, &menu, Action::Pick(index))?;
+                field(&mut page, &g, "base_url", url)?;
+            }
             if item["auth"] == "key" {
                 // Deliberately invalid dummy string. Only the masked
                 // result passes through the application's glyph system.
@@ -114,7 +130,13 @@ pub(crate) fn course_catalog(
             click(&mut page, &g, Action::NewModel)?;
             let g = expose(&page, "empty")?;
             field(&mut page, &g, "id", model)?;
-            let g = expose(&page, "deployed")?;
+            let mut g = expose(&page, "deployed")?;
+            if id == "openai" {
+                // Keep the captured check box, the saved model card and the
+                // selected model in sync. The default is text input only.
+                click(&mut page, &g, Action::Toggle("input", "image"))?;
+                g = expose(&page, "image")?;
+            }
             store(&mut page, &g, &mut controls)?;
             let g = expose(&page, "added")?;
             let selection = format!("{id}/{model}");

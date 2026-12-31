@@ -49,7 +49,7 @@ def pack(folder):
         if page:
             stage = key.split("-")[-1]
             common = {"empty":"deployed", "protocol":"blank", "address":"channel",
-                      "name":"blank", "missing":"channel"}.get(stage, stage)
+                      "name":"blank", "missing":"channel", "image":"deployed", "variable":"channel"}.get(stage, stage)
             parent = lang + "/studio-" + common
         else:
             parent = lang + "/welcome"
