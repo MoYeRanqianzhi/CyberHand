@@ -294,7 +294,7 @@ impl Host {
             context_tokens: turn.context_tokens.saturating_add(self.media_tokens()),
             window: model.context_window,
             usage: turn.usage,
-            price: model.cost.as_ref(),
+            estimated_cost: self.billing.estimate(turn.usage, model.cost.as_ref()),
         }
         .render(
             &self.notices,

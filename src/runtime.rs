@@ -26,16 +26,16 @@ pub(crate) fn begin(text: &mut String, started: Instant, turn: Option<usize>) {
 
 /// A worker can use a different deployment from its parent. Keep window,
 /// prices and cumulative billing tied to the run that owns this observation.
-pub(crate) struct Status<'a> {
+pub(crate) struct Status {
     pub started: Instant,
     pub turn: usize,
     pub context_tokens: u64,
     pub window: Option<u64>,
     pub usage: Usage,
-    pub price: Option<&'a Cost>,
+    pub estimated_cost: Option<f64>,
 }
 
-impl Status<'_> {
+impl Status {
     pub fn render<'a>(
         self,
         notices: &[String],
@@ -67,7 +67,7 @@ impl Status<'_> {
         if u.cache_write_tokens > 0 {
             writeln!(text, "Cache writes: {} tokens", u.cache_write_tokens).unwrap();
         }
-        if let Some(cost) = self.price.and_then(|price| cost(price, u)) {
+        if let Some(cost) = self.estimated_cost {
             // The model catalog prices tokens. A hosted search can have
             // a separate price that cannot be inferred from token usage.
             if u.web_search_requests > 0 || u.web_fetch_requests > 0 {
@@ -92,6 +92,92 @@ impl Status<'_> {
         text.push_str("</runtime>");
         text
     }
+}
+
+/// Per-run token totals are monotonic across model switches, including
+/// summaries and retries. Price a segment once at its old rate before
+/// changing models. A missing price for any consumed category rules out
+/// displaying a misleading partial total later in the run.
+pub(crate) struct Ledger {
+    settled: Usage,
+    total: Option<f64>,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self {
+            settled: Usage::default(),
+            total: Some(0.),
+        }
+    }
+}
+
+impl Ledger {
+    pub fn close(&mut self, usage: Usage, price: Option<&Cost>) {
+        if (usage.input_tokens, usage.output_tokens)
+            != (self.settled.input_tokens, self.settled.output_tokens)
+        {
+            self.total = self.estimate(usage, price);
+            self.settled = usage;
+        }
+    }
+
+    pub fn estimate(&self, usage: Usage, price: Option<&Cost>) -> Option<f64> {
+        let previous = self.settled;
+        let segment = Usage {
+            input_tokens: usage.input_tokens.checked_sub(previous.input_tokens)?,
+            output_tokens: usage.output_tokens.checked_sub(previous.output_tokens)?,
+            cached_input_tokens: usage
+                .cached_input_tokens
+                .checked_sub(previous.cached_input_tokens)?,
+            cache_write_tokens: usage
+                .cache_write_tokens
+                .checked_sub(previous.cache_write_tokens)?,
+            ..Default::default()
+        };
+        if segment.input_tokens == 0 && segment.output_tokens == 0 {
+            // A selection before the first response doesn't spend tokens
+            // and shouldn't poison future estimates for a priced model.
+            return self.total.filter(|total| *total > 0. || price.is_some());
+        }
+        Some(self.total? + cost(price?, segment)?)
+    }
+}
+
+#[test]
+fn switching_rates_preserves_cached_tokens_and_unknown_prices() {
+    let mut ledger = Ledger::default();
+    let mut running = Usage {
+        input_tokens: 150,
+        cached_input_tokens: 50,
+        output_tokens: 20,
+        ..Default::default()
+    };
+    let rate = Cost {
+        input: Some(2.),
+        output: Some(5.),
+        cache_read: Some(1.),
+        ..Default::default()
+    };
+    ledger.close(Usage::default(), None);
+    ledger.close(running, Some(&rate));
+    let premium = Cost {
+        input: Some(10.),
+        output: Some(12.),
+        ..Default::default()
+    };
+    running.add(Usage {
+        input_tokens: 100,
+        output_tokens: 5,
+        ..Default::default()
+    });
+    assert_eq!(
+        format!("{:.6}", ledger.estimate(running, Some(&premium)).unwrap()),
+        "0.001410"
+    );
+    running.cached_input_tokens += 1;
+    ledger.close(running, Some(&premium));
+    assert!(ledger.estimate(running, Some(&rate)).is_none());
 }
 
 /// Providers include cache hits and writes in input. Count each token once

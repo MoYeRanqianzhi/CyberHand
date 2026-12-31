@@ -157,7 +157,7 @@ impl<'a> Request<'a> {
             context_tokens,
             window: self.client.context_window(),
             usage,
-            price: self.price.as_ref(),
+            estimated_cost: crate::runtime::Ledger::default().estimate(usage, self.price.as_ref()),
         }
         .render(&[], [])
     }

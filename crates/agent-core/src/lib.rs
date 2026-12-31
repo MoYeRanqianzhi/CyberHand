@@ -123,6 +123,8 @@ pub struct Context {
 /// Clients may own protocol-specific continuations, so only the host can
 /// decide whether existing turns can be reused with the selected profile.
 pub struct Inference {
+    /// The host's catalog key can differ from the wire model ID.
+    pub profile: String,
     pub client: Client,
     pub instructions: String,
     pub tools: Vec<Tool>,
@@ -266,6 +268,11 @@ pub trait Runtime {
     fn reconfigure(&mut self, _client: &Client) -> Option<Inference> {
         None
     }
+
+    /// Only called after the next request, pending inputs and observation
+    /// fit the new budget. A declined candidate must leave the host's
+    /// current prompt, running profile and billing attribution untouched.
+    fn reconfigured(&mut self, _next: &Inference, _usage: Usage) {}
 
     /// An editor may request a checkpoint while inference or a tool is in
     /// flight. Consume it at a boundary before accepting the next updates.
@@ -519,16 +526,6 @@ pub async fn run<R: Runtime>(
     let mut first = true;
     loop {
         runtime.check()?;
-        // Never split a streamed response, replay a tool, or replace the
-        // transcript to change a model. A retry is also a safe boundary.
-        if let Some(next) = runtime.reconfigure(replacement.as_deref().unwrap_or(original)) {
-            budget = Budget::new(&next.client);
-            instructions = next.instructions;
-            tools = next.tools;
-            transcript.reprice(fixed_tokens(&next.client, &instructions, &tools)?);
-            measured_view = 0;
-            replacement = Some(Box::new(next.client));
-        }
         let client = replacement.as_deref().unwrap_or(original);
         if !recovering
             && transcript.can_checkpoint()
@@ -551,16 +548,43 @@ pub async fn run<R: Runtime>(
         let mut after_checkpoint = false;
         loop {
             let updates = runtime.updates().await?;
-            if after_checkpoint && updates.is_empty() {
-                break;
-            }
+            let drained = after_checkpoint && updates.is_empty();
             for record in updates {
                 let exchange =
                     Exchange::new(Default::default(), String::new(), vec![record.text.clone()])?;
                 runtime.remember(record.id, &exchange);
                 transcript.push_update(exchange, record);
             }
-            if recovering
+            // Both file admission and summarization may suspend for a
+            // long time. Sample the latest choice after each wait, even
+            // when the checkpoint produced no new messages. Never split
+            // an in-flight response or replay a tool to change the model.
+            let current = replacement.as_deref().unwrap_or(original);
+            if let Some(next) = runtime.reconfigure(current) {
+                let next_budget = Budget::new(&next.client);
+                let fixed = fixed_tokens(&next.client, &next.instructions, &next.tools)?;
+                let projected = transcript
+                    .projected(fixed, measured_view)
+                    .saturating_add(runtime.observation_reserve())
+                    .saturating_add(next.client.live_screen_tokens());
+                if next_budget.threshold() >= budget.threshold()
+                    || projected <= next_budget.threshold()
+                {
+                    let model_changed = current.model() != next.client.model();
+                    transcript.reprice(fixed, model_changed);
+                    if model_changed {
+                        measured_view = 0;
+                    }
+                    runtime.reconfigured(&next, stats.usage);
+                    budget = next_budget;
+                    instructions = next.instructions;
+                    tools = next.tools;
+                    replacement = Some(Box::new(next.client));
+                }
+            }
+            let client = replacement.as_deref().unwrap_or(original);
+            if drained
+                || recovering
                 || (transcript.pressure() <= budget.threshold()
                     && transcript
                         .estimated()
@@ -590,6 +614,7 @@ pub async fn run<R: Runtime>(
             after_checkpoint = true;
         }
         runtime.check()?;
+        let client = replacement.as_deref().unwrap_or(original);
         let available = budget
             .threshold()
             .saturating_sub(transcript.estimated())

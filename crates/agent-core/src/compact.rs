@@ -413,13 +413,52 @@ impl Transcript {
         self.estimated().max(self.measured)
     }
 
-    /// A provider measurement includes the previous system prompt, tool
-    /// schemas and tokenizer. Reprice only that fixed portion and preserve
-    /// every pending update, native continuation and compaction boundary.
-    pub fn reprice(&mut self, fixed: u64) {
-        self.base = self.base - self.fixed + fixed;
+    /// Do not commit a smaller window if it would immediately force a
+    /// checkpoint or strand a pending upload. Preserve provider pressure
+    /// as a lower bound, but replace the previous observation with the
+    /// reserve for the view about to be taken.
+    pub fn projected(&self, fixed: u64, last_view: u64) -> u64 {
+        self.estimated()
+            .max(self.measured.saturating_sub(last_view))
+            .saturating_sub(self.fixed)
+            .saturating_add(fixed)
+    }
+
+    pub fn reprice(&mut self, fixed: u64, model_changed: bool) {
+        if !model_changed {
+            // An effort change keeps native replay and the tokenizer.
+            // Preserve measured pressure for automatic compaction.
+            self.base = self.base - self.fixed + fixed;
+            if self.measured != 0 {
+                self.measured = self
+                    .measured
+                    .saturating_sub(self.fixed)
+                    .saturating_add(fixed);
+            }
+            self.fixed = fixed;
+            return;
+        }
         self.fixed = fixed;
         self.measured = 0;
+        // Rebuild from the durable projection too. Otherwise the next
+        // checkpoint would resurrect the previous deployment's signatures.
+        for record in &mut self.history.records {
+            if let Some(replay) = &mut record.replay {
+                replay.forget_model_state();
+            }
+        }
+        self.rebuild();
+        for (pair, exchange) in self.pairs.iter_mut().zip(&mut self.exchanges) {
+            exchange.forget_model_state();
+            self.live -= pair.tokens;
+            pair.tokens = exchange.estimated_tokens();
+            self.live += pair.tokens;
+        }
+        // Deferred entries are user corrections. Their size still tracks
+        // immediate file bodies until the next successful inference.
+        for exchange in &mut self.deferred {
+            exchange.forget_model_state();
+        }
     }
 
     pub fn acknowledged(&mut self) {

@@ -305,6 +305,7 @@ struct Host {
     turns: usize,
     missing_handoff: usize,
     metrics: interaction::Metrics,
+    billing: crate::runtime::Ledger,
 }
 
 impl Host {
@@ -344,6 +345,7 @@ impl Host {
             turns: 0,
             missing_handoff: 0,
             metrics: interaction::Metrics::default(),
+            billing: Default::default(),
         }
     }
 
@@ -798,12 +800,15 @@ impl Runtime for Host {
         // resolved through the old worker. Keep the original input contract
         // for uploads already validated, pending questions and future steers.
         // Other profiles are still selected for the next user request.
+        let inputs = Part::supported_input(previous);
+        let supported = Part::supported_input(next);
         if next != deployment.as_ref()
             || previous.provider != next.provider
             || previous.base_url != next.base_url
             || previous.api != next.api
             || previous.web_search != next.web_search
-            || Part::supported_input(previous) != Part::supported_input(next)
+            || inputs.len() != supported.len()
+            || inputs.iter().any(|m| !supported.contains(m))
             || !next.tools
             || !next.output.contains(&Modality::Text)
             || self.live_observation.is_some()
@@ -819,13 +824,10 @@ impl Runtime for Host {
                 next.key(&self.env.home).ok()?.as_deref(),
             )
             .ok()?;
-        self.profile = choice.model;
-        self.effort = client.effort().map(str::to_owned);
-        // The native prefix cache is keyed by model, effort and headers.
-        // This live transcript still owns every tool result, but publishing
-        // it under the original key would contaminate a later resume.
-        self.prefix = None;
-        let setup = self.setup();
+        // Build a candidate without changing the active host. The core
+        // still needs to check the actual transcript and pending media.
+        let mut setup = self.setup();
+        setup.profile = &choice.model;
         let instructions = setup.instructions(
             &client,
             &self.env.root,
@@ -833,12 +835,27 @@ impl Runtime for Host {
             self.env.user_instructions.as_deref(),
             &self.env.skills,
         );
-        ui.activated(&self.profile, self.effort.as_deref());
+        let tools = setup.tools();
         Some(core::Inference {
+            profile: choice.model,
             client,
             instructions,
-            tools: setup.tools(),
+            tools,
         })
+    }
+    fn reconfigured(&mut self, next: &core::Inference, usage: Usage) {
+        if self.profile != next.profile {
+            let previous = &self.env.config.models[&self.profile];
+            self.billing.close(usage, previous.cost.as_ref());
+            self.profile.clone_from(&next.profile);
+        }
+        self.effort = next.client.effort().map(str::to_owned);
+        // The live transcript retains its tools. Publishing it under the
+        // original model/effort cache key would contaminate a later resume.
+        self.prefix = None;
+        if let Some(ui) = &self.interaction {
+            ui.activated(&self.profile, self.effort.as_deref());
+        }
     }
     fn check(&self) -> Result<()> {
         ensure!(!self.env.user_stopped(), "user_stop");

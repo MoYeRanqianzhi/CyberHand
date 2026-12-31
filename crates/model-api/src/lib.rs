@@ -70,7 +70,7 @@ pub struct Tool {
 
 /// IDs are opaque provider values. Their order in the assistant turn,
 /// independent of completion order on the host, determines result pairing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
@@ -148,6 +148,35 @@ impl Exchange {
             })),
             input: vec![],
         })
+    }
+
+    /// Sibling deployments can understand the same tool call IDs and
+    /// results without accepting each other's signed or encrypted state.
+    /// Project only the public exchange on an actual model change. Leave
+    /// the original Arc intact for a retained prefix or a title request
+    /// still being serialized for the model that produced it.
+    pub fn forget_model_state(&mut self) {
+        let Some(turn) = &self.turn else { return };
+        let batch = &turn.batch;
+        if batch.reasoning.is_empty()
+            && batch.reasoning_text.is_empty()
+            && batch.response_items.is_empty()
+        {
+            return;
+        }
+        // The original passed the same result-count check. Reusing the
+        // constructor also updates the token estimate without re-counting
+        // the discarded continuation. Explicit user input stays in place.
+        self.turn = Self::new(
+            ToolBatch {
+                calls: batch.calls.clone(),
+                ..Default::default()
+            },
+            turn.text.clone(),
+            turn.outputs.clone(),
+        )
+        .expect("existing call/result pairs")
+        .turn;
     }
 
     pub fn user(input: Vec<Arc<Part>>) -> Self {

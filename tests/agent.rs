@@ -1767,9 +1767,11 @@ async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Res
         }
         Ok(())
     });
+    let config = cyberhand::config::Config::read(home)?;
+    let deployment = std::sync::Arc::new(config.models["local/main"].clone());
     let run = agent::run_interactive(
         home.to_owned(),
-        cyberhand::config::Config::read(home)?,
+        config,
         Default::default(),
         Message {
             voice: false,
@@ -1792,10 +1794,18 @@ async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Res
         assert!(summary.body["tools"].is_null());
         assert!(summary.body.to_string().contains("keep file names"));
         assert_eq!(control.metrics().unwrap().turns, 1);
+        control.select_profile(
+            agent::interaction::ActiveProfile {
+                model: "local/main".into(),
+                effort: Some("high".into()),
+            },
+            deployment,
+        );
         summary.say("checked workspace").await?;
         let next = peer.request().await?;
         assert_eq!(control.compaction_state(), Some(CompactionState::Completed));
         assert!(next.body.to_string().contains("checked workspace"));
+        assert_eq!(next.body["reasoning_effort"], "high");
         next.handoff("done").await
     };
     let (result, _) = tokio::try_join!(run, model)?;
@@ -1822,6 +1832,13 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
     let mut sibling = config.models["local/main"].clone();
     sibling.id = "sibling".into();
     sibling.context_window = Some(49152);
+    sibling.input.reverse();
+    sibling.cost.as_mut().unwrap().input = Some(9.);
+    let mut tiny = sibling.clone();
+    tiny.id = "tiny".into();
+    tiny.context_window = Some(1024);
+    tiny.max_tokens = Some(128);
+    config.models.insert("local/tiny".into(), tiny);
     config.models.insert("local/sibling".into(), sibling);
     let profiles = config.models.clone();
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -1860,25 +1877,51 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
             control.active_profile().unwrap().effort.as_deref(),
             Some("low")
         );
-        first.calls(&[("read", json!({"path":"."}))]).await?;
+        first.answer(json!({
+            "choices":[{"finish_reason":"tool_calls","message":{
+                "reasoning_content":"opaque-original-only",
+                "tool_calls":[{"id":"kept-call","type":"function","function":{"name":"read","arguments":"{\"path\":\".\"}"}}]
+            }}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":50}
+        })).await?;
         let second = peer.request().await?;
         assert_eq!(second.body["reasoning_effort"], "high");
         assert!(second.body.to_string().contains("Reasoning effort: high"));
+        assert!(second.body.to_string().contains("opaque-original-only"));
+        let file = control.prepare_guidance()?;
         choose("local/main", "low");
-        choose("local/sibling", "high");
-        control.steer(message("additional instruction"))?;
         second.handoff("superseded").await?;
+        // The agent is suspended in updates(), waiting for the upload.
+        // Selecting another deployment must still affect the next request.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        choose("local/sibling", "high");
+        file.submit(message("additional instruction"))?;
         let third = peer.request().await?;
         assert_eq!(third.body["model"], "sibling");
         assert_eq!(third.body["reasoning_effort"], "high");
         assert!(third.body.to_string().contains("Context window: 49152"));
         assert!(third.body.to_string().contains("original intent"));
         assert!(third.body.to_string().contains("additional instruction"));
-        assert!(third.items().iter().any(|v| v["role"] == "tool"));
+        assert!(
+            third
+                .items()
+                .iter()
+                .any(|v| v["role"] == "tool" && v["tool_call_id"] == "kept-call")
+        );
+        assert!(!third.body.to_string().contains("opaque-original-only"));
+        assert!(third.body.to_string().contains("Total cost: $0.002200"));
+        // A smaller window must not force an immediate failure. The
+        // current model and effort remain live for this task.
+        choose("local/tiny", "low");
+        third.calls(&[("read", json!({"path":"."}))]).await?;
+        let continued = peer.request().await?;
+        assert_eq!(continued.body["model"], "sibling");
+        assert_eq!(continued.body["reasoning_effort"], "high");
+        assert_eq!(control.active_profile().unwrap().model, "local/sibling");
         // Another protocol cannot accept this native continuation. Keep
         // using the current client until the host starts its next request.
         choose("local/response", "high");
-        third.calls(&[("read", json!({"path":"."}))]).await?;
+        continued.calls(&[("read", json!({"path":"."}))]).await?;
         let fourth = peer.request().await?;
         assert_eq!(fourth.body["model"], "sibling");
         fourth.handoff("done").await
@@ -1889,7 +1932,7 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
     .await??;
     assert_eq!(report["model"], "local/sibling");
     assert_eq!(report["effort"], "high");
-    assert_eq!(report["turns"], 4);
+    assert_eq!(report["turns"], 5);
     Ok(())
 }
 
