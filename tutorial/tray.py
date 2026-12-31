@@ -1,12 +1,13 @@
 """Point at real Harness menus without imitating an operating system shell.
 
-The icon is exported straight from the product's pixel function. The popup
+The icon uses the product's pixel function with high-DPI coverage. The popup
 and preferences are high-DPI product surfaces. Only the surrounding teaching
 text, locator and pen marks are composed here.
 """
 from functools import lru_cache
 
 import skia as sk
+from PIL import Image
 
 import art
 from art import BLUE, DIM, INK, PAPER, R, SAMPLE, box, clamp, label, paint, plate, pointer, step
@@ -16,12 +17,15 @@ from providers import WHOLE, key
 from stage import Camera, editor, section
 
 
-@lru_cache(1)
-def icon():
-    # Unlike the premultiplied WGPU surfaces the small tray icon is saved
-    # with straight alpha. Let Skia premultiply it only once on decode.
-    data=sk.Data.MakeFromFileName(str(art.NATIVE/"tray-icon.png"))
-    return sk.Image.MakeFromEncoded(data).makeRasterImage()
+@lru_cache(12)
+def icon(pixels):
+    # Downsample the analytical print once per shot size. Bilinear sampling
+    # a 1024px diagonal directly at 160px skips entire rows of the keyline.
+    # Pillow filters RGBA in premultiplied space, then returns straight alpha.
+    with Image.open(art.NATIVE/"tray-icon.png") as original:
+        image=original.resize((pixels,pixels),Image.Resampling.LANCZOS)
+    return sk.Image.frombytes(image.tobytes(),(pixels,pixels),sk.ColorType.kRGBA_8888_ColorType,
+                              sk.AlphaType.kUnpremul_AlphaType).makeRasterImage()
 
 
 def point(c,s,origin,dest,when,span=.79,opacity=1.):
@@ -37,7 +41,8 @@ def badge(c,s,x,y,size,when=None):
     # of click travel without changing the pointer's contact position.
     n=(1.-step(.035,.16,abs(s.sec-when))) if when else 0.
     r=size*(.5-.022*n)
-    c.drawImageRect(icon(),R(x-r,y-r,2*r,2*r),SAMPLE)
+    pixels=max(1,round(size*c.getTotalMatrix().getScaleX()))
+    c.drawImageRect(icon(pixels),R(x-r,y-r,2*r,2*r),SAMPLE)
     if when:
         point(c,s,(x+size*1.43,y+size*.44),(x+size*.17,y+size*.14),when)
 

@@ -104,10 +104,12 @@ def pack(folder):
     # used by the renderer. No user configuration or model logs are read.
     catalog["prompts"] = raw["prompts"]
     catalog["replies"] = raw["cards"]
-    # The product computes its tray icon analytically. Use the same lens
-    # at a higher sample density so a close-up never enlarges 32 pixels.
+    # The archived shader renders a separate close-up with pixel coverage
+    # measured at full resolution. Reject old, soft-edged captures.
     icon = (folder / "tray-icon.rgba").read_bytes()
-    Image.frombytes("RGBA", (192, 192), icon).save(OUT / "tray-icon.png")
+    if len(icon) != 1024 * 1024 * 4:
+        raise ValueError("Reshoot the high-resolution tray icon.")
+    Image.frombytes("RGBA", (1024, 1024), icon).save(OUT / "tray-icon.png")
     catalog["tray_icon"] = sha256(icon).hexdigest()
     (OUT / "frames.json").write_text(json.dumps(catalog, ensure_ascii=False, sort_keys=True,
                                               indent=2) + "\n", encoding="utf-8")

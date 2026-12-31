@@ -13,10 +13,21 @@ pub(crate) fn course_tray(
     use crate::render::Frame;
     use anyhow::{Context, ensure};
 
-    // The shell normally asks for 32px. Evaluate the product's idle icon
-    // at six samples per axis for the tutorial's magnified pointer shot.
-    let icon: Vec<u8> = (0..192 * 192)
-        .flat_map(|i| lens(((i % 192) as f32 + 0.5) / 6., ((i / 192) as f32 + 0.5) / 6.))
+    // At shell size the close-up shader must reproduce the original
+    // pixel for pixel, allowing only the last bit of f32 rounding.
+    for i in 0..SIDE * SIDE {
+        let x = (i % SIDE) as f32 + 0.5;
+        let y = (i / SIDE) as f32 + 0.5;
+        let expected = lens(x, y);
+        let actual = lesson_lens(x, y, 1.);
+        ensure!(actual.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+            "tray close-up changed the native icon at {x}, {y}");
+    }
+    const SIZE: usize = 1024;
+    let scale_icon = SIZE as f32 / SIDE as f32;
+    let at = |i: usize| (i as f32 + 0.5) / scale_icon;
+    let icon: Vec<u8> = (0..SIZE * SIZE)
+        .flat_map(|i| lesson_lens(at(i % SIZE), at(i / SIZE), scale_icon))
         .collect();
     std::fs::write(root.join("tray-icon.rgba"), icon)?;
     let mut rows = serde_json::Map::new();

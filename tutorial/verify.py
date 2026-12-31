@@ -105,7 +105,7 @@ def native():
                 previous=mode
             require(all(key+"-"+part in frames for part in ("added","active")), "Missing saved or selected card")
     with Image.open(ASSETS/"native/tray-icon.png") as icon:
-        require(icon.size==(192,192) and sha256(icon.tobytes()).hexdigest()==art.info()["tray_icon"],
+        require(icon.size==(1024,1024) and sha256(icon.tobytes()).hexdigest()==art.info()["tray_icon"],
                 "Tray lens is missing")
     for lang in LANG:
         for state in ("show","settings","model","reload","back","manage","preferences"):

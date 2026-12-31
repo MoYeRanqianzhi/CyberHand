@@ -31,6 +31,29 @@ def routes():
     return {row["id"]: row for row in rows}
 
 
+def tray_closeup(source):
+    """Specialize the pinned Harness shader for a large teaching plate.
+
+    Sampling lens() on a denser grid alone magnifies its three one-pixel
+    coverage ramps along with the design. Keep each edge's 50% contour,
+    but evaluate its coverage in *output* pixels. The native shader and
+    its lighting still come from the exact same archived source.
+    """
+    start = source.index(b"fn lens(")
+    shader = source[start:source.index(b"\n}", start) + 2]
+    changes = {
+        b"fn lens(x: f32, y: f32)": b"fn lesson_lens(x: f32, y: f32, scale: f32)",
+        b"(shape + 2.9).clamp": b"((shape + 2.4) * scale + 0.5).clamp",
+        b"face, shape + 1.55": b"face, (shape + 1.05) * scale + 0.5",
+        b"rgba(color, d + 0.5)": b"rgba(color, d * scale + 0.5)",
+    }
+    for original, replacement in changes.items():
+        if shader.count(original) != 1:
+            raise ValueError("Review changed tray geometry before recording a close-up.")
+        shader = shader.replace(original, replacement)
+    return b"\n#[cfg(test)]\n" + shader + b"\n"
+
+
 def export():
     archive = BUILD / ("product-" + REV[:7] + ".zip")
     if not archive.exists():
@@ -42,7 +65,10 @@ def export():
         for source, target in HOOKS.items():
             rel = "crates/harness/src/" + target
             path = PRODUCT / rel
-            data = z.read(rel) + b"\n" + (HERE / source).read_bytes()
+            data = z.read(rel)
+            if source == "tray.rs":
+                data += tray_closeup(data)
+            data += b"\n" + (HERE / source).read_bytes()
             if not path.exists() or path.read_bytes() != data:
                 path.write_bytes(data)
 
