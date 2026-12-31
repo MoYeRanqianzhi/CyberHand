@@ -260,6 +260,20 @@ impl Preview {
         self.window.set_ime_allowed(!self.input.native());
     }
 
+    // Leave the selected command retryable after a failed save. A short
+    // notice alone would hide the separate command line (and its caret),
+    // then let another Enter fall through to the draft behind it.
+    pub fn query_problem(&mut self, message: String) {
+        let title = if self.picker.line.is_some() {
+            format!("{}    {}", self.picker.caption(), message)
+        } else {
+            message
+        };
+        self.panel.retry_title(title);
+        self.refresh = false;
+        self.window.request_redraw();
+    }
+
     pub fn set_query(&mut self, text: &str) {
         if self.picker.line.is_some() {
             self.picker.set(text);

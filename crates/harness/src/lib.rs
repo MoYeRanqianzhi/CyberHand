@@ -658,6 +658,21 @@ impl Preview {
                 self.set_query("/rename ");
                 return;
             }
+            // Keep the exact query (including caret and any draft behind
+            // it) until a fallible write succeeds. Otherwise retrying Enter
+            // after a missing session can submit the unrelated draft.
+            if self.panel.source.is_some()
+                && matches!(
+                    &cmd,
+                    Command::Rename(_)
+                        | Command::New
+                        | Command::Pin(_)
+                        | Command::Apply(Setting::Model(_) | Setting::Effort(..), _)
+                )
+            {
+                self.request = Some(cmd);
+                return;
+            }
             if let Command::Live(text) = &cmd {
                 // Keep the instruction editable until the worker accepts
                 // it. A menu choice alone only fills in the command name.
@@ -2169,6 +2184,17 @@ impl App {
     }
 
     fn execute(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+        self.execute_from(events, cmd, false)
+    }
+
+    // Tray commands and IPC can coincide with a query in either editor.
+    // Only the gesture that accepted that query may clear or annotate it.
+    fn execute_from(
+        &mut self,
+        events: &ActiveEventLoop,
+        cmd: Command,
+        editing: bool,
+    ) -> Result<()> {
         use Command::*;
         if matches!(cmd, Quit | Hide)
             && (cmd == Quit || !self.controls.available)
@@ -2528,7 +2554,7 @@ impl App {
             }
             Capture(which, candidate) => self.panel(events, c.shortcut_editor(which, candidate))?,
             Apply(Setting::Model(_) | Setting::Effort(..), _) | Reload => {
-                self.select_profile(events, cmd)?;
+                self.select_profile(events, cmd, editing)?;
             }
             Apply(setting, save) => {
                 let disabling_mic = matches!(
@@ -2649,33 +2675,43 @@ impl App {
             }
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
-            Rename(title) => {
-                let message = match self.rename_session(&title) {
-                    Ok(name) => format!("{}  {name}", c.tr("已重命名", "Renamed")),
-                    Err(_) => c
-                        .tr("无法保存会话标题", "Could not save the conversation title")
-                        .into(),
-                };
-                self.panel(events, Panel::notice(message))?;
-            }
-            New | Sessions | Pin(_) if self.engine.run.is_some() => {
-                self.panel(
+            Rename(title) => match self.rename_session(&title) {
+                Ok(name) => {
+                    let message = format!("{}  {name}", c.tr("已重命名", "Renamed"));
+                    if editing {
+                        self.consume_query();
+                    }
+                    self.panel(events, Panel::notice(message))?;
+                }
+                Err(_) => self.query_problem(
                     events,
-                    Panel::notice(c.tr(
+                    editing,
+                    c.tr("无法保存会话标题", "Could not save the conversation title")
+                        .to_owned(),
+                )?,
+            },
+            New | Sessions | Pin(_) if self.engine.run.is_some() => {
+                self.query_problem(
+                    events,
+                    editing,
+                    c.tr(
                         "任务完成后可切换会话",
                         "Switch conversations after this task finishes",
-                    )),
+                    )
+                    .to_owned(),
                 )?;
             }
             New | Pin(_) if self.profile_in_use() => {
                 // A new pin would orphan the unfinished take or the
                 // current journal writer. Keep both the pin and the draft.
-                self.panel(
+                self.query_problem(
                     events,
-                    Panel::notice(c.tr(
+                    editing,
+                    c.tr(
                         "录音或压缩结束后可切换会话",
                         "Switch after recording or compaction finishes",
-                    )),
+                    )
+                    .to_owned(),
                 )?;
             }
             Sessions => {
@@ -2691,7 +2727,7 @@ impl App {
                     Pin(id) => Some(id),
                     _ => None,
                 };
-                let result = self.change_pin(target);
+                let result = self.change_pin_from(target, editing);
                 let c = &self.controls;
                 let message = if let Err(error) = &result {
                     eprintln!("Cannot pin conversation: {error:#}");
@@ -2710,9 +2746,9 @@ impl App {
                         c.app.pinned_session.as_deref().unwrap()
                     )
                 };
-                if result.is_err()
-                    || (self.input().command().is_none() && self.query_line().is_none())
-                {
+                if result.is_err() {
+                    self.query_problem(events, editing, message)?;
+                } else if self.input().command().is_none() && self.query_line().is_none() {
                     self.panel(events, Panel::notice(message))?;
                 }
                 self.sync_tray();
@@ -2887,12 +2923,46 @@ impl App {
     // IPC and the editor must invalidate the same session state. Leave
     // presentation to the caller so a remote change never opens a panel.
     fn change_pin(&mut self, target: Option<String>) -> Result<()> {
+        self.change_pin_from(target, false)
+    }
+
+    fn consume_query(&mut self) {
+        if let Some(view) = &mut self.preview {
+            if view.picker.line.is_some() {
+                view.end_picker();
+            } else {
+                view.input.set_command("");
+                view.dismiss_panel();
+            }
+            view.update();
+        }
+    }
+
+    fn query_problem(
+        &mut self,
+        events: &ActiveEventLoop,
+        editing: bool,
+        message: String,
+    ) -> Result<()> {
+        if editing && let Some(view) = &mut self.preview {
+            view.query_problem(message);
+            return Ok(());
+        }
+        self.panel(events, Panel::notice(message))
+    }
+
+    fn change_pin_from(&mut self, target: Option<String>, editing: bool) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
         if target != previous && !self.can_park(target.as_deref()) {
             return Err(drafts::Full.into());
         }
         let fresh = target.is_none();
         self.controls.pin(&cyberhand_config::home()?, target)?;
+        // Consume on the source editor, before parking it. A recovered
+        // query in the destination belongs to an independent conversation.
+        if editing {
+            self.consume_query();
+        }
         self.switched_pin(previous, fresh);
         Ok(())
     }
@@ -3134,10 +3204,18 @@ impl App {
         result
     }
 
-    fn select_profile(&mut self, events: &ActiveEventLoop, cmd: Command) -> Result<()> {
+    fn select_profile(
+        &mut self,
+        events: &ActiveEventLoop,
+        cmd: Command,
+        editing: bool,
+    ) -> Result<()> {
         let temporary = matches!(cmd, Command::Apply(_, false));
         let reloading = cmd == Command::Reload;
         let result = self.change_profile(cmd);
+        if result.is_ok() && editing && !reloading {
+            self.consume_query();
+        }
         let c = &self.controls;
         let message = if let Err(error) = &result {
             eprintln!("Cannot apply profile: {error:#}");
@@ -3173,7 +3251,9 @@ impl App {
             .preview
             .as_ref()
             .is_some_and(|v| v.panel.source.is_some() || v.panel.catalog.is_some());
-        if (self.preview.is_some() && !choosing) || result.is_err() || c.wake_failed {
+        if result.is_err() && editing {
+            self.query_problem(events, true, message)?;
+        } else if (self.preview.is_some() && !choosing) || result.is_err() || c.wake_failed {
             self.panel(events, Panel::notice(message))?;
         }
         self.sync_tray();
@@ -3498,7 +3578,11 @@ impl App {
             self.sync_tray();
         }
         if let Some(cmd) = command {
-            self.execute(events, cmd)?;
+            let editing = self
+                .preview
+                .as_ref()
+                .is_some_and(|view| view.panel.source.is_some());
+            self.execute_from(events, cmd, editing)?;
         }
         // A disconnect or a dropped file can dismiss the device list
         // without a click or Esc. Restore composition only after the

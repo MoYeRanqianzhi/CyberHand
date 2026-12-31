@@ -1036,6 +1036,10 @@ impl Input {
                 .parked_seconds
                 .take()
                 .map_or(Mode::Speaking(0), Mode::Paused),
+            // Native speech has its own surface. Dictation instead inserts
+            // into the visible text, so it cannot borrow a local command
+            // and turn the entire line into a literal model instruction.
+            Voice::Dictation if self.editing_command() => return false,
             Voice::Dictation if self.parked_seconds.take().is_some() => Mode::DictationPaused,
             Voice::Dictation => Mode::Dictating,
         };
@@ -1270,6 +1274,13 @@ impl Input {
             self.replace_text(0..self.text.len(), text);
             self.literal = !self.text.is_empty();
         }
+    }
+
+    pub(super) fn insert_transcript(&mut self, value: &str) -> bool {
+        // Check again when the provider answers. Text may have become a
+        // command since recording began. Speech that itself starts with
+        // '/' remains literal, so it cannot execute a local command either.
+        !self.editing_command() && self.insert_literal(value)
     }
 
     pub fn insert_literal(&mut self, value: &str) -> bool {
@@ -2497,6 +2508,21 @@ mod tests {
         for locale in ["en-US", "en_CN.UTF-8", "ja-JP", "C", ""] {
             assert!(!prefers_chinese(locale));
         }
+    }
+
+    #[test]
+    fn dictation_and_local_commands_never_turn_into_one_another() {
+        let mut input = Input::default();
+        input.set_voice(Voice::Dictation);
+        input.replace("/rename private");
+        assert!(!input.voice_once());
+        assert!(!input.begin_speech());
+        assert!(!input.insert_transcript("new words"));
+        assert_eq!(input.command(), Some("rename private"));
+        input.set_command("");
+        assert!(input.insert_transcript("/quit"));
+        assert!(!input.editing_command());
+        assert_eq!(input.value(), "/quit");
     }
 
     #[test]

@@ -716,9 +716,16 @@ impl App {
             if let Some(view) = self.delivery.as_ref().filter(|view| view.waiting()) {
                 return view.id().filter(|_| view.accepts_voice()).map(Target::Card);
             }
-            return Some(Target::Guidance(run.id));
+            return self.can_dictate_here().then_some(Target::Guidance(run.id));
         }
-        Some(Target::Instruction(self.engine.sequence))
+        self.can_dictate_here()
+            .then_some(Target::Instruction(self.engine.sequence))
+    }
+
+    // A separate question has its own editor. Only dictation into the
+    // main line competes with a local slash command in progress.
+    fn can_dictate_here(&self) -> bool {
+        self.controls.voice() != Voice::Dictation || !self.input().editing_command()
     }
 
     pub fn sync_listener(&mut self, events: &ActiveEventLoop) -> Result<()> {

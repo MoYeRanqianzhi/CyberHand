@@ -647,15 +647,15 @@ impl App {
         v.input.interim(String::new());
         v.update();
         if let Ok(text) = result {
-            if v.input.insert_literal(&text) {
+            if v.input.insert_transcript(&text) {
                 // A switch back to text may have parked this same take.
                 // Only a successful insertion retires its PCM and marker.
                 v.input.discard_recording();
                 v.update();
             } else {
                 v.notice(
-                    "无法插入转写，请检查光标或长度",
-                    "Cannot insert transcript. Check the selection",
+                    "无法插入转写，请检查指令、光标或长度",
+                    "Check command, selection or transcript length",
                 );
             }
         } else if result.is_err_and(|e| e.is::<ReloadRequired>()) {

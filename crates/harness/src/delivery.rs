@@ -2449,6 +2449,27 @@ mod tests {
             assert_eq!(app.input().value(), "/effort low");
             assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
 
+            // Retrying a failed local edit must not send the ordinary
+            // message underneath it. Exercise the actual picker twice.
+            let v = app.preview.as_mut().unwrap();
+            v.input.place(0, false);
+            v.input.place(v.input.value().len(), true);
+            v.input.replace("unsent message");
+            let query = "/resume 00000000-0000-4000-8000-000000000001";
+            v.start_picker(query);
+            v.refresh_picker(&app.controls);
+            for _ in 0..2 {
+                let v = app.preview.as_mut().unwrap();
+                v.activate(true);
+                let cmd = v.request.take().expect("retryable command");
+                assert!(matches!(cmd, Command::Pin(_)));
+                app.execute_from(events, cmd, true)?;
+                assert_eq!(app.query_line().unwrap().value(), query);
+                assert_eq!(app.input().value(), "unsent message");
+                assert!(app.engine.run.is_none());
+            }
+            app.preview.as_mut().unwrap().end_picker();
+
             // Restore a suspended take on its own profile without sending
             // it through a later typed request or duplicating its caption.
             app.change_profile(select("voice-a"))?;

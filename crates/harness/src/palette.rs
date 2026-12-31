@@ -721,6 +721,16 @@ impl Panel {
         *self = next;
     }
 
+    // Keep selection and scroll position after an unsuccessful write.
+    // A fresh filter would put the checked model back under Enter, so a
+    // retry could silently write a different choice than the first press.
+    pub(super) fn retry_title(&mut self, title: String) {
+        self.title = title;
+        self.ink = None;
+        self.pressed = None;
+        self.pending = self.popup.is_some();
+    }
+
     pub fn mapped(&self) -> Option<&Popup> {
         self.popup.as_ref().filter(|p| !self.pending && p.submitted)
     }
