@@ -272,7 +272,7 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 | `compact` | 单独调用。空参数按默认规则压缩，`prompt` 补充摘要重点，`summary` 直接提交摘要并跳过摘要推理。两个字段互斥，自动压缩仍然有效 |
 | `handoff` | 单独调用，提供 `completed` 和完整的 `text`，可用 `files` 列出成果文件。已完成返回 `done`，需要用户补充或接手时返回 `handoff`。普通文字回复不会结束任务 |
 
-**失败与截断**　工具失败时，先看 `error` 和可选的 `message`。桌面操作的 `executed` 表示已完成的动作数，`failed_index` 从 0 开始。动作可能已经部分生效，尤其是操作成功而随后截图失败时，应先重新观察目标。`truncated: true` 表示只返回了部分内容。单条工具回执最多 64 KiB，Shell 的标准输出和错误输出各保留前 16 KiB。子代理报告过长时，可以用 `read` 和返回的 `session` 分页查看原文。
+**失败与截断**　工具失败时，先看 `error` 和可选的 `message`。桌面操作的 `executed` 表示已完成的动作数，`failed_index` 从 0 开始。动作可能已经部分生效，尤其是操作成功而随后截图失败时，应先重新观察目标。`truncated: true` 表示只返回了部分内容。单条工具回执最多 64 KiB，Shell 的标准输出和错误输出各保留最多 16 KiB 的原始数据，超过时保留开头和结尾。超时也会带回已经读到的输出，便于定位中断位置。子代理报告过长时，可以用 `read` 和返回的 `session` 分页查看原文。
 
 **读取媒体**　`read` 与附件使用相同的媒体格式和模型能力检查。WebM 默认视为视频，音频 WebM 可指定 `"modality": "audio"`。同一轮读取的媒体按工具调用顺序交给下一次推理，合计最多 32 MiB。模型或协议不支持该模态时，工具返回 `unsupported_modality`、模型、请求的模态及实际可用列表；模态可用但协议不接受该格式时，返回 `unsupported_media_format`。其余读取仍可成功，程序不会自动转写、抽帧或更换模型。
 

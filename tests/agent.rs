@@ -5907,17 +5907,36 @@ async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()
     let proc = p.start(&["watch commands"], None).await?;
     let r = p.request().await?;
     let delay = r.delay();
+    let command = if delay.starts_with("Start-Sleep") {
+        format!(
+            "[Console]::Out.WriteLine('build-start'); [Console]::Error.WriteLine('build-warning'); {delay}"
+        )
+    } else {
+        format!("echo build-start; echo build-warning >&2; {delay}")
+    };
     r.calls(&[
         (
             "shell",
-            json!({"command":delay,"timeout_s":1,"background":true}),
+            json!({"command":command,"timeout_s":2,"background":true}),
         ),
         ("wait", json!({})),
     ])
     .await?;
     let r = p.request().await?;
     assert_eq!(r.last()?["status"], "timeout");
-    assert_eq!(r.last()?["timeout_s"], 1);
+    assert_eq!(r.last()?["timeout_s"], 2);
+    assert!(
+        r.last()?["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("build-start")
+    );
+    assert!(
+        r.last()?["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("build-warning")
+    );
     r.calls(&[(
         "shell",
         json!({"command":"echo finished-in-parallel","background":true}),

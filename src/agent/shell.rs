@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     env,
     num::NonZeroU32,
     path::{Path, PathBuf},
@@ -183,56 +184,129 @@ pub(super) fn start(
         // group number then cannot be reused by an unrelated Unix process.
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let run = async move {
-            let ((out, cut_out), (err, cut_err)) =
-                tokio::try_join!(collect(stdout), collect(stderr)).context(
-                    "Shell output was interrupted. Check for partial effects before retrying.",
-                )?;
+        // Keep retained output outside the deadline future. Dropping the
+        // child and its process guard must still happen at the deadline,
+        // even if a descendant never closes either pipe.
+        let mut out = Captured::default();
+        let mut err = Captured::default();
+        let run = async {
+            tokio::try_join!(out.collect(stdout), err.collect(stderr)).context(
+                "Shell output was interrupted. Check for partial effects before retrying.",
+            )?;
             let status = child.wait().await.context(
                 "Shell exit status unavailable. Check for partial effects before retrying.",
             )?;
             group.finished();
-            // A successful spawn and complete output do not imply command
-            // success. Report the native exit code to both the model and
-            // the durable receipt, without retaining the command or output.
-            let mut data = json!({
-                "status":"done","exit_code":status.code(),"stdout":out,"stderr":err
-            });
-            if cut_out || cut_err {
-                data["truncated"] = json!(true);
-            }
-            if !status.success() {
-                data["status"] = json!("failed");
-                data["error"] = json!(format!("Shell command failed ({status})"));
-            }
-            Ok::<_, anyhow::Error>(Output::data(data))
+            Ok::<_, anyhow::Error>(status)
         };
-        match timeout_at(deadline, run).await {
-            Ok(result) => result,
-            Err(_) => Ok(Output::data(json!({
+        let mut data = match timeout_at(deadline, run).await {
+            Ok(status) => {
+                let status = status?;
+                let mut data = json!({"status":"done","exit_code":status.code()});
+                if !status.success() {
+                    data["status"] = json!("failed");
+                    data["error"] = json!(format!("Shell command failed ({status})"));
+                }
+                data
+            }
+            Err(_) => json!({
                 "status":"timeout","timeout_s":seconds,
-                "error":"Shell timed out. Check for partial effects before using a larger timeout_s."
-            }))),
+                "error":"Shell timed out. Check partial output and effects before using a larger timeout_s."
+            }),
+        };
+        if out.truncated || err.truncated {
+            data["truncated"] = json!(true);
         }
+        // These streams are returned to the model only. The durable
+        // receipt keeps the outcome and exit code, never process output.
+        data["stdout"] = Value::String(out.text());
+        data["stderr"] = Value::String(err.text());
+        Ok(Output::data(data))
     })
 }
 
-// Always drain the pipes, even after reaching the retained byte budget.
-// Stopping a reader at the limit would deadlock a verbose child.
-async fn collect(mut reader: impl AsyncRead + Unpin) -> Result<(String, bool)> {
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let kept = n.min(16384 - bytes.len());
-        truncated |= kept < n;
-        bytes.extend_from_slice(&buf[..kept]);
+// A build log often starts with the selected target and ends with the
+// actual diagnostic. Bound retained memory but always drain both pipes,
+// otherwise a verbose process could deadlock on a full output buffer.
+#[derive(Default)]
+struct Captured {
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    truncated: bool,
+}
+
+impl Captured {
+    const HALF: usize = 8 << 10;
+
+    fn push(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(Self::HALF - self.head.len());
+        self.head.extend_from_slice(&bytes[..keep]);
+        let rest = &bytes[keep..];
+        let excess = (self.tail.len() + rest.len()).saturating_sub(Self::HALF);
+        let remove = excess.min(self.tail.len());
+        self.truncated |= excess != 0;
+        self.tail.drain(..remove);
+        self.tail.extend(&rest[excess - remove..]);
     }
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+
+    async fn collect(&mut self, mut reader: impl AsyncRead + Unpin) -> Result<()> {
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.push(&buf[..n]);
+        }
+    }
+
+    fn text(mut self) -> String {
+        if self.truncated {
+            // Only the two exposed edges can split UTF-8. Keep exact bytes
+            // when the stream fits, including a code point across the split.
+            const GAP: &[u8] = b"\n... output omitted ...\n";
+            self.head.truncate(Self::HALF - GAP.len());
+            if let Err(error) = std::str::from_utf8(&self.head)
+                && error.error_len().is_none()
+            {
+                self.head.truncate(error.valid_up_to());
+            }
+            while self.tail.front().is_some_and(|b| b & 0xc0 == 0x80) {
+                self.tail.pop_front();
+            }
+            self.head.extend_from_slice(GAP);
+        }
+        self.head.extend(self.tail);
+        String::from_utf8_lossy(&self.head).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_keeps_short_unicode_intact_and_long_diagnostics_at_both_ends() {
+        let mut log = Captured::default();
+        let text = format!("{}中{}", "x".repeat(8191), "y".repeat(8190));
+        for part in text.as_bytes().chunks(41) {
+            log.push(part);
+        }
+        assert!(!log.truncated);
+        assert_eq!(log.text(), text);
+        let mut log = Captured::default();
+        for part in format!("start{}fatal: end", "测".repeat(100_000))
+            .as_bytes()
+            .chunks(12239)
+        {
+            log.push(part);
+        }
+        assert!(log.truncated);
+        let text = log.text();
+        assert!(text.len() <= 16 << 10);
+        assert!(text.starts_with("start") && text.ends_with("fatal: end"));
+        assert!(text.contains("output omitted") && !text.contains('\u{fffd}'));
+    }
 }
 
 #[cfg(unix)]
