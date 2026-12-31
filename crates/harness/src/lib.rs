@@ -3376,7 +3376,7 @@ pub fn run() -> Result<()> {
             eprintln!("Harness control unavailable: {e:#}");
         });
     if let Ok(server) = &_server {
-        app.engine.title_runtime = Some(server.handle.clone());
+        app.engine.background = Some(server.handle.clone());
     }
     events.run_app(&mut app)?;
     app.error.map_or(Ok(()), Err)

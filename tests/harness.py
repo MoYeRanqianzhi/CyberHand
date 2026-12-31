@@ -1760,10 +1760,17 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert "/quit" in turn.text and "attachment-value-842" in turn.text
         control("send", "duplicate", error="busy")
         control("send", "late", "--steer", "old", error="stale_request")
-        control("send", "correction-592", "--steer", receipt["request_id"])
+        updates = ["correction-592", "add-labels-593", "keep-original-594"]
+        for index, text in enumerate(updates, 1):
+            reply = control("send", text, "--steer", receipt["request_id"])
+            assert reply["queued_messages"] == index and not reply["preparing"]
+        control("send", "invalid", "--attach", str(invalid),
+                "--steer", receipt["request_id"], error="input_rejected")
         turn.call("shell", command="echo ready")
         turn = next_request()
-        assert "correction-592" in turn.text
+        assert all(turn.text.count(text) == 1 for text in updates)
+        positions = [turn.text.index(text) for text in updates]
+        assert positions == sorted(positions) and control("status")["queued_messages"] == 0
         turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
                   wait_for_reply=True)
         until(lambda: control("status")["waiting_for_reply"], "no remote question")

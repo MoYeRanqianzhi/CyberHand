@@ -32,7 +32,7 @@ pub struct Draft {
 impl Draft {
     // Read only after an explicit submission. A missing attachment must
     // fail the whole request, never silently turn into text-only input.
-    fn load(self) -> Result<Message> {
+    pub(super) fn load(self) -> Result<Message> {
         let mut content = Vec::new();
         let mut remaining = 32usize << 20;
         let voice = self.recording.is_some();
@@ -80,7 +80,7 @@ impl Draft {
 pub enum Signal {
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
-    Guidance(Result<Message>),
+    Guidance(interaction::Guidance, Result<Message>),
     Finished(Result<serde_json::Value>),
 }
 
@@ -124,7 +124,7 @@ impl Drop for Dictation {
 #[derive(Default)]
 pub struct Engine {
     pub proxy: Option<EventLoopProxy<Event>>,
-    pub title_runtime: Option<tokio::runtime::Handle>,
+    pub background: Option<tokio::runtime::Handle>,
     pub conversation: interaction::Conversation,
     pub browsers: interaction::Browsers,
     // A published explanation remains visible after the request and when
@@ -147,7 +147,7 @@ pub struct Engine {
     // A hidden editor may still be in voice mode while an independent
     // text request arrives over IPC. Track the actual submitted medium.
     pub(super) submitting_voice: bool,
-    pub(super) remote_submission: Option<oneshot::Sender<serde_json::Value>>,
+    pub(super) remote_submission: Option<crate::remote::Receipt>,
     // A request ID is valid for one admitted turn. Keep just its final
     // report so a command-line caller can poll after the worker exits.
     // A rejected attachment must not evict the preceding result.
@@ -191,18 +191,29 @@ impl Engine {
     pub fn submit(&mut self, controls: &Controls, draft: Draft, mode: Submission) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
         ensure!(self.duplex().is_none(), "voice call active");
-        let proxy = self.proxy()?;
         let voice = draft.recording.is_some();
         if mode == Submission::Steer {
             let run = self.run.as_ref().context("request ended")?;
             ensure!(run.admitted && !run.stopping, "request is stopping");
             let id = run.id;
+            let ticket = run.control.prepare_guidance()?;
+            // Text is already resident and bounded by the editor. Commit
+            // before returning to winit so even the very next keystroke
+            // belongs to a fresh draft. Files and audio still load off UI.
+            if !voice && draft.parts.iter().all(|p| matches!(p, Fragment::Text(_))) {
+                ticket.submit(draft.load()?)?;
+                self.submitting_voice = false;
+                return Ok(());
+            }
+            let proxy = self.proxy()?;
             thread::Builder::new()
                 .name("guidance".into())
                 .spawn(move || {
-                    let _ = proxy.send_event(Event::Agent(id, Signal::Guidance(draft.load())));
+                    let _ =
+                        proxy.send_event(Event::Agent(id, Signal::Guidance(ticket, draft.load())));
                 })?;
         } else {
+            let proxy = self.proxy()?;
             ensure!(self.run.is_none(), "wait for the current request to finish");
             ensure!(controls.valid(), "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
@@ -243,7 +254,7 @@ impl Engine {
                 .with_browsers(self.browsers.clone())
                 .with_annotations(self.annotations.clone())
                 .with_conversation(self.conversation.clone());
-            let ui = match &self.title_runtime {
+            let ui = match &self.background {
                 Some(handle) => ui.with_title_runtime(handle.clone()),
                 None => ui,
             };
@@ -436,8 +447,23 @@ impl App {
     }
 
     pub fn submit(&mut self, events: &ActiveEventLoop, action: Option<Action>) -> Result<()> {
+        if self
+            .engine
+            .remote_submission
+            .as_ref()
+            .is_some_and(crate::remote::Receipt::expired)
+        {
+            self.acknowledge_submission(Err("timeout"));
+            return Ok(());
+        }
         if let Err(error) = self.enqueue(action) {
-            self.request_problem(events, error)?;
+            if self.engine.remote_submission.is_some() {
+                self.acknowledge_submission(Err("input_rejected"));
+            } else {
+                self.request_problem(events, error)?;
+            }
+        } else if action == Some(Action::Steer) && !self.engine.preparing {
+            self.admitted(events)?;
         }
         Ok(())
     }
@@ -483,8 +509,9 @@ impl App {
         }
         let mut parts = Vec::new();
         let mut recording = None;
-        if action.is_some() {
-            let view = self.preview.as_mut().context("missing input")?;
+        if action.is_some()
+            && let Some(view) = self.preview.as_mut()
+        {
             if view.input.voice_seconds().is_some() {
                 recording = Some(view.recorder.submit()?);
                 view.input.pause_recording();
@@ -492,6 +519,22 @@ impl App {
             }
             if !view.input.native() || recording.is_some() {
                 parts = view.input.fragments();
+            }
+        } else if action.is_some() {
+            // Hiding while the preceding writer retires parks the same
+            // frozen draft and recorder. Do not reopen a window or turn
+            // the user's Send into an empty Continue.
+            if self.parked.voice_seconds().is_some() {
+                recording = Some(
+                    self.resources
+                        .as_mut()
+                        .context("missing recording")?
+                        .recorder
+                        .submit()?,
+                );
+            }
+            if !self.parked.native() || recording.is_some() {
+                parts = self.parked.fragments();
             }
         }
         let resume = recording.is_none() && parts.is_empty();
@@ -560,6 +603,7 @@ impl App {
         self.input_mut().disarm_next_take();
         if self.context.stop() {
             self.engine.preparing = false;
+            self.acknowledge_submission(Err("cancelled"));
         }
         if self.engine.run.as_ref().is_some_and(|r| r.stopping) {
             return;
@@ -584,6 +628,7 @@ impl App {
         // another task until the person explicitly re-enables listening.
         if self.engine.resume_after_stop.take().is_some() {
             self.engine.preparing = false;
+            self.acknowledge_submission(Err("cancelled"));
         }
         if let Some(run) = &self.engine.run {
             run.control.force_stop();
@@ -687,14 +732,15 @@ impl App {
             } else if detail.contains("32 MiB") || detail.contains("64 parts") {
                 c.tr("输入上限为 64 段、32 MiB", "Limit of 64 parts and 32 MiB")
                     .to_owned()
-            } else if detail.contains("guidance")
-                || detail.contains("request") && self.engine.run.is_some()
-            {
+            } else if detail.contains("128 MiB") {
                 c.tr(
-                    "上一条仍在处理，请稍后重试",
-                    "Request pending. Try again shortly",
+                    "待发送附件超过 128 MiB，草稿已保留",
+                    "Queued input exceeds 128 MiB. Draft kept",
                 )
                 .to_owned()
+            } else if matches!(detail.as_str(), "request ended" | "request is stopping") {
+                c.tr("任务已结束，草稿已保留", "Task ended. Draft kept")
+                    .to_owned()
             } else {
                 c.tr(
                     "请求未完成，请检查模型、配置和输入",
@@ -706,7 +752,7 @@ impl App {
         self.panel(events, Panel::notice(message))
     }
 
-    fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
+    pub(super) fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.engine.preparing = false;
         let keep_open = self.engine.duplex().is_some()
             || self.controls.app.keep_open_after_send
@@ -779,6 +825,15 @@ impl App {
                 if run.stopping || accept.is_closed() {
                     return Ok(());
                 }
+                if self
+                    .engine
+                    .remote_submission
+                    .as_ref()
+                    .is_some_and(crate::remote::Receipt::expired)
+                {
+                    let _ = accept.send(Err(anyhow!("submission expired")));
+                    return Ok(());
+                }
                 let current = &self.controls.app.pinned_session;
                 if current.is_none() {
                     let save = cyberhand_config::home().and_then(|home| {
@@ -829,14 +884,20 @@ impl App {
                     self.show(events)?;
                 }
             }
-            Signal::Guidance(message) => {
+            Signal::Guidance(ticket, message) => {
                 // A late file read from the cancelled turn must not unlock
                 // an editor already committed to the next submission.
                 if self.engine.resume_after_stop.is_none() {
                     self.engine.preparing = false;
                 }
-                if !run.stopping {
-                    match message.and_then(|m| run.control.steer(m)) {
+                if !run.stopping
+                    && !self
+                        .engine
+                        .remote_submission
+                        .as_ref()
+                        .is_some_and(crate::remote::Receipt::expired)
+                {
+                    match message.and_then(|m| ticket.submit(m)) {
                         Ok(()) => self.admitted(events)?,
                         Err(_) if self.engine.remote_submission.is_some() => {
                             self.acknowledge_submission(Err("input_rejected"))
@@ -896,13 +957,17 @@ impl App {
                 self.engine.playback = None;
                 self.engine.preparing = false;
                 let rejected_remote = !admitted && self.engine.remote_submission.is_some();
-                self.acknowledge_submission(Err(
-                    if result.as_ref().is_err_and(|e| e.is::<ReloadRequired>()) {
-                        "reload_required"
-                    } else {
-                        "input_rejected"
-                    },
-                ));
+                // A queued Continue belongs to the replacement request,
+                // never to the closing report that just released the pin.
+                if self.engine.resume_after_stop.is_none() || result.is_err() {
+                    self.acknowledge_submission(Err(
+                        if result.as_ref().is_err_and(|e| e.is::<ReloadRequired>()) {
+                            "reload_required"
+                        } else {
+                            "input_rejected"
+                        },
+                    ));
+                }
                 if admitted {
                     let stopped = !matches!(result, Ok(false));
                     if stopped {

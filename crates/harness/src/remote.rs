@@ -543,6 +543,20 @@ pub struct Request {
     answer: oneshot::Sender<Value>,
 }
 
+// The pipe can close while a cloud file is downloaded or a previous
+// worker is releasing its journal. Recheck at admission so a timed-out
+// caller can retry without both submissions starting later.
+pub(super) struct Receipt {
+    expires: Instant,
+    answer: oneshot::Sender<Value>,
+}
+
+impl Receipt {
+    pub(super) fn expired(&self) -> bool {
+        self.answer.is_closed() || Instant::now() >= self.expires
+    }
+}
+
 // History traversal never blocks the winit event loop. Resolve the pin
 // from its receipt rather than the file, which may have un-reloaded edits.
 fn history(home: &Path, mut response: Value, sessions: Option<bool>) -> Result<Value> {
@@ -800,6 +814,75 @@ impl Drop for Server {
 }
 
 impl App {
+    // An external message with its own text and paths does not borrow
+    // the editor. Give each pipe its own receipt and reserve its position
+    // before starting I/O. The user can keep typing or answering a card.
+    fn steer_external(
+        &self,
+        id: &str,
+        text: Option<String>,
+        files: Vec<PathBuf>,
+        receipt: Receipt,
+    ) {
+        use runtime::{Draft, Fragment};
+        let Some(run) = self
+            .engine
+            .run
+            .as_ref()
+            .filter(|r| r.request_id == id && r.admitted && !r.stopping && r.duplex.is_none())
+        else {
+            let _ = receipt.answer.send(error("stale_request"));
+            return;
+        };
+        let text = text.filter(|s| !s.trim().is_empty());
+        if !valid_paths(&files) || !(1..=64).contains(&(files.len() + usize::from(text.is_some())))
+        {
+            let _ = receipt.answer.send(error("invalid_input"));
+            return;
+        }
+        let control = run.control.clone();
+        let Ok(ticket) = control.prepare_guidance() else {
+            let _ = receipt.answer.send(error("stale_request"));
+            return;
+        };
+        let io = !files.is_empty();
+        let worker = self.engine.background.as_ref();
+        if io && worker.is_none() {
+            let _ = receipt.answer.send(error("cannot_submit"));
+            return;
+        }
+        let mut status = self.remote_status();
+        let deliver = move || {
+            let draft = Draft {
+                recording: None,
+                parts: text
+                    .into_iter()
+                    .map(Fragment::Text)
+                    .chain(files.into_iter().map(Fragment::File))
+                    .collect(),
+            };
+            let message = draft.load();
+            if receipt.expired() {
+                return;
+            }
+            let result = message.and_then(|message| ticket.submit(message));
+            let _ = receipt.answer.send(match result {
+                Ok(()) => {
+                    status["queued_messages"] = json!(control.queued_messages());
+                    status
+                }
+                Err(_) => error("input_rejected"),
+            });
+        };
+        if io {
+            // The local IPC server bounds concurrent clients. Its shared
+            // blocking pool avoids a fresh OS thread per attached file.
+            worker.expect("checked file worker").spawn_blocking(deliver);
+        } else {
+            deliver();
+        }
+    }
+
     pub(super) fn submit_message(
         &mut self,
         text: Option<String>,
@@ -878,7 +961,9 @@ impl App {
 
     pub(super) fn acknowledge_submission(&mut self, result: Result<(), &'static str>) {
         if let Some(reply) = self.engine.remote_submission.take() {
-            let _ = reply.send(result.map_or_else(error, |_| self.remote_status()));
+            let _ = reply
+                .answer
+                .send(result.map_or_else(error, |_| self.remote_status()));
         }
     }
 
@@ -987,6 +1072,12 @@ impl App {
             "compaction_state":compaction
         });
         status["browser_controller"] = json!(self.engine.browsers.label());
+        status["queued_messages"] = json!(
+            self.engine
+                .run
+                .as_ref()
+                .map_or(0, |r| r.control.queued_messages())
+        );
         // Expose enough editor state for keyboard and CLI clients to
         // coordinate actions without returning draft or presentation text.
         let message = self
@@ -1129,6 +1220,32 @@ impl App {
                     Ok(json!({"status":"ok","pinned_session":self.controls.app.pinned_session}))
                 }
             }
+            Operation::Continue => {
+                // A stopped worker may still own the journal for its closing
+                // report. Only the replacement's Ready event has a useful
+                // request ID, including for a command issued during cleanup.
+                if self.engine.preparing
+                    || self.engine.dictation.is_some()
+                    || self.input().device_state() != audio::State::Off
+                {
+                    Ok(error("busy"))
+                } else if self.input().task != Task::Stopped || self.enqueue(None).is_err() {
+                    Ok(error("cannot_continue"))
+                } else {
+                    self.engine.remote_submission = Some(Receipt { expires, answer });
+                    return;
+                }
+            }
+            Operation::Send {
+                text,
+                attach,
+                draft: false,
+                steer: Some(id),
+                live_screen: false,
+            } => {
+                self.steer_external(&id, text, attach, Receipt { expires, answer });
+                return;
+            }
             Operation::Send {
                 text,
                 attach,
@@ -1140,7 +1257,12 @@ impl App {
                     // A successful spawn does not prove that attachments
                     // or model modalities passed validation. Acknowledge
                     // only when the agent has actually accepted the turn.
-                    Ok(()) => self.engine.remote_submission = Some(answer),
+                    Ok(()) => {
+                        self.engine.remote_submission = Some(Receipt { expires, answer });
+                        if !self.engine.preparing && self.admitted(events).is_err() {
+                            self.acknowledge_submission(Err("window_unavailable"));
+                        }
+                    }
                     Err(reason) => {
                         let _ = answer.send(error(reason));
                     }
@@ -1267,6 +1389,7 @@ impl App {
             | Shows { .. }
             | HideShows
             | Quit
+            | Continue
             | Send { .. }
             | Attach { .. }
             | Messages { .. } => {
@@ -1555,14 +1678,6 @@ impl App {
                 self.stop_request();
             }
             ForceStop => self.emergency_stop(),
-            Continue => {
-                if taking_input {
-                    return error("busy");
-                }
-                if self.input().task != Task::Stopped || self.enqueue(None).is_err() {
-                    return error("cannot_continue");
-                }
-            }
             Compact { focus } => {
                 if taking_input || self.context.busy() {
                     return error("busy");
