@@ -377,6 +377,14 @@ impl Preview {
         {
             self.end_picker();
         }
+        self.refresh_state();
+    }
+
+    // Changing task state is not a text edit. Do not dismiss an open
+    // microphone menu, invalidate asynchronous paste or reset IME merely
+    // because the model finished a turn while the user was typing.
+    fn refresh_state(&mut self) {
+        self.window.request_redraw();
         if let Err(error) = self.recorder.set(self.input.device_state()) {
             eprintln!("Cannot start microphone: {error:#}");
             self.microphone_failed();
@@ -1362,6 +1370,10 @@ struct App {
     parked: Input,
     resources: Option<Resources>,
     controls: Controls,
+    // A reload can change the pin, microphone destination and access
+    // policies together. Defer the whole transaction until no owner
+    // depends on those settings. Repeated /reload requests coalesce.
+    reload_later: Option<settings::PendingReload>,
     tray: Option<Tray>,
     menu: Option<tray::TrayMenu>,
     error: Option<anyhow::Error>,
@@ -1441,6 +1453,10 @@ impl App {
             // Keep both states visible, including a pending question.
             menu.title.push_str("    ");
             menu.title.push_str(status);
+        }
+        if let Some(label) = self.pending_profile_label() {
+            menu.title.push_str("    ");
+            menu.title.push_str(&label);
         }
         menu
     }
@@ -1878,6 +1894,9 @@ impl App {
             Self::bind(&mut self.tray, &keys).map_err(SettingsError::Register)?;
             self.controls.wake_failed = false;
         }
+        if let Some(pending) = &mut self.reload_later {
+            pending.remember(&setting, save);
+        }
         match setting {
             Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
@@ -1966,7 +1985,11 @@ impl App {
                 )
                 | Quit
                 | ConfirmExit
-                | Apply(Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false), _) => {}
+                | Models
+                | Efforts
+                | Reload
+                | Settings
+                | Apply(_, _) => {}
                 _ => return Ok(()),
             }
         }
@@ -1985,8 +2008,12 @@ impl App {
                     | Shows
                     | HideShows
                     | ConfirmExit
+                    | Reload
                     | Apply(
-                        Setting::VoiceWake(false) | Setting::AutoRecordNextTurn(false),
+                        Setting::Model(_)
+                            | Setting::Effort(..)
+                            | Setting::VoiceWake(false)
+                            | Setting::AutoRecordNextTurn(false),
                         _
                     )
             )
@@ -2230,15 +2257,6 @@ impl App {
             }
             Capture(which, candidate) => self.panel(events, c.shortcut_editor(which, candidate))?,
             Apply(Setting::Model(_) | Setting::Effort(..), _) | Reload => {
-                if self.engine.run.is_some() {
-                    return self.panel(
-                        events,
-                        Panel::notice(c.tr(
-                            "请先停止当前任务再切换或重载",
-                            "Stop the current task before switching or reloading",
-                        )),
-                    );
-                }
                 self.select_profile(events, cmd)?;
             }
             Apply(setting, save) => {
@@ -2289,6 +2307,9 @@ impl App {
             Help => self.panel(events, Panel::help(c, task))?,
             Status => {
                 let mut status = c.status(task);
+                if let Some(label) = self.pending_profile_label() {
+                    status = format!("{label}    {status}");
+                }
                 if let Some(notice) = c.service_notice() {
                     status = format!("{notice}    {status}");
                 }
@@ -2357,8 +2378,8 @@ impl App {
                 self.panel(
                     events,
                     Panel::notice(c.tr(
-                        "请先停止当前任务再切换会话或重载配置",
-                        "Stop the current task before switching or reloading",
+                        "任务完成后可切换会话",
+                        "Switch conversations after this task finishes",
                     )),
                 )?;
             }
@@ -2600,14 +2621,136 @@ impl App {
     }
 
     fn change_profile(&mut self, cmd: Command) -> Result<()> {
-        let destination = !matches!(cmd, Command::Apply(Setting::Effort(..), _));
+        if cmd == Command::Reload && self.profile_in_use() {
+            self.reload_later = Some(settings::PendingReload::default());
+            return Ok(());
+        }
+        let destination = match &cmd {
+            Command::Apply(Setting::Model(id), _) => id != &self.controls.selected,
+            Command::Apply(Setting::Effort(..), _) => false,
+            _ => true,
+        };
         self.transition_profile(destination, |app| match cmd {
             Command::Apply(setting, save) => {
                 let home = save.then(cyberhand_config::home).transpose()?;
-                app.controls.select(&setting, home.as_deref())
+                app.controls.select(&setting, home.as_deref())?;
+                if let Some(pending) = &mut app.reload_later {
+                    pending.remember(&setting, save);
+                }
+                Ok(())
             }
-            _ => app.reload(),
+            _ => {
+                app.reload_later = None;
+                app.reload()
+            }
         })
+    }
+
+    fn profile_in_use(&self) -> bool {
+        self.engine.run.is_some()
+            || self.engine.preparing
+            || self.context.busy()
+            || self.engine.dictation.is_some()
+            || self.input().device_state() != audio::State::Off
+            || self.user_voice.is_some()
+            || self.pending_question()
+            || self
+                .listener
+                .as_ref()
+                .is_some_and(voice::Listener::taking_input)
+    }
+
+    fn modes_pending(&self) -> bool {
+        self.engine.run.as_ref().is_some_and(|r| {
+            r.ultrahand != self.controls.ultrahand() || r.persistent != self.controls.persistent()
+        })
+    }
+
+    fn pending_profile_label(&self) -> Option<String> {
+        let c = &self.controls;
+        if self.reload_later.is_some() {
+            return Some(c.tr("空闲后重载", "Reload when idle").into());
+        }
+        if let Some(current) = self
+            .engine
+            .run
+            .as_ref()
+            .and_then(|r| r.control.active_profile())
+        {
+            if current.model != c.selected || current.effort.as_deref() != c.effective_effort() {
+                return Some(format!(
+                    "{} {} {}    {}",
+                    c.tr("当前", "Active"),
+                    controls::clean(&current.model),
+                    c.describe_effort(current.effort.as_deref()),
+                    c.tr("待切换", "Change queued")
+                ));
+            }
+        } else if c
+            .bound_input
+            .as_ref()
+            .is_some_and(|p| p.model != c.selected)
+        {
+            return Some(
+                c.tr("当前输入结束后切换", "Switch after current input")
+                    .into(),
+            );
+        }
+        self.modes_pending()
+            .then(|| c.tr("下次任务启用新模式", "Mode changes next task").into())
+    }
+
+    fn finish_reload(&mut self, mut pending: settings::PendingReload) -> Result<()> {
+        self.change_profile(Command::Reload)?;
+        // Restore the selection first so a temporary effort is applied
+        // to the right model. A removed model or shortcut conflict must
+        // not prevent independent overrides (including mute) from landing.
+        let mut failed = false;
+        pending
+            .overrides
+            .sort_by_key(|s| !matches!(s, Setting::Model(_)));
+        for setting in pending.overrides {
+            let result = match setting {
+                Setting::Model(_) => self.change_profile(Command::Apply(setting, false)).is_ok(),
+                Setting::Effort(id, level) => self.controls.restore_level(&id, level).is_ok(),
+                _ => self.apply(setting, false).is_ok(),
+            };
+            failed |= !result;
+        }
+        self.sync_shortcuts();
+        anyhow::ensure!(!failed, "some temporary settings are no longer available");
+        Ok(())
+    }
+
+    fn release_profile(&mut self) {
+        if (self.reload_later.is_none() && self.controls.bound_input.is_none())
+            || self.profile_in_use()
+        {
+            return;
+        }
+        let old_voice = self.controls.voice();
+        let old_live = self.controls.live_audio();
+        self.controls.bound_input = None;
+        if let Some(pending) = self.reload_later.take()
+            && let Err(error) = self.finish_reload(pending)
+        {
+            eprintln!("Cannot reload settings: {error:#}");
+            if let Some(v) = &mut self.preview {
+                v.notice("重载失败，请检查配置", "Reload failed. Check settings");
+            }
+        }
+        let voice = self.controls.voice();
+        if voice != old_voice || self.controls.live_audio() != old_live {
+            self.clear_listener();
+            self.voice_failed = false;
+            self.input_mut().set_voice(voice);
+            if let Some(v) = &mut self.preview {
+                v.recorder
+                    .configure(&self.controls, self.engine.sharing_desktop());
+                v.refresh_state();
+            }
+        }
+        self.sync_tray();
     }
 
     // File reloads, direct selections and visual edits all invalidate
@@ -2621,9 +2764,25 @@ impl App {
         let previous_model = self.controls.selected.clone();
         let previous_live = self.controls.live_audio();
         let previous_valid = self.controls.valid();
+        let in_use = self.profile_in_use();
+        let bind = (destination && in_use && self.controls.bound_input.is_none())
+            .then(|| self.controls.chosen_input());
         let result = change(self);
         let refreshed = result.is_ok() || self.controls.failed;
-        let input_changed = destination || previous_valid != self.controls.valid();
+        if result.is_ok() {
+            if let Some(binding) = bind {
+                self.controls.bound_input = Some(binding);
+            }
+            if let Some(run) = self
+                .engine
+                .run
+                .as_ref()
+                .filter(|r| !r.stopping && r.duplex.is_none())
+            {
+                self.controls.request_profile(&run.control);
+            }
+        }
+        let input_changed = !in_use && (destination || previous_valid != self.controls.valid());
         if input_changed && refreshed {
             self.engine.dictation = None;
             self.clear_listener();
@@ -2631,14 +2790,19 @@ impl App {
         }
         let c = &self.controls;
         if refreshed {
-            self.context.invalidate();
+            // An explicit summary has its own immutable profile and
+            // commit guard. A preference edit must not cancel that work.
+            if !self.context.busy() {
+                self.context.invalidate();
+            }
             if let Some(editor) = &mut self.providers {
                 editor.selection(&c.selected);
             }
         }
-        if previous != c.app.pinned_session
-            || previous_model != c.selected
-            || previous_live != c.live_audio()
+        if !in_use
+            && (previous != c.app.pinned_session
+                || previous_model != c.selected
+                || previous_live != c.live_audio())
         {
             self.preview
                 .as_mut()
@@ -2669,7 +2833,7 @@ impl App {
                 v.input.set_voice(c.voice());
                 v.recorder.configure(c, self.engine.sharing_desktop());
                 v.pressed = None;
-                v.update();
+                v.refresh_state();
             } else {
                 // A hidden native editor can lose audio support. Its IPC
                 // status and send eligibility must change before the next
@@ -2694,6 +2858,8 @@ impl App {
             .to_owned()
         } else if let Some(notice) = c.selection_notice() {
             notice.to_owned()
+        } else if let Some(label) = self.pending_profile_label() {
+            format!("{}    {label}", c.status(self.input().task))
         } else if c.wake_failed {
             c.tr(
                 "唤醒键不可用，原快捷键已保留",
@@ -3176,6 +3342,7 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() && !self.providers_only {
+            self.release_profile();
             self.settle_shows(events);
             // Manual microphone controls always take precedence over
             // replay. A history clip must never enter a new voice turn.

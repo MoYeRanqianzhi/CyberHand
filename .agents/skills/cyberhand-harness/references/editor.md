@@ -44,7 +44,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint |
 
-Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply only until reload or exit. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. A running agent cannot reload its own settings mid-request. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply until reload or exit. Model and effort selections work during a task. Compare `model` and `effort` with `active_model` and `active_effort`. Check `profile_pending` for changes awaiting a compatible inference or the next task. A busy instance accepts `reload` once and sets `reload_pending` until it can safely refresh. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 Only submit a parked draft or answer a user question when the person has explicitly asked you to do so. Use the ID returned by `question`. If it goes stale, discard the reply. A prompt starting with `/` is sent literally. Use explicit attachment flags for files, relative to your working directory.
 
@@ -87,7 +87,7 @@ Open cards stay together until dismissed, the pin changes or Harness exits. Clic
 
 Alt+H hides all windows and pauses manual recording. During a full-duplex call it ends the call. The minus button hides just the cards. Press Alt+H again to restore hidden cards, including notices that arrived while hidden. Alt+D closes the current card. On a question it warns first. Press it again within three seconds to skip. Editing or hiding the question clears the warning. Press Alt+Shift+D or click **Close all** to the right of the page markers to dismiss all notices and keep the pending question and reply.
 
-With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows, macOS and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows, macOS and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch models, conversations or reload when idle or stopped.
+With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows, macOS and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows, macOS and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch conversations when idle or stopped.
 
 ## Browser controllers
 

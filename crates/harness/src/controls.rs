@@ -413,6 +413,21 @@ pub(super) enum SelectionIssue {
     Effort,
 }
 
+/// The selected profile belongs to the picker. A microphone, a pending
+/// answer and its ongoing transcription still belong to the route that
+/// admitted them. Keep that route until the last input owner releases it.
+#[derive(Clone)]
+pub(super) struct InputProfile {
+    pub model: String,
+    pub effort: Option<String>,
+    pub loaded: Arc<LoadedModels>,
+    pub user_voice: Option<crate::user_voice::Destination>,
+    pub ultrahand: bool,
+    pub persistent: bool,
+    voice: Voice,
+    live_audio: Option<crate::audio::Route>,
+}
+
 #[derive(Default)]
 pub struct Controls {
     profiles: BTreeMap<String, Profile>,
@@ -422,6 +437,7 @@ pub struct Controls {
     pub(super) issue: Option<SelectionIssue>,
     pub selected: String,
     pub level: Option<String>,
+    pub(super) bound_input: Option<InputProfile>,
     pub stop: cyberhand_config::Stop,
     pub app: AppSettings,
     // A summary between turns leaves both the draft and the agent's
@@ -441,6 +457,34 @@ pub struct Controls {
 }
 
 impl Controls {
+    pub(super) fn chosen_input(&self) -> InputProfile {
+        let profile = self.profiles.get(&self.selected);
+        InputProfile {
+            model: self.selected.clone(),
+            effort: self.level.clone(),
+            loaded: self.loaded.clone(),
+            user_voice: self.user_voice_destination(),
+            ultrahand: self.ultrahand(),
+            persistent: self.persistent(),
+            voice: self.selected_voice(),
+            live_audio: profile.and_then(|p| p.live_audio.clone()),
+        }
+    }
+
+    pub(super) fn request_profile(&self, control: &cyberhand::agent::interaction::Control) {
+        if self.valid()
+            && let Some(model) = self.loaded.models.get(&self.selected)
+        {
+            control.select_profile(
+                cyberhand::agent::interaction::ActiveProfile {
+                    model: self.selected.clone(),
+                    effort: self.effective_effort().map(str::to_owned),
+                },
+                model.clone(),
+            );
+        }
+    }
+
     pub fn appearance(&self) -> crate::render::Appearance {
         crate::render::Appearance {
             traffic_lights: self.app.traffic_lights,
@@ -718,6 +762,12 @@ impl Controls {
     // The recording is a spoken instruction only when the main model can
     // consume it directly. A transcription never grants attachment support.
     pub fn voice(&self) -> Voice {
+        self.bound_input
+            .as_ref()
+            .map_or_else(|| self.selected_voice(), |p| p.voice)
+    }
+
+    fn selected_voice(&self) -> Voice {
         if !self.valid() {
             return Voice::Unavailable;
         }
@@ -744,6 +794,12 @@ impl Controls {
     /// Pin changes take effect independently of model selection. Snapshot
     /// both together when binding the recorder to the current editor.
     pub fn live_audio(&self) -> Option<crate::audio::Route> {
+        if let Some(profile) = &self.bound_input {
+            let mut route = profile.live_audio.clone()?;
+            route.ultrahand = profile.ultrahand;
+            route.session.clone_from(&self.app.pinned_session);
+            return Some(route);
+        }
         if !self.valid() {
             return None;
         }
@@ -826,6 +882,21 @@ impl Controls {
         self.selected.clone_from(id);
         profile.level.clone_from(&level);
         self.level = level;
+        Ok(())
+    }
+
+    /// Restoring a per-model preference must neither select that model
+    /// nor change the active effort if the user has since moved elsewhere.
+    pub(super) fn restore_level(&mut self, id: &str, level: Option<String>) -> Result<()> {
+        if id == self.selected {
+            return self.select(&Setting::Effort(id.into(), level), None);
+        }
+        if let Some(profile) = self.profiles.get_mut(id)
+            && level.as_ref().is_none_or(|l| profile.levels.contains(l))
+        {
+            profile.level = level;
+            profile.temporary = true;
+        }
         Ok(())
     }
 

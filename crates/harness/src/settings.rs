@@ -38,6 +38,28 @@ pub enum Setting {
     },
 }
 
+/// A reload may have to wait for speech or a journal writer. Only clear
+/// overrides made *before* the request. Saving an option meanwhile cancels
+/// any pending temporary override of that field. Bound storage by settings
+/// and models, even if a slider/menu is used repeatedly during a long run.
+#[derive(Default)]
+pub(super) struct PendingReload {
+    pub overrides: Vec<Setting>,
+}
+
+impl PendingReload {
+    pub fn remember(&mut self, next: &Setting, saved: bool) {
+        self.overrides.retain(|old| match (old, next) {
+            (Setting::Shortcut(left, _), Setting::Shortcut(right, _)) => left != right,
+            (Setting::Effort(left, _), Setting::Effort(right, _)) => left != right,
+            _ => std::mem::discriminant(old) != std::mem::discriminant(next),
+        });
+        if !saved {
+            self.overrides.push(next.clone());
+        }
+    }
+}
+
 impl Controls {
     // An explicit selection and a submission to a pinned conversation
     // must give the same recovery choices. Neither changes the pin.
@@ -632,6 +654,29 @@ fn edit_object(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn deferred_reload_keeps_only_newer_temporary_fields() {
+        let mut reload = PendingReload::default();
+        for _ in 0..100 {
+            reload.remember(&Setting::Model("p/one".into()), false);
+            reload.remember(&Setting::Effort("p/one".into(), Some("low".into())), false);
+            reload.remember(&Setting::Model("p/two".into()), false);
+            reload.remember(&Setting::Effort("p/two".into(), None), false);
+        }
+        assert_eq!(reload.overrides.len(), 3);
+        reload.remember(&Setting::Effort("p/one".into(), None), true);
+        reload.remember(&Setting::VoiceWake(true), false);
+        reload.remember(&Setting::VoiceWake(false), false);
+        assert_eq!(
+            reload.overrides,
+            [
+                Setting::Model("p/two".into()),
+                Setting::Effort("p/two".into(), None),
+                Setting::VoiceWake(false)
+            ]
+        );
+    }
 
     #[test]
     fn unreadable_session_formats_leave_the_selection_intact() -> Result<()> {

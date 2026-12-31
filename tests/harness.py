@@ -1136,7 +1136,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         gesture("press", "enter")
     until(lambda: focused(card), "question did not obtain focus")
     assert control("status")["waiting_for_reply"]
-    control("reload", error="busy")
+    assert control("reload")["reload_pending"]
     control("new", error="busy")
     assert focused(card)
     if isinstance(desk, Xvfb):
@@ -2236,8 +2236,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             gesture("press", "alt+v")
             mode("voice", "listening")
             wait_audio()
-            control("mic", "default", error="busy")
-            control("shortcut", "wake", "off", error="busy")
+            assert control("mic", "cyberhand_test_mic", "--temporary")["recording"] == "listening"
+            assert control("shortcut", "wake", "alt+x", "--temporary")["recording"] == "listening"
             enter("/pause")
             mode("voice", "paused")
             enter("/resume-recording")
@@ -2291,7 +2291,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             mode("text", "paused")
             desk.lib.XDestroyWindow(desk.display, receiver)
             log(voice_hit_test="pause and restore editor width")
-            control("reload", error="busy")
+            assert control("reload")["reload_pending"]
             gesture("press", "alt+s")
             mode("voice", "paused")
             gesture("press", "alt+c")

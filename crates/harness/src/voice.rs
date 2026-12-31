@@ -545,6 +545,12 @@ pub struct Listener {
     status: Status,
 }
 
+impl Listener {
+    pub(super) fn taking_input(&self) -> bool {
+        self.target.is_some()
+    }
+}
+
 impl Drop for Listener {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {

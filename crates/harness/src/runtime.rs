@@ -78,6 +78,7 @@ impl Draft {
 }
 
 pub enum Signal {
+    Activity,
     Duplex(crate::audio::duplex::State),
     Interaction(interaction::Event),
     Guidance(interaction::Guidance, Result<Message>),
@@ -86,6 +87,11 @@ pub enum Signal {
 
 pub struct Run {
     pub id: u64,
+    // These switches determine the task deadline and prompt. Unlike the
+    // ordinary effort, changing them halfway through one run would reset
+    // its budget or silently change instructions for existing children.
+    pub ultrahand: bool,
+    pub persistent: bool,
     pub live_screen: bool,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
@@ -217,9 +223,18 @@ impl Engine {
             ensure!(self.run.is_none(), "wait for the current request to finish");
             ensure!(controls.valid(), "check settings and /reload");
             ensure!(!controls.selected.is_empty(), "choose a model with /model");
-            let model = controls.selected.clone();
-            let loaded = controls.loaded.clone();
-            let user_voice_destination = controls.user_voice_destination();
+            // An existing recording was started under a particular media
+            // destination. Sending it must never redirect its bytes because
+            // a tray or IPC selection happened halfway through the take.
+            let profile = if voice {
+                controls.bound_input.clone()
+            } else {
+                None
+            }
+            .unwrap_or_else(|| controls.chosen_input());
+            let model = profile.model;
+            let loaded = profile.loaded;
+            let user_voice_destination = profile.user_voice;
             let duplex = if matches!(mode, Submission::Duplex(_)) {
                 let (speech, route) = controls.duplex().context("invalid duplex profile")?;
                 Some((speech.voice.clone(), route, controls.app.microphone.clone()))
@@ -234,11 +249,11 @@ impl Engine {
                 !live_screen || controls.supports_live_screen(),
                 "model does not support live screen sharing"
             );
-            let effort = controls.level.clone();
-            let ultrahand = controls.ultrahand();
+            let effort = profile.effort;
+            let ultrahand = profile.ultrahand;
             // Freeze both independent modes at admission. Toggling a
             // setting while a tool runs affects the next user request.
-            let persistent = controls.persistent();
+            let persistent = profile.persistent;
             let smooth = controls.app.smooth_pointer;
             let session = controls.app.pinned_session.clone();
             self.sequence += 1;
@@ -249,7 +264,11 @@ impl Engine {
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
+            let activity = proxy.clone();
             let ui = ui
+                .with_activity_listener(move || {
+                    let _ = activity.send_event(Event::Agent(id, Signal::Activity));
+                })
                 .with_harness_skill()
                 .with_browsers(self.browsers.clone())
                 .with_annotations(self.annotations.clone())
@@ -336,6 +355,8 @@ impl Engine {
                 })?;
             self.run = Some(Run {
                 id,
+                ultrahand,
+                persistent,
                 live_screen,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -634,6 +655,11 @@ impl App {
             run.control.force_stop();
         }
         self.set_voice_wake(false);
+        // A deferred reload predating the emergency stop must not turn
+        // keyword detection back on behind the user's back.
+        if let Some(pending) = &mut self.reload_later {
+            pending.remember(&crate::Setting::VoiceWake(false), false);
+        }
         self.engine.playback = None;
         self.engine.dictation = None;
         self.stop_request();
@@ -652,7 +678,7 @@ impl App {
             v.input.task = task;
             v.recorder
                 .configure(&self.controls, self.engine.sharing_desktop());
-            v.update();
+            v.refresh_state();
             // A command typed while the worker was closing can become
             // available now. Refresh its menu without submitting it.
             if v.input.command().is_some() || v.picker.line.is_some() {
@@ -759,6 +785,9 @@ impl App {
             || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
         if !self.engine.preserve_draft {
             self.input_mut().activate(false);
+            if let Some(v) = &mut self.preview {
+                v.invalidate_edit();
+            }
         }
         if let Some(v) = &mut self.preview {
             v.recall = Default::default();
@@ -811,6 +840,11 @@ impl App {
             return Ok(());
         };
         match signal {
+            Signal::Activity => {
+                // Read the latest state rather than replaying stale titles
+                // or model choices. No editor invalidation or focus change.
+                self.sync_tray();
+            }
             Signal::Duplex(state) => {
                 if run.stopping || run.duplex.is_none() {
                     return Ok(());
@@ -1007,6 +1041,7 @@ impl App {
                     }
                 }
                 if next_take {
+                    self.release_profile();
                     self.record_next_turn(events)?;
                 }
             }

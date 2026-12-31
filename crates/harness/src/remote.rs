@@ -1072,6 +1072,27 @@ impl App {
             "compaction_state":compaction
         });
         status["browser_controller"] = json!(self.engine.browsers.label());
+        let active = self
+            .engine
+            .run
+            .as_ref()
+            .and_then(|r| r.control.active_profile());
+        status["active_model"] = json!(active.as_ref().map(|p| &p.model));
+        status["active_effort"] = json!(active.as_ref().and_then(|p| p.effort.as_deref()));
+        status["active_ultrahand"] = json!(self.engine.run.as_ref().map(|r| r.ultrahand));
+        status["active_persistent"] = json!(self.engine.run.as_ref().map(|r| r.persistent));
+        status["profile_pending"] = json!(
+            self.modes_pending()
+                || active.as_ref().map_or_else(
+                    || {
+                        c.bound_input
+                            .as_ref()
+                            .is_some_and(|p| p.model != c.selected)
+                    },
+                    |p| p.model != c.selected || p.effort.as_deref() != c.effective_effort(),
+                )
+        );
+        status["reload_pending"] = json!(self.reload_later.is_some());
         status["queued_messages"] = json!(
             self.engine
                 .run
@@ -1505,17 +1526,9 @@ impl App {
                 reply["bindings"] = Value::Object(bindings);
                 return reply;
             }
-            Reload
-            | Model { .. }
-            | Effort { .. }
-            | New
-            | Resume { .. }
-            | Mic { .. }
-            | GlassCursor { .. }
-            | Shortcut { .. }
-            | VoiceWake {
-                value: Switch::On, ..
-            } if busy => {
+            // Retargeting the journal is distinct from changing a model
+            // preference. Only an idle user can redirect a conversation.
+            New | Resume { .. } if busy => {
                 return error("busy");
             }
             Mic {
@@ -1599,6 +1612,10 @@ impl App {
             }
             Reload => {
                 let result = self.change_profile(Command::Reload);
+                if result.is_ok() && self.reload_later.is_some() {
+                    self.sync_tray();
+                    return self.remote_status();
+                }
                 if result.is_err() || !self.controls.valid() {
                     self.sync_tray();
                     let mut reply = self.remote_status();
@@ -2093,7 +2110,8 @@ mod tests {
     }
 
     #[test]
-    fn busy_control_rejects_retargeting_and_keeps_user_content_private() -> Result<()> {
+    fn preparing_keeps_the_pin_but_accepts_preferences_without_leaking_private_data() -> Result<()>
+    {
         let home = tempfile::tempdir()?;
         std::fs::write(
             home.path().join("app.json"),
@@ -2101,38 +2119,15 @@ mod tests {
         )?;
         std::fs::write(
             home.path().join("models.json"),
-            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:11991/secret-path","models":[{"id":"m","efforts":["low","high"],"default_effort":"low"}]}}}"#,
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:11991/secret-path","models":[{"id":"m","efforts":["low","high"],"default_effort":"low"},{"id":"spoken","input":["text","audio"]}]}}}"#,
         )?;
         let mut app = App::default();
         app.controls.load(home.path())?;
         app.engine.preparing = true;
         for op in [
-            Operation::Reload,
             Operation::New,
             Operation::Resume { id: "id".into() },
-            Operation::Effort {
-                level: Some("high".into()),
-                temporary: false,
-            },
             Operation::Compact { focus: None },
-            Operation::Mic {
-                device: Some("default".into()),
-                temporary: true,
-            },
-            Operation::GlassCursor {
-                value: Switch::Off,
-                temporary: true,
-            },
-            Operation::VoiceWake {
-                value: Switch::On,
-                temporary: true,
-            },
-            Operation::Shortcut {
-                name: Some("wake".into()),
-                keys: vec!["off".into()],
-                interval_ms: None,
-                temporary: true,
-            },
         ] {
             assert_eq!(app.control_state(op)["error"], "busy");
         }
@@ -2161,6 +2156,36 @@ mod tests {
             "voice_wake_unconfigured"
         );
         assert_eq!(app.control_state(Operation::Tasks)["tasks"], json!([]));
+        assert_eq!(
+            app.control_state(Operation::Effort {
+                level: Some("high".into()),
+                temporary: true,
+            })["effort"],
+            "high"
+        );
+        let selected = app.control_state(Operation::Model {
+            profile: Some("p/spoken".into()),
+            temporary: true,
+        });
+        assert_eq!(selected["model"], "p/spoken");
+        assert_eq!(selected["profile_pending"], true);
+        assert_eq!(selected["voice_input"], "unavailable");
+        assert_eq!(
+            app.control_state(Operation::GlassCursor {
+                value: Switch::Off,
+                temporary: true,
+            })["glass_cursor"],
+            false
+        );
+        assert_eq!(app.control_state(Operation::Reload)["reload_pending"], true);
+        // Avoid loading the real user's settings in a unit test. Release
+        // only the captured input route and retain the temporary choice.
+        app.reload_later = None;
+        app.engine.preparing = false;
+        app.release_profile();
+        let status = app.control_state(Operation::Status);
+        assert_eq!(status["voice_input"], "native");
+        assert_eq!(status["profile_pending"], false);
         assert_eq!(
             app.control_state(Operation::Stop {
                 id: Some("id".into())

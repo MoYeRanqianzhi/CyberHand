@@ -9,7 +9,7 @@ mod store;
 mod window;
 
 use crate::{App, Command, Setting, audio, controls::Controls, tray::Event};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use page::Effect;
 pub(crate) use window::Editor;
 use winit::{event::WindowEvent, event_loop::ActiveEventLoop};
@@ -154,19 +154,9 @@ impl App {
             "已写入文件，请检查配置后刷新",
             "Saved to disk. Check settings and reload.",
         );
-        ensure!(
-            self.engine.run.is_none()
-                && !self.engine.preparing
-                && self.engine.dictation.is_none()
-                && !self.context.busy()
-                && self.user_voice.is_none()
-                && self.input().device_state() == audio::State::Off,
-            "{}",
-            tr(
-                "请先结束任务、压缩或录音再应用修改",
-                "Finish the task, compaction or recording before applying changes."
-            )
-        );
+        // The active agent owns its validated catalog snapshot. The quick
+        // picker and this page share the same admission boundary. Saving
+        // edits never mutates an in-flight request or a recording route.
         match effect {
             Effect::Save(remove) => {
                 let form = page.form.as_ref().unwrap();
@@ -214,6 +204,8 @@ impl App {
         }
         if let Some(notice) = self.controls.selection_notice() {
             page.notice = Some((notice.to_owned(), true));
+        } else if let Some(label) = self.pending_profile_label() {
+            page.notice = Some((label, false));
         }
         editor.update();
         Ok(())

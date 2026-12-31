@@ -1,6 +1,6 @@
 # Harness settings
 
-Use `~/.cyberhand` or the absolute `CYBERHAND_HOME` directory. Choose `.json` or `.jsonc` per file. Merge edits and use `/reload` when idle.
+Use `~/.cyberhand` or the absolute `CYBERHAND_HOME` directory. Choose `.json` or `.jsonc` per file. Merge edits and use `/reload`. Reload waits for active tasks, recordings, transcription and compaction to finish. Newer temporary choices survive a queued reload.
 
 ## Desktop preferences
 
@@ -70,7 +70,7 @@ Saving in the editor or pressing F5 keeps valid temporary levels across models. 
 
 ## Shared model defaults
 
-Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
+Use `/model` and `/effort` to choose a profile and reasoning level. Enter saves the choice, S keeps it until reload or exit. Compatible changes take effect before the next inference. Switching providers, incompatible input types or live streams waits for the next task. A recording keeps its original service. Persistent and Ultrahand modes apply to new tasks. Harness stores its own overrides in `app.json`, for example `{"model":"example/main","efforts":{"example/main":"high"}}`. A null level selects the model default. Shared defaults live in `config.json`. Shell defaults to enabled. Add `exec.model` to allow desktop delegation.
 
 Use `/ultrahand` to toggle proactive parallel work, or choose it in `/settings`. Run `chh ultrahand` to inspect and `chh ultrahand on --temporary` to enable for this session. The optional `app.json` boolean `ultrahand` overrides `agent.ultrahand`. It guides the lead agent when delegation is available, preserves effort and keeps the shared subagent limit.
 
