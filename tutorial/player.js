@@ -70,6 +70,9 @@ async function copy(code, btn) {
   try {
     await navigator.clipboard.writeText(value)
   } catch {
+    // A collapsed snippet must be visible for selection on file: pages.
+    const block = code.closest("details")
+    if (block) block.open = true
     const range = document.createRange()
     range.selectNodeContents(code)
     const selection = window.getSelection()
@@ -120,6 +123,7 @@ function outlineView() {
     bailian: tr("百炼与千问", "Model Studio and Qwen"),
     minimax: tr("更多模型平台", "More model providers"),
     go: tr("订阅与本地模型", "Plans and local models"),
+    files: tr("进阶配置", "Advanced settings"),
     first: tr("开始使用", "Start using CyberHand")
   }
   const nav = get("list")
@@ -155,16 +159,37 @@ function fields(ch) {
   fields.hidden = ch.fields.length === 0
   for (const [caption, value] of ch.fields) {
     const field = element("div", undefined, "field")
-    const left = element("div")
+    const snippet = value.startsWith("{") && value.includes("\n")
+    const left = element(snippet ? "details" : "div")
     const code = element("code")
     // Keep path components legible in the phone layout. A wbr gives the
     // browser a line break opportunity without adding a byte to Copy.
-    const parts = value.split(/(?<=\/)(?!\/)/)
-    for (const [i, part] of parts.entries()) {
-      if (i) code.append(element("wbr"))
-      code.append(part)
+    if (snippet) {
+      // Keep the same key, string and boolean colors as the video.
+      // Never rebuild the data with an HTML parser or alter its spacing.
+      for (const part of value.split(/("(?:[^"\\]|\\.)*"|\b(?:true|false)\b)/g)) {
+        if (part.startsWith('"')) {
+          const after = code.textContent.length + part.length
+          const isKey = value.slice(after).trimStart().startsWith(":")
+          code.append(element("span", part, isKey ? "key" : "value"))
+        } else if (part === "true" || part === "false") code.append(element("span", part, "flag"))
+        else code.append(part)
+      }
+    } else {
+      const parts = value.split(/(?<=\/)(?!\/)/)
+      for (const [i, part] of parts.entries()) {
+        if (i) code.append(element("wbr"))
+        code.append(part)
+      }
     }
-    left.append(element("span", caption), code)
+    // Keep the simple form fields immediately visible. A code example
+    // remains copyable even while its JSON is folded. File-based readers
+    // can compare several open documents in the advanced chapter.
+    if (snippet) {
+      field.classList.add("snippet")
+      const summary = element("summary", caption)
+      left.append(summary, code)
+    } else left.append(element("span", caption), code)
     const btn = button(tr("复制", "Copy"), () => copy(code, btn))
     btn.setAttribute("aria-label", tr("复制", "Copy ") + caption)
     field.append(left, btn)
@@ -179,11 +204,28 @@ function shortcuts(ch) {
   const add = (id, label) => {
     if (hasChapter(id)) jumps.append(button(label+" →", () => jump(entrance(chapters()[byId(id)]))))
   }
-  if (ch.id === "skill") add("connect", tr("已安装，去接入模型", "Installed? Connect a model"))
-  if (ch.id === "npm") add("check", tr("安装完毕，去检查版本", "Check the installation"))
-  if (ch.id === "connect") add("local", tr("用本地模型", "Use a local model"))
-  if (active >= byId("openai") && active < byId("first"))
+  if (ch.id === "skill") {
+    add("auto", tr("自己一键安装", "One-command installation"))
+    add("connect", tr("已安装，去接入模型", "Installed? Connect a model"))
+  }
+  if (ch.id === "auto") {
+    add("path", tr("已安装，去设置路径", "Set up your path"))
+    add("npm", tr("用 npm 安装", "Use npm"))
+    add("scripts", tr("先检查脚本", "Inspect the script first"))
+  }
+  if (ch.id === "scripts") add("path", tr("设置路径", "Set up your path"))
+  if (ch.id === "npm" || ch.id === "path") add("check", tr("检查安装与启动", "Check and launch"))
+  if (ch.id === "check") add("tray", tr("用鼠标操作", "Use the tray menu"))
+  if (ch.id === "tray" || ch.id === "check") add("connect", tr("接入模型", "Connect a model"))
+  if (ch.id === "connect") {
+    add("openai", tr("看完整演示", "Full walkthrough"))
+    add("local", tr("用本地模型", "Use a local model"))
+    add("files", tr("直接编辑配置文件", "Edit configuration files"))
+  }
+  if (active >= byId("openai") && active < byId("first")) {
     add("first", tr("配好了，发送第一条消息", "Ready? Send your first message"))
+    if (ch.id !== "files") add("files", tr("配置文件写法", "See file setup"))
+  }
   if (ch.id === "first") add("help", tr("遇到问题，查看排错", "Troubleshoot setup"))
 }
 function sync(t) {

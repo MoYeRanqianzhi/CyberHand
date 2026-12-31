@@ -59,13 +59,22 @@ section h1{margin:5px 0 9px;font-weight:745;font-size:clamp(26px,2.3vw,38px);lin
 .field button{color:var(--blue);border:1px solid #cadaf6;border-radius:13px;background:#f2f7ff;min-width:76px;line-height:1.6;padding:7px 11px;font-size:14px;font-weight:640}
 .field button:hover,.outline:hover,select:hover{background:#e0edff}
 .field button.ok{background:#e2f6f6;color:#076173;border-color:#addbd7}
+.field.snippet{display:block;position:relative}
+.field details{margin:0;border:0;padding:0}
+.field summary{padding:7px 0;margin-right:94px;overflow-wrap:anywhere;color:var(--blue);line-height:1.57}
+.field.snippet button{position:absolute;right:0;top:19px}
+.field.snippet code{background:#f4f8fe;border-radius:13px;padding:14px;margin-top:14px;font-weight:480}
+.field code .key,.field code .value,.field code .flag{font:inherit;display:inline;margin:0}
+.field code .key{color:#174ec3}
+.field code .value{color:#006e7c}
+.field code .flag{color:#672fb2}
 #tips{padding-left:1.35em;color:#354d71;margin:24px 0;max-width:86ch}
 #tips li{margin-bottom:.65em}
 #tips li::marker{color:#6282d1}
 .links{display:flex;gap:6px 20px;flex-wrap:wrap;font-size:14px}
 .links a{text-decoration:none;line-height:1.9}
 .links a:hover{text-decoration:underline}
-#jumps{display:flex;flex-wrap:wrap;gap:8px 12px;margin:20px 0 0}
+#jumps{display:flex;flex-wrap:wrap;gap:8px 12px;margin:0 0 21px}
 #jumps:empty{display:none}
 #jumps button{background:#e5efff;color:#134ab0;text-align:left;border-radius:12px;padding:8px 14px;font-size:14px;font-weight:620}
 #jumps button:hover{background:#d5e6ff}
@@ -104,9 +113,10 @@ footer a{font-weight:540}
  .wrap{width:94%}header{padding:11px 0;gap:6px}.logo{font-size:19px}.logo img{width:35px;margin-right:1px}
  .lang button{padding:5px 9px;font-size:13px}video{border-radius:15px}
  #credits{font-size:12px}#fields{padding:2px 14px}.field{gap:12px}.field code{font-size:14px}.field button{min-width:60px}
+ .field.snippet code{font-size:13px;padding:10px}.field summary{margin-right:71px}
  .tools{gap:6px}.tools select{font-size:12px;padding:6px 4px}.sidecap{padding:11px 13px}
 }
-@media print{.movie,aside,header .lang,.field button,#controls,#feedback,details{display:none}.layout{display:block}body{background:white}#fields{box-shadow:none}}
+@media print{.movie,aside,header .lang,.field button,#controls,#feedback,#spoken,#jumps{display:none}.layout{display:block}body{background:white}#fields{box-shadow:none}}
 /* Keep the playback bar below the picture. Pausing at a command must
    leave every subtitle and the cursor visible. The native controls stay
    available until the external ones are ready. */
@@ -201,10 +211,10 @@ footer a{font-weight:540}
  <section id="chapter">
   <div id="now"></div>
   <h1 id="caption"></h1><p id="summary"></p>
+  <div id="jumps"></div>
   <div id="fields"></div>
   <ul id="tips"></ul>
   <div id="links" class="links"></div>
-  <div id="jumps"></div>
   <details id="spoken"><summary id="words"></summary><div id="talk" class="talk"></div></details>
  </section>
 </main>
