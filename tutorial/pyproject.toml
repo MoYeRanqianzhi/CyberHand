@@ -13,5 +13,10 @@ dependencies = [
     "soundfile==0.14.0",
 ]
 
+[project.optional-dependencies]
+gpu = [
+    "glcontext==3.0.0",
+]
+
 [tool.uv]
 package = false
