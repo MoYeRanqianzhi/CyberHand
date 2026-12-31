@@ -1360,7 +1360,7 @@ impl App {
                     || self.selecting
                     || self.encoding_snip
                     || self.pasting.is_some()
-                    || input.task != Task::Idle
+                    || !matches!(input.task, Task::Idle | Task::Stopped)
                     || input.device_state() != audio::State::Off
                     || self.pending_question()
                 {
@@ -1374,7 +1374,11 @@ impl App {
                 {
                     Ok(error("draft_pending"))
                 } else {
-                    self.execute(events, Command::Quit)
+                    // A stopped task has released its journal. There is
+                    // nothing to discard after the draft checks above.
+                    // Do not open a confirmation window for a headless
+                    // client or require it to resume just to exit.
+                    self.execute(events, Command::ConfirmExit)
                         .map(|_| json!({"status":"ok","quitting":true}))
                 }
             }
