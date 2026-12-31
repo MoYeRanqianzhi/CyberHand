@@ -27,8 +27,9 @@ def pack(folder):
     hits = json.loads((folder / "hits.json").read_text(encoding="utf-8"))
     # Reuse the same field layout across providers. Keep all hot zones
     # in a single file, still indexed by the exact hit-test action name.
-    catalog = {"geometry": {}, "frames": {}, "shapes": DIMS}
-    keys = list(hits) + list(raw["prompts"])
+    cards = json.loads((folder / "cards.json").read_text(encoding="utf-8"))
+    catalog = {"geometry": {}, "frames": {}, "shapes": dict(DIMS, **cards)}
+    keys = list(hits) + list(raw["prompts"]) + list(cards)
     for name in keys:
         if name in hits:
             key = json.dumps(hits[name], sort_keys=True).encode()
@@ -37,7 +38,7 @@ def pack(folder):
 
     @lru_cache(6)
     def read(name):
-        w, h = DIMS["page" if name in hits else "line"]
+        w, h = cards.get(name, DIMS["page" if name in hits else "line"])
         return np.fromfile(folder / (name + ".rgba"), np.uint8).reshape(h, w, 4)
 
     def emit(name):
@@ -46,7 +47,9 @@ def pack(folder):
         # Compress only against the closest semantic state of the form.
         # The first language shares its paint with the other, including
         # every antialiased edge of the glass. The longest chain is three.
-        if page:
+        if name in cards:
+            parent = ""
+        elif page:
             stage = key.split("-")[-1]
             common = {"empty":"deployed", "protocol":"blank", "address":"channel",
                       "name":"blank", "missing":"channel", "image":"deployed", "variable":"channel"}.get(stage, stage)
@@ -68,7 +71,7 @@ def pack(folder):
             restored = restored ^ read(parent)
         if not np.array_equal(image, restored):
             raise RuntimeError(name)
-        ref = "page" if page else "line"
+        ref = name if name in cards else ("page" if page else "line")
         g = sha256(json.dumps(hits[name], sort_keys=True).encode()).hexdigest()[:10] if page else ""
         return name, dict(parent=parent, kind=ref, sha256=digest, map=g)
 

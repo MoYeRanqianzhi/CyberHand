@@ -55,7 +55,7 @@ STEPS = {
                 ("Region and workspace", "API key management", "Create key")),
     "qwen": ("platform.qianwenai.com", ("北京地域", "密钥管理", "Token Plan 专属密钥"),
              ("Beijing region", "Key management", "Token Plan key")),
-    "qwencloud": ("qwencloud.com", ("订阅账户", "Token Plan", "套餐密钥"),
+    "qwencloud": ("home.qwencloud.com/api-keys", ("订阅账户", "Token Plan", "套餐密钥"),
                   ("Subscription account", "Token Plan", "Plan key")),
     "token": ("bailian.console.aliyun.com", ("Token Plan", "个人套餐或团队席位", "套餐专属密钥"),
               ("Token Plan", "Personal plan or team seat", "Plan key")),

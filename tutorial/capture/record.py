@@ -20,7 +20,8 @@ BUILD = ROOT / ".build"
 OUT = BUILD / "native"
 PRODUCT = BUILD / "product"
 REV = "33b01465f3841929320187ddcab5b898e3cc2f79"
-HOOKS = {"catalog.rs": "providers.rs", "plates.rs": "render/tests.rs", "pointer.rs": "pointer.rs"}
+HOOKS = {"catalog.rs": "providers.rs", "plates.rs": "render/tests.rs", "pointer.rs": "pointer.rs",
+         "reply.rs": "delivery.rs"}
 
 
 def export():
@@ -42,14 +43,12 @@ def export():
 def inputs(cases):
     for lang in ("zh", "en"):
         (OUT / lang).mkdir(exist_ok=True, parents=True)
-    drafts = {
-        "zh/welcome": "", "en/welcome": "",
-        "zh/settings": "/providers", "en/settings": "/providers",
-        "zh/hello": "只回复：已连接。", "en/hello": "Reply only with Connected.",
-        "zh/learn": "用内置 Skill 教我添加附件。", "en/learn": "Teach me to add a file using your skill.",
-        "zh/pick": "/model", "en/pick": "/model",
-    }
-    (OUT / "list.json").write_text(json.dumps({"cases": cases, "prompts": drafts},
+    drafts = json.loads((ROOT / "lessons" / "prompts.json").read_text(encoding="utf-8"))
+    replies = ROOT / "assets" / "replies.json"
+    cards = json.loads(replies.read_text(encoding="utf-8")) if replies.is_file() else {}
+    for language, item in cards.items():
+        assert item["prompt"] == drafts[language + "/hello"]
+    (OUT / "list.json").write_text(json.dumps({"cases": cases, "prompts": drafts, "cards": cards},
                                    ensure_ascii=False, indent=2), encoding="utf-8")
     with Image.open(ROOT / "assets" / "desk.webp") as still:
         desktop = still.convert("RGBA")

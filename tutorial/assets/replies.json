@@ -1,0 +1,28 @@
+{
+  "zh": {
+    "prompt": "单独调用 show，正文写“已连接”。",
+    "model": "qwen3:4b",
+    "card": {
+      "title": "",
+      "text": "已连接",
+      "image": null,
+      "files": [],
+      "table": [],
+      "options": [],
+      "wait_for_reply": false
+    }
+  },
+  "en": {
+    "prompt": "Call show alone with the text Connected.",
+    "model": "qwen3:4b",
+    "card": {
+      "title": "",
+      "text": "Connected",
+      "image": null,
+      "files": [],
+      "table": [],
+      "options": [],
+      "wait_for_reply": false
+    }
+  }
+}

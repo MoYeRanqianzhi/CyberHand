@@ -49,6 +49,12 @@
       "parent": "en/studio-deployed",
       "sha256": "5b20fbf512d1008394617b912550c1586c5818dac140522575bddd2611191802"
     },
+    "en/claude-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "en/studio-menu",
+      "sha256": "661332dee0f249832469cc3649545d082a4974940b0c62c6be0bf2b6756e30e4"
+    },
     "en/cloud-active": {
       "kind": "page",
       "map": "1671195952",
@@ -227,7 +233,7 @@
       "kind": "line",
       "map": "",
       "parent": "en/welcome",
-      "sha256": "d5604fbafcc26cc8f5294b940e5ec30ccebb4dc8a0dfef2c21526b7f88ca5fbe"
+      "sha256": "17a153dc0d890a457d13e2a05850cd85e5ca84e1ab5a5b47bc3a4909d3332f46"
     },
     "en/kimi-active": {
       "kind": "page",
@@ -469,6 +475,12 @@
       "parent": "en/studio-deployed",
       "sha256": "082195188aa51225ac6a2efed2de14aea8e670c85f7c79b35285993df06fbf92"
     },
+    "en/reply": {
+      "kind": "en/reply",
+      "map": "",
+      "parent": "",
+      "sha256": "83b608eab071bd664c4d6ef3635303e8a4b3a0ce808f6489e18fc6e449d0dd19"
+    },
     "en/settings": {
       "kind": "line",
       "map": "",
@@ -624,6 +636,12 @@
       "map": "09d53a5044",
       "parent": "zh/studio-deployed",
       "sha256": "29a033a348d1f1239c44bf9f0cc3e566bd17c47dee21ee4e04204bfe3086e737"
+    },
+    "zh/claude-menu": {
+      "kind": "page",
+      "map": "b37b817308",
+      "parent": "zh/studio-menu",
+      "sha256": "a277bae19bc031d1b7b095a935ea74d46e3c01d6c822925c17ac47b0cbcfad2c"
     },
     "zh/cloud-active": {
       "kind": "page",
@@ -803,7 +821,7 @@
       "kind": "line",
       "map": "",
       "parent": "zh/welcome",
-      "sha256": "f385042c3c57d9ee8389ec02e063c1a699337f2358ef8730c977f74e5532b7de"
+      "sha256": "5e3eb72c85650ec0521291e9a44b8799f643ead9bfc331a1d04a620d038d83c6"
     },
     "zh/kimi-active": {
       "kind": "page",
@@ -1044,6 +1062,12 @@
       "map": "7dbd37657f",
       "parent": "zh/studio-deployed",
       "sha256": "6fdb2d3aff0fd05ba86f1467ba42605e0db118216ff6d85a1131dbadd8bfea0c"
+    },
+    "zh/reply": {
+      "kind": "zh/reply",
+      "map": "",
+      "parent": "",
+      "sha256": "6dd69057021a15b21109d09ba508c149acec768495cab521fb76d51bbbddf52c"
     },
     "zh/settings": {
       "kind": "line",
@@ -6862,9 +6886,9 @@
       "auth": "key",
       "base": "https://api.xiaomimimo.com/v1",
       "docs": [
-        "https://mimo.mi.com/",
-        "https://github.com/XiaomiMiMo/MiMo-Code",
-        "https://mimo.mi.com/platform/docs"
+        "https://mimo.mi.com/docs/en-US/quick-start/summary/first-api-call",
+        "https://mimo.mi.com/docs/en-US/quick-start/faq/api-integration",
+        "https://mimo.mi.com/docs/en-US/quick-start/summary/model"
       ],
       "en": "Xiaomi MiMo",
       "id": "mimo",
@@ -6901,6 +6925,10 @@
     }
   ],
   "shapes": {
+    "en/reply": [
+      2280,
+      550
+    ],
     "line": [
       3120,
       640
@@ -6908,6 +6936,10 @@
     "page": [
       3180,
       2172
+    ],
+    "zh/reply": [
+      2280,
+      550
     ]
   }
 }

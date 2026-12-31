@@ -221,7 +221,13 @@ def show(c,s,route,op):
                 ("渠道 ID    " if z else "Provider ID    ")+route)
         rect=(678.,154.,1155.,542.)
         view=track((636.,240.,1.14),(653.,237.,1.67),step(.03,d*.43,t))
-        cam=Camera(c,key(s,route,"channel"),view,rect)
+        # For Claude the spoken instruction names the third option.
+        # Keep the actual menu visible until the pen reaches it.
+        pick=route=="claude" and t<d*.545
+        if pick:
+            cam=Camera(c,key(s,route,"menu"),track(DEFAULT,MENU,step(.12,d*.25,t)),rect)
+        else:
+            cam=Camera(c,key(s,route,"channel"),view,rect)
         # Real rendering remains legible above the enlarged copy string.
         strip=panel(c,s,(677.,726.,1156.,176.),32)
         label(c,"服务地址" if z else "Base URL",724,782,26,584,DIM)
@@ -235,7 +241,9 @@ def show(c,s,route,op):
             length=width(token,38,617)*scale
         else:
             left,length=724.,tw
-        if t<d*.51:
+        if pick:
+            cam.tap("Pick(2)",t,d*.545-.12,.26,origin=cam.point(876,146))
+        elif route!="claude" and t<d*.51:
             cam.circle("api",t,d*.20,.75,178,variant=2,opacity=1-step(d*.41,d*.51,t))
         guide(c,"line",(left,870.,length,5),t,d*.64,.8,s.seed%5,size=5.6)
     elif op=="deployed":
@@ -277,7 +285,22 @@ def show(c,s,route,op):
             "qwen":("用浮窗交互提问","Use the plan interactively."),
         }.get(route,("工具调用保持开启","Leave tool calling on."))
         section(c,s,name,"设为主模型" if z else "Use model",route+"/"+model,more[0 if z else 1])
-        save_use(c,s,route,IDENTITY)
+        if route in ("deepseek","minimax","mimo"):
+            # Keep the switch visible during the first clause. Move to
+            # Save only after the audience has seen its enabled state.
+            from dataclasses import replace
+            lead=d*.375
+            if t<lead:
+                cam=page("deployed",track(IDENTITY,CAPS,step(-.11,.69,t)))
+                if route=="mimo":
+                    x,y,w,h=cam.coords((283.,254.,260.,146.))
+                    guide(c,"ring",(x,y,w,h),t,.72,.97,1,size=5.4)
+                else:
+                    cam.circle("tools",t,.79,.82,variant=2)
+            else:
+                save_use(c,replace(s,sec=t-lead,frames=round((d-lead)*s.fps)),route,CAPS)
+        else:
+            save_use(c,s,route,IDENTITY)
     else:
         raise KeyError((route,op))
 

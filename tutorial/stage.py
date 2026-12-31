@@ -184,10 +184,13 @@ def editor(c,scene,frame,rect=(417,347,1430,294),alpha=1.):
     c.drawImageRect(image,R(*rect),SAMPLE,paint(PAPER,alpha))
 
 
-def exposed(c, scene):
-    """Place the credit on the opening/closing image and in the liner notes."""
-    label(c, ("曼波  ·  AI 合成配音" if scene.zh else "Manbo  ·  AI-generated narration"),
-          95, 898, 24, 540, DIM)
+def exposed(c, scene, closing):
+    """Keep the AI credit clear of the small glass cursors on the last print."""
+    words = "曼波  ·  AI 合成配音" if scene.zh else "Manbo  ·  AI-generated narration"
+    y = 779 if closing else 898
+    if closing:
+        box(c, 78, y-36, width(words,24,540)+39, 55, 27, PAPER, .84)
+    label(c, words, 97, y, 24, 540, DIM)
 
 
 def hero(c,scene,closing=False):
@@ -225,4 +228,4 @@ def hero(c,scene,closing=False):
               98,641,48,535,DIM,a,cap=826)
         guide(c,"check",(615 if z else 861,411,122,105),t,.91,.75,0,size=11,cursor=2.1)
     c.restore()
-    exposed(c,scene)
+    exposed(c,scene,closing)

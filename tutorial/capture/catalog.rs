@@ -34,7 +34,9 @@ pub(crate) fn course_catalog(
                     pix: &mut pixels, fonts: &mut fonts, maximized: false, scale, clip: [0., h],
                 };
                 let geo = layout::paint(&mut painter, p, w, h, false);
-                if full || matches!(key, "channel" | "deployed" | "added" | "active") {
+                if full || (id == "claude" && key == "menu")
+                    || matches!(key, "channel" | "deployed" | "added" | "active")
+                {
                     let mut regions = serde_json::Map::new();
                     for hit in &geo.hits {
                         let r = hit.rect;

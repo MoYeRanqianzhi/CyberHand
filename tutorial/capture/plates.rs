@@ -56,6 +56,26 @@ fn course_plates() -> Result<()> {
         renderer.update_text(&line);
         std::fs::write(root.join(format!("{name}.rgba")), &*target.draw(&renderer, &frame)?)?;
     }
+    // A presentation has dynamic height and its own layout. Read it back
+    // at the same scale as the input, retaining transparent edge pixels.
+    let mut sizes = serde_json::Map::new();
+    for (lang, data) in shots["cards"].as_object().unwrap() {
+        let (line, frame) = crate::delivery::course_document(&data["card"], lang == "zh", factor)?;
+        let (w, h) = (line.width, line.height);
+        let paper = std::fs::read(root.join("paper.bgra"))?;
+        ensure!(w <= 3180 && h <= 2172);
+        let mut crop = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let pos = 4 * (((2172 - h) / 2 + y) * 3180 + (3180 - w) / 2) as usize;
+            crop.extend_from_slice(&paper[pos..pos + (w * 4) as usize]);
+        }
+        let bg = Backdrop::blur(&crop, w, h, factor);
+        let mut output = offscreen::Offscreen::new(&gpu.device, w, h, format);
+        let renderer = Renderer::new(gpu.clone(), &line, &bg, &frame)?;
+        std::fs::write(root.join(format!("{lang}/reply.rgba")), &*output.draw(&renderer, &frame)?)?;
+        sizes.insert(format!("{lang}/reply"), serde_json::json!([w,h]));
+    }
+    std::fs::write(root.join("cards.json"), serde_json::to_vec_pretty(&sizes)?)?;
     crate::pointer::course_pointer(&root)?;
     Ok(())
 }

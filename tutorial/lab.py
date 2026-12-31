@@ -225,18 +225,19 @@ def finish(c,s,op):
         c.drawImageRect(response,rect,SAMPLE,paint(PAPER,p))
         label(c,"工具调用成功" if z else "The tool call worked",965.,862.,42,626,TEAL,
               step(1.31,2.12,t),align=.5)
-        guide(c,"check",(796 if z else 693,818,48,41),t,1.75,.77,size=6.2)
+        guide(c,"check",(778 if z else 693,818,48,41),t,1.75,.77,size=6.2)
     elif op=="cli":
         command(c,s,"列出模型" if z else "List your models",[("ch models","studio/"+LOCAL_ID)],
-                "模型目录    /    浮窗的主模型单独保存" if z else
-                "Model catalog    /    The floating window keeps its own selection",
-                copy="CLI    /    models")
+                "从返回的 JSON 里，找到 models 下的完整名称" if z else
+                "In the JSON result, look for the full name under models.",
+                copy="取自返回的模型列表" if z else "Excerpt from the model list")
     elif op=="choose":
-        src='ch agent --model studio/'+LOCAL_ID+(' "Reply with OK."' if not z else ' "OK"')
-        command(c,s,"命令行选择模型" if z else "Select a model in the terminal",[(src,"")],
+        from notes import agent_call
+        src=agent_call()
+        command(c,s,"命令行选择模型" if z else "Select a model in the terminal",[(src,"OK")],
                 "渠道 ID / 模型 ID    ·    把示例换成你自己的模型" if z else
                 "Provider ID / Model ID    ·    Replace the example with your own model",
-                emphasis=(0,"studio/"+LOCAL_ID),copy="CLI")
+                emphasis=(0,"studio/"+LOCAL_ID),copy="返回的 message 字段" if z else "The message field")
     elif op=="auth":
         spread(c,s,"检查密钥和权限" if z else "Check the key and access",[
             ("401","密钥是否正确，环境变量是否覆盖了密钥" if z else "Check the key and environment variable"),

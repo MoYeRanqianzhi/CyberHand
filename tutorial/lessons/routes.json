@@ -168,9 +168,9 @@
     "model": "mimo-v2.6-pro",
     "auth": "key",
     "docs": [
-      "https://mimo.mi.com/",
-      "https://github.com/XiaomiMiMo/MiMo-Code",
-      "https://mimo.mi.com/platform/docs"
+      "https://mimo.mi.com/docs/en-US/quick-start/summary/first-api-call",
+      "https://mimo.mi.com/docs/en-US/quick-start/faq/api-integration",
+      "https://mimo.mi.com/docs/en-US/quick-start/summary/model"
     ],
     "en": "Xiaomi MiMo"
   },

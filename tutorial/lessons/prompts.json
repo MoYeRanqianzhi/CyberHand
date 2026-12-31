@@ -1,0 +1,12 @@
+{
+  "zh/welcome": "",
+  "en/welcome": "",
+  "zh/settings": "/providers",
+  "en/settings": "/providers",
+  "zh/hello": "单独调用 show，正文写“已连接”。",
+  "en/hello": "Call show alone with the text Connected.",
+  "zh/learn": "用内置 Skill 教我添加附件。",
+  "en/learn": "Teach me to add a file using your skill.",
+  "zh/pick": "/model",
+  "en/pick": "/model"
+}

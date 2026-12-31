@@ -160,7 +160,10 @@ def command(c,s,title,rows,note="",*,enter=True,emphasis=None,copy=None,delay=.6
         label(c,"›",x+66,y1+1,62,580,BLUE)
         mono(c,src,xx,y1,p,fraction=f,caret=enter and start-.26<t<start+span+.27)
         if out:
-            alpha=step(start+span+.17,start+span+.51,t) if enter else 1.
+            # On the final CLI example the narration first explains the
+            # model argument, then directs the viewer to the reply field.
+            shown = max(start+span+.17, s.duration*.64) if emphasis else start+span+.17
+            alpha=step(shown,shown+.34,t) if enter else 1.
             mono(c,out,xx,y1+80,38,w-245,TEAL,alpha)
         if emphasis and emphasis[0]==i:
             _,word=emphasis
