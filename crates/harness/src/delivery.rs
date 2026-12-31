@@ -23,6 +23,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+#[cfg(all(test, windows))]
 use tokio::sync::oneshot;
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
@@ -35,7 +36,7 @@ use winit::{
 mod stack;
 pub(crate) use stack::Stack;
 
-type ReplyChannel = oneshot::Sender<Result<Answer>>;
+type ReplyChannel = cyberhand::agent::interaction::PresentationReply;
 type Label = (Buffer, f32, f32);
 
 /// Shape once. Scrolling reuses glyphs and clips the body independently
@@ -2306,7 +2307,7 @@ mod tests {
                     card: Some(card),
                     speech: None,
                     wait_for_reply: true,
-                    reply,
+                    reply: reply.into(),
                     history: None,
                 },
             )?;
@@ -2564,7 +2565,7 @@ mod tests {
                         card: paired.then(|| report(0, 0)),
                         speech: Some("Result".into()),
                         wait_for_reply: false,
-                        reply,
+                        reply: reply.into(),
                         history: None,
                     },
                 )?;

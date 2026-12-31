@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -147,13 +150,48 @@ struct Speech {
     wait_for_reply: bool,
 }
 
+/// Capture which editor messages preceded a reply at send time. The
+/// agent may still be writing a playback receipt or waiting on another
+/// workflow when the user immediately submits a later correction.
+pub struct PresentationReply {
+    sender: oneshot::Sender<Result<Answer>>,
+    boundary: Option<(Weak<Shared>, Arc<AtomicU64>)>,
+}
+
+impl PresentationReply {
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    pub fn send(self, answer: Result<Answer>) -> Result<(), Result<Answer>> {
+        if let Some((owner, boundary)) = self.boundary
+            && let Some(shared) = owner.upgrade()
+        {
+            let inbox = shared.inbox.lock().unwrap();
+            boundary.store(inbox.serial, Ordering::Release);
+        }
+        self.sender.send(answer)
+    }
+}
+
+// Hosts can construct stand-alone presentations for local previews.
+// Without a running interaction there is no guidance queue to order.
+impl From<oneshot::Sender<Result<Answer>>> for PresentationReply {
+    fn from(sender: oneshot::Sender<Result<Answer>>) -> Self {
+        Self {
+            sender,
+            boundary: None,
+        }
+    }
+}
+
 /// A one-shot reply is also the delivery acknowledgement for a notification.
 /// A question may be answered by voice regardless of how it was presented.
 pub struct Presentation {
     pub card: Option<Card>,
     pub speech: Option<String>,
     pub wait_for_reply: bool,
-    pub reply: oneshot::Sender<Result<Answer>>,
+    pub reply: PresentationReply,
     /// The desktop can report a displayed card and its actual narration
     /// before replying. Other hosts may simply ignore this channel.
     pub history: Option<mpsc::Sender<PresentationUpdate>>,
@@ -254,6 +292,9 @@ struct Inbox {
     pending: BTreeMap<u64, Option<Message>>,
     serial: u64,
     loading: usize,
+    // Messages already moved into a question's result still await the
+    // same next inference. Keep them counted in the editor and IPC.
+    staged: usize,
     pending_bytes: usize,
     compact: Option<Compaction>,
     closed: bool,
@@ -275,7 +316,37 @@ impl Inbox {
         Ok(())
     }
 
+    /// Consume only the prefix submitted before a particular answer.
+    /// A late file must keep its place, but no later reservation can
+    /// delay the answer. On cancellation preserve only accepted input.
+    /// The bytes stay charged until the next inference boundary because
+    /// the question's exchange still owns the corresponding media.
+    fn before(&mut self, cutoff: u64, wait: bool) -> Option<Vec<Message>> {
+        if wait
+            && self.loading != 0
+            && self
+                .pending
+                .range(..=cutoff)
+                .any(|(_, item)| item.is_none())
+        {
+            return None;
+        }
+        let accepted = self
+            .pending
+            .range(..=cutoff)
+            .filter_map(|(&id, item)| item.as_ref().map(|_| id))
+            .collect::<Vec<_>>();
+        self.staged += accepted.len();
+        Some(
+            accepted
+                .into_iter()
+                .map(|id| self.pending.remove(&id).unwrap().unwrap())
+                .collect(),
+        )
+    }
+
     fn drain(&mut self) -> Vec<Message> {
+        self.staged = 0;
         self.pending_bytes = 0;
         self.loading = 0;
         std::mem::take(&mut self.pending)
@@ -351,6 +422,7 @@ struct Question {
     // question is still being answered.
     _foreground: super::desktop::Handover,
     _activity: crate::activity::QuestionStatus,
+    cutoff: Arc<AtomicU64>,
     ids: Vec<String>,
     options: Vec<String>,
 }
@@ -361,6 +433,9 @@ struct Question {
 struct PendingPresentation {
     question: Option<Question>,
     reply: oneshot::Receiver<Result<Answer>>,
+    // A script can suspend this call while an earlier attachment loads.
+    // Keep the accepted answer on its owner across polls and cancellation.
+    received: Option<Result<Answer>>,
     history: mpsc::Receiver<PresentationUpdate>,
     recording: Option<Box<dyn FnOnce(bool) -> Presented + Send>>,
 }
@@ -561,7 +636,7 @@ impl Control {
     /// A snapshot never consumes an update or reveals its contents.
     pub fn queued_messages(&self) -> usize {
         let inbox = self.0.inbox.lock().unwrap();
-        inbox.pending.len() - inbox.loading
+        inbox.pending.len() - inbox.loading + inbox.staged
     }
 
     /// Reserve a position before reading a file or finalizing audio off
@@ -910,15 +985,15 @@ impl Interaction {
         Ok(rx)
     }
 
-    pub(super) fn stop(&mut self) -> Vec<Message> {
+    pub(super) fn stop(&mut self) {
         // A physical stop can reach the agent without going through Control.
         self.shared.stopped.send_replace(true);
-        let pending = self.close();
         if let Some(pending) = &mut self.presentation {
             pending.reply.close();
         }
         let _ = (self.post)(Event::Stopped);
-        pending
+        // stopped already closes admission. Let the host save an answer
+        // and its preceding corrections before draining later messages.
     }
 
     pub(super) fn close(&self) -> Vec<Message> {
@@ -953,9 +1028,29 @@ impl Interaction {
         loop {
             {
                 let inbox = self.shared.inbox.lock().unwrap();
-                if inbox.pending.len() > inbox.loading {
+                // Even a wait later in the same batch must yield to
+                // guidance that has moved into a preceding answer.
+                if inbox.staged != 0 || inbox.pending.len() > inbox.loading {
                     return;
                 }
+            }
+            self.shared.ready.notified().await;
+        }
+    }
+
+    async fn before_answer(&self) -> Vec<Message> {
+        let pending = self.presentation.as_ref().expect("pending presentation");
+        let Some(question) = &pending.question else {
+            return vec![];
+        };
+        if !matches!(pending.received.as_ref(), Some(Ok(answer)) if !matches!(answer, Answer::Cancelled))
+        {
+            return vec![];
+        }
+        let cutoff = question.cutoff.load(Ordering::Acquire);
+        loop {
+            if let Some(batch) = self.shared.inbox.lock().unwrap().before(cutoff, true) {
+                return batch;
             }
             self.shared.ready.notified().await;
         }
@@ -1039,7 +1134,53 @@ impl Card {
     }
 }
 
+/// A provider requires every tool result before the next user message.
+/// When someone steers and then replies, keep both inputs in a single
+/// chronological suffix of the same native exchange. Only a file forces
+/// us to keep a separate first-delivery copy. Shared parts remain cheap.
+#[derive(Default)]
+pub(super) struct Replies {
+    pub replay: Vec<Arc<Part>>,
+    pub first: Vec<Arc<Part>>,
+    pub ordered_calls: Vec<String>,
+}
+
+impl Replies {
+    pub fn is_empty(&self) -> bool {
+        self.replay.is_empty()
+    }
+
+    fn append(&mut self, text: String, input: Vec<Arc<Part>>, first: Vec<Arc<Part>>) {
+        let start = self.replay.len();
+        self.replay.push(Arc::new(Part::Text { text }));
+        self.replay.extend(input);
+        if !first.is_empty() {
+            if self.first.is_empty() {
+                self.first.extend_from_slice(&self.replay[..start]);
+            }
+            self.first.extend(first);
+        } else if !self.first.is_empty() {
+            self.first.extend_from_slice(&self.replay[start..]);
+        }
+    }
+}
+
+pub(super) fn reply_label(calls: &[String], text: &str) -> String {
+    // Multiple questions can share a tool batch. Link the answer to its
+    // original tool calls even when text and recordings alternate.
+    format!("User answer to {}: {text}", calls.join(" and "))
+}
+
 impl Host {
+    fn before_reply(&mut self, earlier: Vec<Message>) -> Result<()> {
+        for message in earlier {
+            let record = self.log_guidance(message, true)?;
+            self.answers
+                .append(record.text, record.input, record.immediate);
+        }
+        Ok(())
+    }
+
     /// Closing the receiver rejects late answers. Read a delivered one
     /// without waiting for the microphone or resuming model inference.
     pub(super) fn interrupted_presentation(&mut self) -> Result<()> {
@@ -1069,8 +1210,19 @@ impl Host {
                 sharing.send_replace(true);
             }
             if let Some(question) = pending.question
-                && let Ok(Ok(answer)) = pending.reply.try_recv()
+                && let Some(Ok(answer)) = pending.received.or_else(|| pending.reply.try_recv().ok())
             {
+                let earlier = self
+                    .interaction
+                    .as_ref()
+                    .unwrap()
+                    .shared
+                    .inbox
+                    .lock()
+                    .unwrap()
+                    .before(question.cutoff.load(Ordering::Acquire), false)
+                    .expect("nonblocking drain");
+                self.before_reply(earlier)?;
                 self.answer(&question, answer)?;
             }
         }
@@ -1110,6 +1262,16 @@ impl Host {
             _ => bail!("invalid presentation reply"),
         };
         let mut details = json!({"calls":question.ids});
+        if !self.answers.is_empty() {
+            // The script itself still receives its exact answer. The
+            // model gets it once, after the earlier user guidance.
+            details["ordered"] = json!(true);
+            self.answers
+                .ordered_calls
+                .extend(question.ids.iter().cloned());
+            self.answers
+                .append(reply_label(&question.ids, &text), vec![], vec![]);
+        }
         let mut output = json!({"status":"answered","answer":text});
         if let Some(index) = choice {
             details["choice"] = json!(index);
@@ -1138,7 +1300,7 @@ impl Host {
             &part,
         )?;
         self.pending_voice = true;
-        voice::answer(&mut self.answers, &label, Arc::new(part));
+        self.answers.append(label, vec![Arc::new(part)], vec![]);
         Ok(())
     }
 
@@ -1155,7 +1317,17 @@ impl Host {
     }
 
     pub(super) fn guidance_record(&mut self, message: Message) -> Result<Record> {
+        self.log_guidance(message, false)
+    }
+
+    fn log_guidance(&mut self, message: Message, in_batch: bool) -> Result<Record> {
         let text = message.describe(true)?;
+        let mut details = json!({"voice":message.voice});
+        if in_batch {
+            // A cut may only keep or drop the enclosing intent as a whole.
+            // Ordinary post-turn guidance remains a separate boundary.
+            details["in_batch"] = json!(true);
+        }
         self.unconfirmed += super::attachments(message.content.iter(), message.voice);
         let id = self.log.next_id();
         if message.voice {
@@ -1163,13 +1335,7 @@ impl Host {
             // Its optional attachments still expire after one view.
             let mut parts = message.content.into_iter();
             let audio = Arc::new(parts.next().expect("validated voice message"));
-            voice::record(
-                &mut self.log,
-                "guidance",
-                &text,
-                json!({"voice":true}),
-                &audio,
-            )?;
+            voice::record(&mut self.log, "guidance", &text, details, &audio)?;
             self.pending_voice = true;
             let mut record = voice::instruction(id, voice::GUIDANCE, audio);
             if parts.len() != 0 {
@@ -1186,8 +1352,7 @@ impl Host {
             }
             return Ok(record);
         }
-        self.log
-            .record_event("guidance", &text, json!({"voice":false}))?;
+        self.log.record_event("guidance", &text, details)?;
         let mut record = Record::new(id, format!("User guidance: {text}"));
         if message
             .content
@@ -1266,13 +1431,20 @@ impl Host {
             Some(Question {
                 _foreground: foreground,
                 _activity: activity,
+                cutoff: Arc::default(),
                 ids: calls.iter().map(|call| call.id.clone()).collect(),
                 options,
             })
         } else {
             None
         };
-        let (reply, rx) = oneshot::channel();
+        let (sender, rx) = oneshot::channel();
+        let reply = PresentationReply {
+            sender,
+            boundary: question
+                .as_ref()
+                .map(|q| (Arc::downgrade(&ui.shared), q.cutoff.clone())),
+        };
         // One card, one recording snapshot and one playback completion.
         // The window thread can enqueue all three without blocking.
         let (history, receipts) = mpsc::channel(3);
@@ -1291,6 +1463,7 @@ impl Host {
         ui.presentation = Some(PendingPresentation {
             question,
             reply: rx,
+            received: None,
             history: receipts,
             recording: None,
         });
@@ -1309,17 +1482,18 @@ impl Host {
             self.post_presentation(calls).await?;
         }
         let ui = self.interaction.as_mut().expect("interactive presentation");
-        let answer = ui
-            .presentation
-            .as_mut()
-            .unwrap()
-            .receive(&mut self.log)
-            .await;
+        let pending = ui.presentation.as_mut().expect("pending presentation");
+        if pending.received.is_none() {
+            pending.received = Some(pending.receive(&mut self.log).await);
+        }
+        let earlier = ui.before_answer().await;
         let pending = ui.presentation.take().expect("pending presentation");
+        let answer = pending.received.expect("received answer");
         let result = if let Some(question) = pending.question {
             if let Some(sharing) = &ui.live_screen {
                 sharing.send_replace(true);
             }
+            self.before_reply(earlier)?;
             self.answer(&question, answer?)?
         } else {
             match answer? {

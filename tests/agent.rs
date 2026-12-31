@@ -2696,6 +2696,107 @@ async fn user_voice_is_a_single_chronological_reference_outside_the_journal() ->
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn guidance_and_replies_follow_submit_order_on_every_protocol() -> Result<()> {
+    use cyberhand::agent::{
+        Message, Part,
+        interaction::{Answer, Event, Interaction},
+    };
+    let plain = |text: &str| Message {
+        voice: false,
+        content: vec![Part::Text { text: text.into() }],
+    };
+    for profile in ["local/main", "local/response", "local/messages"] {
+        let peer = Peer::new().await?;
+        peer.configure(json!({"model":profile}))?;
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (control, ui) = Interaction::new(false, move |event| {
+            tx.send(event).map_err(|_| anyhow::anyhow!("closed"))
+        });
+        let run = peer.harness_request(ui)?;
+        let ordered = |content: &str, first: bool| {
+            let mut previous = 0;
+            for mark in [
+                "first-note-703",
+                "first-file-943",
+                "second-note-308",
+                "answer-716",
+                "third-note-536",
+            ] {
+                if mark == "first-file-943" && !first {
+                    assert!(!content.contains(mark), "{profile} retained a file body");
+                    continue;
+                }
+                assert_eq!(content.matches(mark).count(), 1, "{profile} {mark}");
+                let at = content.find(mark).unwrap();
+                assert!(at > previous, "{profile} out of order at {mark}");
+                previous = at;
+            }
+        };
+        let editor = async {
+            let Some(Event::Ready { accept, .. }) = events.recv().await else {
+                anyhow::bail!("missing admission")
+            };
+            accept.send(Ok(())).unwrap();
+            peer.request()
+                .await?
+                .calls(&[(
+                    "show",
+                    json!({"title":"Which draft?","wait_for_reply":true}),
+                )])
+                .await?;
+            let Some(Event::Present(display)) = events.recv().await else {
+                anyhow::bail!("missing question")
+            };
+            // The attachment starts before the answer but loads last.
+            // Submit one more message before the agent polls the answer
+            // so a receive-time snapshot would put it on the wrong side.
+            let delayed = control.prepare_guidance()?;
+            control.steer(plain("second-note-308"))?;
+            assert!(
+                display
+                    .reply
+                    .send(Ok(Answer::Text("answer-716".into())))
+                    .is_ok()
+            );
+            control.steer(plain("third-note-536"))?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let mut message = plain("first-note-703");
+            message.content.push(Part::Document {
+                text: "first-file-943".into(),
+            });
+            delayed.submit(message)?;
+            let next = peer.request().await?;
+            let wire = next.body.to_string();
+            ordered(&wire, true);
+            assert!(wire.contains("answer_in_user_input"));
+            next.calls(&[("read", json!({"path":"."}))]).await?;
+            let next = peer.request().await?;
+            ordered(&next.body.to_string(), false);
+            next.handoff("done").await
+        };
+        let (result, ()) = timeout(Duration::from_secs(10), async {
+            tokio::try_join!(Box::pin(run), editor)
+        })
+        .await??;
+        ordered(&peer.history(&result)?, false);
+        // A separate process has only the durable projection. The
+        // question, guidance and reply must still form one valid batch.
+        let child = peer
+            .start(
+                &["--session", result["session"].as_str().unwrap(), "resume"],
+                None,
+            )
+            .await?;
+        let next = peer.request().await?;
+        ordered(&next.body.to_string(), false);
+        next.handoff("resumed").await?;
+        end(child, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn native_replies_and_guidance_keep_their_place_through_tools_and_stop() -> Result<()> {
     use cyberhand::{
         agent::{
@@ -5266,6 +5367,18 @@ async fn text_and_choice_survive_stop_before_the_answer_or_the_batch_is_polled()
                 } else {
                     Answer::Text("text-accepted".into())
                 };
+                let correction = |text: &str| Message {
+                    voice: false,
+                    content: vec![Part::Text { text: text.into() }],
+                };
+                // Stop before the host polls an accepted reply, including
+                // when the reply is still waiting on a previous file read.
+                let loading = if !observed {
+                    control.steer(correction("earlier-359"))?;
+                    Some(control.prepare_guidance()?)
+                } else {
+                    None
+                };
                 assert!(question.reply.send(Ok(answer)).is_ok());
                 if observed {
                     let Some(Event::Present(next)) = events.recv().await else {
@@ -5275,7 +5388,13 @@ async fn text_and_choice_survive_stop_before_the_answer_or_the_batch_is_polled()
                     assert!(matches!(events.recv().await, Some(Event::Stopped)));
                     assert!(next.reply.send(Ok(Answer::Text("late".into()))).is_err());
                 } else {
+                    control.steer(correction("later-751"))?;
+                    if choice {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
                     control.force_stop();
+                    assert!(matches!(events.recv().await, Some(Event::Stopped)));
+                    assert!(loading.unwrap().submit(correction("too-late-678")).is_err());
                 }
                 Ok::<_, anyhow::Error>(())
             };
@@ -5295,6 +5414,11 @@ async fn text_and_choice_survive_stop_before_the_answer_or_the_batch_is_polled()
                 1,
                 "choice={choice}, observed={observed}"
             );
+            if !observed {
+                assert!(history.find("earlier-359").unwrap() < history.find(token).unwrap());
+                assert!(history.find(token).unwrap() < history.find("later-751").unwrap());
+                assert!(!history.contains("too-late-678"));
+            }
             let proc = p
                 .start(
                     &["--session", result["session"].as_str().unwrap(), "resume"],

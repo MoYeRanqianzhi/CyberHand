@@ -1817,7 +1817,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert control("question")["id"] == waiting
         control("answer", waiting, "remote-answer-473")
         turn = next_request()
-        assert "remote-answer-473" in turn.text and turn.text.count("local-only-1732") == 1
+        assert turn.text.count("remote-answer-473") == turn.text.count("local-only-1732") == 1
+        assert turn.text.index("local-only-1732") < turn.text.index("remote-answer-473")
         assert control("attach", str(draft))["attachments"] == 1
         turn.call("show", text="Skip this?", options=["one", "two"], wait_for_reply=True)
         until(lambda: focused(card), "skip question missing")

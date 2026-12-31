@@ -317,7 +317,7 @@ struct Host {
     duplex: bool,
     // A batch can ask more than one question. The answers follow the
     // complete group of tool results, in the order the user gave them.
-    answers: Vec<Arc<Part>>,
+    answers: interaction::Replies,
     // Retained through a provider retry only. Multiple read results preserve
     // their tool order even when the filesystem operations completed out of order.
     next_media: Vec<Arc<Part>>,
@@ -363,7 +363,7 @@ impl Host {
             images,
             voice: false,
             pending_voice: false,
-            answers: vec![],
+            answers: Default::default(),
             pointers,
             branch: None,
             interaction: None,
@@ -625,6 +625,7 @@ impl Host {
             Ok(value) => value,
             Err(e) => {
                 if !self.env.user_stopped() {
+                    self.interrupted_presentation()?;
                     // A request can fail while an accepted correction is
                     // still waiting for the next inference boundary.
                     let pending = self
@@ -1024,8 +1025,9 @@ impl Runtime for Host {
         let mut receipts = Vec::new();
         let start = self.log.history.len();
         let results = self.dispatch(calls).await?;
+        let answers = std::mem::take(&mut self.answers);
         for (call, result) in calls.iter().zip(results) {
-            let output = match result {
+            let mut output = match result {
                 Ok(out) => out.data,
                 // No desktop job exists for a rejected request. Keep it
                 // distinct from a started job that delivered an unknown
@@ -1035,6 +1037,19 @@ impl Runtime for Host {
                 }
                 Err(err) => json!({"error":tools::problem(&err)}),
             };
+            if matches!(call.name.as_str(), "show" | "speak")
+                && answers.ordered_calls.contains(&call.id)
+                && output["status"] == "answered"
+            {
+                // Preserve the provider's call/result pairing. Giving
+                // the answer here as well would put it before the very
+                // correction that prompted it, or repeat it for a pair.
+                output
+                    .as_object_mut()
+                    .expect("answer receipt")
+                    .remove("answer");
+                output["answer_in_user_input"] = json!(true);
+            }
             // A threshold checkpoint can fold the receipt before the
             // first inference that sees its pixels. Keep native geometry
             // beside the pending observation across that boundary.
@@ -1126,7 +1141,8 @@ impl Runtime for Host {
         Ok(Step::Continue {
             outputs,
             record: Record {
-                input: std::mem::take(&mut self.answers),
+                input: answers.replay,
+                immediate: answers.first,
                 ..Record::new(id, evidence)
             },
             one_shot: false,
@@ -1461,11 +1477,9 @@ async fn run_request(
             "usage":host.metrics.usage,"turns":host.metrics.turns,"compactions":host.metrics.compactions}),
         );
     }
-    let pending = host
-        .interaction
-        .as_mut()
-        .map(|ui| ui.stop())
-        .unwrap_or_default();
+    if let Some(ui) = host.interaction.as_mut() {
+        ui.stop();
+    }
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
         "model":host.profile,"effort":host.effort,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
@@ -1486,6 +1500,11 @@ async fn run_request(
     if let Err(error) = host.interrupted_presentation() {
         receipt["cleanup_errors"]["answer"] = json!(error.to_string());
     }
+    let pending = host
+        .interaction
+        .as_ref()
+        .map(|ui| ui.close())
+        .unwrap_or_default();
     // The local task set has been dropped, including child journal locks
     // and shell process guards. Close their receipts before the terminal
     // event so both the stop report and a later resume see one outcome.

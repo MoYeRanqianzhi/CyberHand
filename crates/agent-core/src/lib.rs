@@ -26,7 +26,8 @@ pub struct Record {
     /// Optional, in-memory continuation from the same provider and session.
     /// The summarizer always uses the description and explicit input above.
     pub replay: Option<Exchange>,
-    /// A complete, single-delivery version of a queued user update. The
+    /// A complete, single-delivery version of a queued update or the
+    /// ordered user input following a batch of tool results. The
     /// host can put file bodies at their exact positions without making
     /// them part of history. Empty means use the durable form immediately.
     pub immediate: Vec<Arc<Part>>,

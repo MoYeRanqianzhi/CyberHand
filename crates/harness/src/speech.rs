@@ -17,7 +17,7 @@ use std::sync::{
 use tokio::sync::{mpsc, oneshot};
 use winit::event_loop::ActiveEventLoop;
 
-type Reply = oneshot::Sender<Result<Answer>>;
+type Reply = cyberhand::agent::interaction::PresentationReply;
 
 pub struct Playback {
     pub id: u64,
@@ -346,9 +346,9 @@ mod tests {
                 finished: false,
             };
             if let Some(shown) = shown {
-                job.receipt = Some((reply, shown));
+                job.receipt = Some((reply.into(), shown));
             } else {
-                job.question = Some(("Which?".into(), reply));
+                job.question = Some(("Which?".into(), reply.into()));
             }
             app.engine.playback = Some(job);
             app.quiet_for_recording();

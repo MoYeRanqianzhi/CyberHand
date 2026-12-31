@@ -125,8 +125,33 @@ pub(super) fn history(log: &Session, model: &Model) -> Result<History> {
                         | "desktop"
                         | "voice_answer"
                         | "user_answer"
-                )
+                ) || (e.role == "guidance" && e.details["in_batch"] == true)
             }) {
+                // Rebuild the exact user suffix of an interleaved
+                // question. Its files stay one-shot and its recorded
+                // utterances stay on this same checkpoint boundary.
+                if extra.role == "guidance" {
+                    if extra.details["voice"] == true || extra.details.get("speech").is_some() {
+                        voice::answer(
+                            &mut record.input,
+                            voice::GUIDANCE,
+                            voice::load(log, extra, model)?,
+                        );
+                    } else {
+                        record.input.push(std::sync::Arc::new(super::Part::Text {
+                            text: format!("User guidance: {}", extra.text),
+                        }));
+                    }
+                    continue;
+                }
+                if extra.role == "user_answer" && extra.details["ordered"] == true {
+                    let calls: Vec<String> =
+                        serde_json::from_value(extra.details["calls"].clone())?;
+                    record.input.push(std::sync::Arc::new(super::Part::Text {
+                        text: super::interaction::reply_label(&calls, &extra.text),
+                    }));
+                    continue;
+                }
                 if extra.role == "voice_answer" {
                     voice::answer(
                         &mut record.input,

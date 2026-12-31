@@ -480,6 +480,25 @@ impl Transcript {
             }
             self.immediate.clear();
         }
+        // A question can carry an earlier file correction and a later
+        // answer after its paired native results. Compact only the stable
+        // version, but let the first inference (including retries) see
+        // every part in the user's actual submission order.
+        for (pair, exchange) in self
+            .pairs
+            .iter_mut()
+            .zip(&mut self.exchanges)
+            .rev()
+            .take(self.unseen)
+        {
+            if !pair.record.immediate.is_empty() {
+                pair.record.immediate = vec![];
+                *exchange = exchange.clone().with_input(&pair.record.input);
+                self.live -= pair.tokens;
+                pair.tokens = exchange.estimated_tokens();
+                self.live += pair.tokens;
+            }
+        }
         self.unseen = 0;
     }
 
@@ -536,8 +555,17 @@ impl Transcript {
         }
         self.one_shot = one_shot;
         let count = exchange.output_count() as u64;
-        let input = record.input_tokens();
-        let tokens = exchange.estimated_tokens() + input;
+        // push_update already moved standalone files to the observation.
+        // Files arriving before a Show answer belong with its exchange.
+        let delivered = if record.immediate.is_empty() {
+            &record.input
+        } else {
+            &record.immediate
+        };
+        let original = exchange.estimated_tokens();
+        let exchange = exchange.with_input(delivered);
+        let tokens = exchange.estimated_tokens();
+        let input = tokens - original;
         self.live += tokens;
         let result = (exchange.output_bytes() as u64).div_ceil(4) + 8 * count + input;
         self.measured = if usage.input_tokens != 0 {
@@ -550,10 +578,10 @@ impl Transcript {
         } else {
             0
         };
-        if self.unseen > 0 || !record.input.is_empty() {
+        if self.unseen > 0 || !delivered.is_empty() {
             self.unseen += 1;
         }
-        self.exchanges.push_back(exchange.with_input(&record.input));
+        self.exchanges.push_back(exchange);
         self.pairs.push_back(Pair { record, tokens });
     }
 
