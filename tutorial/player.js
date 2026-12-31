@@ -28,9 +28,9 @@ const title = (id, text) => get(id).textContent = text
 const byId = id => chapters().findIndex(ch => ch.id === id)
 const normal = s => String(s).normalize("NFKC").toLowerCase().replace(/[\s._/:+-]+/g, "")
 const hasChapter = id => chapters().some(ch => ch.id === id)
-// After the opening title, every chapter begins with a 350 ms dissolve
-// and at least 420 ms before speech. Land on the new image when paused.
-const entrance = ch => ch && ch.start > 0 ? ch.start + .36 : 0
+// The new chapter should be visible when paused, with the first consonant
+// still ahead of the playhead. The editor knows each take's pre-roll.
+const entrance = ch => ch?.entry ?? 0
 function element(tag, text, cls) {
   const el = document.createElement(tag)
   if (text !== undefined) el.textContent = text
@@ -242,9 +242,18 @@ function transcriptTime(next) {
   const i = Math.max(0, chapters().findLastIndex(ch => ch.start <= t + .0001))
   const old = chapters()[i], newer = lessons[next].chapters[i]
   const pos = Math.max(0, old.cues.findLastIndex(([at]) => at <= t + .0001))
-  const span = ch => (ch.cues[pos+1]?.[0] ?? ch.end) - ch.cues[pos][0]
-  const fraction = Math.min(1,Math.max(0,(t - old.cues[pos][0]) / span(old)))
-  return newer.cues[pos][0] + fraction * span(newer)
+  // Keep the same letter highlighted when switching mid-command. In
+  // ordinary narration only the two ends of the sentence are needed.
+  const bounds = ch => {
+    const start = ch.cues[pos][0]
+    const marks = (ch.spelling?.[pos] ?? []).map(at => start + at)
+    return [start, ...marks, ch.cues[pos+1]?.[0] ?? ch.end]
+  }
+  if (pos === 0 && t <= old.entry + .001) return newer.entry
+  const from = bounds(old), to = bounds(newer)
+  const k = Math.max(0, Math.min(from.length-2, from.findLastIndex(at => at <= t)))
+  const fraction = Math.min(1, Math.max(0, (t-from[k]) / (from[k+1]-from[k])))
+  return to[k] + fraction * (to[k+1]-to[k])
 }
 function openPrint(t, play) {
   pending = t

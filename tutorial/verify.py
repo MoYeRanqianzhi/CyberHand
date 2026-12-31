@@ -20,7 +20,7 @@ import skia as sk
 
 import art
 from course import ASSETS, BUILD, LANG, RELEASE, ROUTES, signature, spoken
-from export import BASE, subtitles
+from export import BASE, navigation, subtitles
 from film import draw, groups, index
 from guidebook import GO_KEY, LOCAL_ID
 from mix import METER, vocal
@@ -122,8 +122,17 @@ def delivery(cue, wav):
         # Check the consonant and the vowel together, never just one peak.
         onset=wav[pos:pos+round(.145*RATE)]
         require(np.std(onset)>.13*np.std(wav), f"Silent {letter} at {sec}s in {name}")
-    require(cue.letters[-1]+.24<cue.subs[0][1] or name!="check-start",
-            "Subtitle cuts through the last h: "+name)
+    # The complete command must remain readable while the spelled word
+    # is being spoken. Wayland has a lead-in sentence in English, so
+    # inspect the caption at the actual key time, not a fixed row number.
+    words=[(-3,"chh")]
+    if name=="npm-components":
+        words.insert(0,(0,"ch"))
+    for n,command in words:
+        start=cue.letters[n]
+        last=cue.letters[n+len(command)-1]
+        require(any(a<=start and last+.24<b and re.search(r"\b"+command+r"\b",text)
+                    for a,b,text in cue.subs), "Subtitle cuts through "+command+": "+name)
 
 
 def sources(cues):
@@ -166,10 +175,22 @@ def materials(folder,cues):
     expected=index(cues)
     prefix=BASE+"-"+lang
     require(len(public["chapters"])==len(expected), "Missing chapters")
-    for shot,student,group in zip(expected,public["chapters"],groups(cues),strict=True):
+    alternate=packages["en" if lang=="zh" else "zh"]["chapters"]
+    def alignment(ch):
+        return ch["id"],len(ch["cues"]),{k:len(v) for k,v in ch.get("spelling",{}).items()}
+    for shot,student,other,group in zip(expected,public["chapters"],alternate,groups(cues),strict=True):
         shot.update(docs(shot["id"],lang))
+        shot.update(navigation(group))
         shot["cues"]=[[c.start,c.row[lang]] for c in group]
         require(student==shot, "Player data changed: "+shot["id"])
+        require(shot["start"]<=student["entry"]<shot["start"]+group[0].lead,
+                "Player skips first phoneme: "+shot["id"])
+        require(alignment(other)==alignment(student), "Incompatible player landmarks: "+shot["id"])
+        for pos,marks in student.get("spelling",{}).items():
+            cue=group[int(pos)]
+            times=[0.,*marks,cue.duration]
+            require(all(b>a for a,b in zip(times,times[1:])),
+                    "Player spelling marks overlap: "+cue.row["id"])
         require(all(url.startswith("https://") for _,url in student["links"]), "Untrusted handout link")
     require(abs(public["duration"]-expected[-1]["end"])<.0001,"Player duration mismatch")
     for ext in (".srt",".vtt"):

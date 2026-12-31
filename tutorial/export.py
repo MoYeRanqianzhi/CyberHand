@@ -38,6 +38,31 @@ def clock(s):
     return f"{m:02d}:{t:02d}"
 
 
+def navigation(group):
+    """Seek before the first phoneme and pair the same keys across edits.
+
+    Keep the public [time, text] transcript rows unchanged. Optional
+    spelling landmarks are relative to their row. A proportion of the
+    whole sentence would land on a different h in the two recordings.
+    The isolated hint in Chinese ("one more h") is not a typed letter.
+    """
+    first=group[0]
+    entry=first.start+(min(.305,max(0.,first.lead-.04)) if first.start else 0.)
+    data={"entry":entry}
+    for i,cue in enumerate(group):
+        if "letters_"+cue.lang not in cue.row:
+            continue
+        times=cue.letters
+        # Bound the final h of each word on both sides. Otherwise a
+        # following explanation of different length could swallow its tail.
+        keys=list(times[-3:])
+        if cue.row["id"]=="npm-components":
+            keys=[*times[:2],times[1]+.4,*keys]
+        keys.append(keys[-1]+.4)
+        data.setdefault("spelling",{})[str(i)]=keys
+    return data
+
+
 def save(folder,name,value):
     target=folder/name
     target.write_text(value.rstrip()+"\n",encoding="utf-8",newline="\n")
@@ -119,6 +144,7 @@ def write_notes(folder,cues,edition):
         row=docs(item["id"],lang)
         lines.append(at+"  "+name)
         item.update(row)
+        item.update(navigation(group))
         item["cues"]=[]
         heading=f"## {at}  {name}"
         aid.extend([heading,"",row["intro"],""])
