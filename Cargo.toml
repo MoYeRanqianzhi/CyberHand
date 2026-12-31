@@ -6,19 +6,19 @@ resolver = "3"
 # One tag covers the three installers and four libraries. Exact requirements
 # keep the combined installer and both programs on the same prerelease.
 [workspace.package]
-version = "0.1.0-alpha.20"
+version = "0.1.0-alpha.21"
 repository = "https://github.com/MoYeRanqianzhi/CyberHand"
 # The three applications link the CLI's script interpreter. Independent
 # libraries keep their own compiler requirements for embedding projects.
 rust-version = "1.99.1"
 
 [workspace.dependencies]
-cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.20" }
-cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0-alpha.20" }
-cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0-alpha.20" }
-cyberhand-config = { path = "crates/config", version = "=0.1.0-alpha.20" }
-cyberhand-harness = { path = "crates/harness", version = "=0.1.0-alpha.20" }
-cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.20" }
+cyberhand = { package = "cyberhand-cli", path = ".", version = "=0.1.0-alpha.21" }
+cyberhand-agent-core = { path = "crates/agent-core", version = "=0.1.0-alpha.21" }
+cyberhand-computer-use = { path = "crates/computer-use", version = "=0.1.0-alpha.21" }
+cyberhand-config = { path = "crates/config", version = "=0.1.0-alpha.21" }
+cyberhand-harness = { path = "crates/harness", version = "=0.1.0-alpha.21" }
+cyberhand-model-api = { path = "crates/model-api", version = "=0.1.0-alpha.21" }
 
 [package]
 name = "cyberhand-cli"

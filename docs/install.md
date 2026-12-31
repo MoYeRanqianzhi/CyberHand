@@ -109,7 +109,7 @@ Cargo 需要[原生构建工具](#从源码构建)。从注册表安装时，Car
 ```sh
 # macOS 14+ (Apple Silicon / Intel)
 export MACOSX_DEPLOYMENT_TARGET=14.0
-cargo install --locked --version 0.1.0-alpha.20 cyberhand
+cargo install --locked --version 0.1.0-alpha.21 cyberhand
 cyberhand install-aliases
 ```
 
@@ -117,14 +117,14 @@ cyberhand install-aliases
 # Linux x86-64 GNU
 export CXXSTDLIB_x86_64_unknown_linux_gnu=''
 export RUSTFLAGS='-C link-arg=-l:libstdc++.a'
-cargo install --locked --version 0.1.0-alpha.20 cyberhand
+cargo install --locked --version 0.1.0-alpha.21 cyberhand
 cyberhand install-aliases
 ```
 
 ```powershell
 # Windows x64 MSVC
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
-cargo install --locked --version 0.1.0-alpha.20 cyberhand
+cargo install --locked --version 0.1.0-alpha.21 cyberhand
 cyberhand install-aliases
 ```
 
