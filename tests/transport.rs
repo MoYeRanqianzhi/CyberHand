@@ -1286,6 +1286,85 @@ async fn memory_peer(server: &TcpListener, resume: bool) -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "uses desktop geometry only, never captures or sends physical input"]
+async fn an_interrupted_line_retries_only_before_a_memory_or_desktop_effect() -> Result<()> {
+    let _lease = DESKTOP.lock().await;
+    for committed in [false, true] {
+        let home = tempfile::tempdir()?;
+        let server = TcpListener::bind("127.0.0.1:0").await?;
+        let model =
+            json!({"model":"test","image_url":format!("http://{}/chat",server.local_addr()?)});
+        fs::write(
+            home.path().join("config.json"),
+            json!({"default":"test","models":{"test":model}}).to_string(),
+        )?;
+        let peer = async {
+            let (mut socket, _) = request(&server).await?;
+            let fragment = if committed {
+                // This SQLite write is an effect. No repeated call may
+                // race a new update, even if its value was identical.
+                "{\"type\":\"write\",\"path\":\"n.md\",\"content\":\"written\"}\n"
+            } else {
+                "{\"type\":\"wri"
+            };
+            let chunk = json!({"choices":[{"delta":{"content":fragment}}]});
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\n").as_bytes()).await?;
+            drop(socket);
+            if !committed {
+                let (mut socket, body) = request(&server).await?;
+                ensure!(!body.to_string().contains("written"));
+                let end = json!({"type":"handoff","text":"recovered","completed":true});
+                respond(&mut socket, json!({"choices":[{"message":{"content":end.to_string()},"finish_reason":"stop"}]})).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = timeout(Duration::from_secs(15), async {
+            // A missing desktop must fail with the CLI diagnosis instead of
+            // waiting on accept. Keep servicing separate title requests
+            // until process exit, rejecting any extra worker inference.
+            let cli = execute(home.path(), &["--vision", "on-demand"]);
+            tokio::pin!(cli);
+            tokio::select! {
+                early = &mut cli => anyhow::bail!("CLI exited before the scripted disconnect: {}",early?),
+                sent = peer => sent?,
+            }
+            tokio::select! {
+                result = cli => result,
+                extra = request(&server) => {
+                    extra?;
+                    anyhow::bail!("replayed a delivered action")
+                }
+            }
+        })
+        .await??;
+        if committed {
+            let store = home.path().join("sessions");
+            let db = fs::read_dir(store)?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "sqlite"))
+                .context("missing task memory")?;
+            let note: String = rusqlite::Connection::open(db)?.query_row(
+                "SELECT body FROM notes WHERE path='n.md'",
+                [],
+                |row| row.get(0),
+            )?;
+            ensure!(note == "written", "the original memory operation was lost");
+            ensure!(
+                result["status"] == "error",
+                "failed line was silently accepted: {result}"
+            );
+        } else {
+            ensure!(
+                result["message"] == "recovered" && result["actions"] == 0,
+                "bad retry: {result}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires an idle desktop, does not capture images or send input"]
 async fn memory_loopback() -> Result<()> {
     let _lease = DESKTOP.lock().await;

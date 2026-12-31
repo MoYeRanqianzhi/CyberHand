@@ -291,9 +291,17 @@ pub trait Runtime {
     }
 
     /// Only protocols that execute incremental text should consume deltas.
-    /// Once consumed, even a late overflow cannot replay this response.
+    /// Returning true keeps protocol text out of assistant history. The
+    /// default treats it as delivered, even on a late context overflow.
     async fn consume_delta(&mut self, _text: &str) -> Result<bool> {
         Ok(false)
+    }
+
+    /// A buffering protocol can explicitly distinguish an unfinished
+    /// fragment from a dispatched action. Once any delta has effects the
+    /// whole attempt is final. Callback errors are always non-replayable.
+    fn delta_committed(&self) -> bool {
+        true
     }
 
     /// Invoked only on successful provider completion. Plain text has no
@@ -653,7 +661,7 @@ pub async fn run<R: Runtime>(
                             .await
                             .inspect_err(|_| consumed = true)?
                         {
-                            consumed = true;
+                            consumed |= runtime.delta_committed();
                         } else {
                             text.push_str(&delta);
                         }

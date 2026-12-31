@@ -281,6 +281,13 @@ fn handoff(v: &Value) -> Result<Finish> {
 }
 
 impl Reply {
+    // Text that never completed a line has no desktop or memory effects.
+    // A blocked gesture still counts, even when execution was partial or
+    // the pointer moved before the first input event could be confirmed.
+    fn committed(&self) -> bool {
+        self.executed != 0 || self.tool_result.is_some() || self.desktop_result.is_some()
+    }
+
     fn blocked(&self) -> bool {
         self.desktop_result
             .as_ref()
@@ -613,6 +620,12 @@ impl Runtime for Driver<'_, '_> {
     }
 
     async fn observe(&mut self, info: agent::TurnInfo) -> Result<View> {
+        // A failed attempt can leave a partial action or an uncommitted
+        // handoff. Never concatenate it with the first line of a retry.
+        if self.turn.request.line_actions {
+            debug_assert!(!self.reply.committed());
+            self.reply = Reply::default();
+        }
         self.turn
             .naming
             .live
@@ -662,6 +675,10 @@ impl Runtime for Driver<'_, '_> {
             .naming
             .live
             .phase(crate::activity::Phase::Compacting);
+    }
+
+    fn delta_committed(&self) -> bool {
+        self.reply.committed()
     }
 
     async fn consume_delta(&mut self, text: &str) -> Result<bool> {
