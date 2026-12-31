@@ -1,0 +1,74 @@
+[
+  {
+    "id": "skill",
+    "zh": "先让 Agent 帮你装",
+    "en": "Ask an agent to install it",
+    "beats": [
+      {
+        "id": "skill-title",
+        "shot": "open:title",
+        "zh": "这节课，我们把 CyberHand 装好，直到它回你第一条消息。",
+        "say": "这节课，我们把赛博汉德装好，直到它回你第一条消息。",
+        "en": "Let’s install CyberHand and get your first reply.",
+        "voice_en": "Let's install Cyber Hand and get your first reply."
+      },
+      {
+        "id": "skill-first",
+        "shot": "open:agent",
+        "zh": "手边已经有个能读网页、能在电脑上执行命令的助手吗？",
+        "say": "手边已经有个能读网页、能在电脑上执行命令的助手吗？",
+        "en": "Already have an agent that can read a web page and run commands on your computer?"
+      },
+      {
+        "id": "skill-copy",
+        "shot": "open:copy",
+        "zh": "那就用第一种方法。打开项目首页，找到让助手代为安装的这一段。",
+        "say": "那就用第一种方法。打开项目首页，找到让助手代为安装的这一段。",
+        "en": "Here’s the shortcut. Open the project page and find the section on installing with an agent."
+      },
+      {
+        "id": "skill-paste",
+        "shot": "open:paste",
+        "zh": "复制这一整句，连同里面的链接，一起发给它。",
+        "say": "复制这一整句，连同里面的链接，一起发给它。",
+        "en": "Copy the entire prompt, including the link, and send it to your agent."
+      },
+      {
+        "id": "skill-check",
+        "shot": "open:verify",
+        "zh": "让它装好两个程序，再把两条版本号都列出来。",
+        "say": "让它装好两个程序，再把两条版本号都列出来。",
+        "en": "Ask it to install both programs and show you both version numbers."
+      },
+      {
+        "id": "skill-skill",
+        "shot": "open:skill",
+        "zh": "链接指向一份 Skill。它把怎么装、怎么检查、遇到问题怎么修，都写清楚了。",
+        "say": "链接指向一份 Skill。它把怎么装，怎么检查，遇到问题怎么修，都写清楚了。",
+        "en": "The link opens a skill. It explains how to install the tools, check the result, and fix common problems."
+      },
+      {
+        "id": "skill-teach",
+        "shot": "open:tutor",
+        "zh": "其实，Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
+        "say": "其实，Skill 就是最好的教程。你可以让助手照着它，一步一步教你。",
+        "en": "The skill itself is the best tutorial. Ask your agent to walk you through it."
+      },
+      {
+        "id": "skill-self",
+        "shot": "open:learn",
+        "zh": "等 CyberHand 配好了，也可以直接让它教你怎么用。",
+        "say": "等赛博汉德配好了，也可以直接让它教你怎么用。",
+        "en": "Once CyberHand is set up, you can ask it to teach you, too.",
+        "voice_en": "Once Cyber Hand is set up, you can ask it to teach you, too."
+      },
+      {
+        "id": "skill-course",
+        "shot": "open:lesson",
+        "zh": "想跟着这门课自己动手？我们从安装开始。已经装好的，直接跳到模型配置。",
+        "say": "想跟着这门课自己动手？我们从安装开始。已经装好的，直接跳到模型配置。",
+        "en": "Want to follow along? Let’s install it together. If you’re already set up, skip to model settings."
+      }
+    ]
+  }
+]

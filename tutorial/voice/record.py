@@ -1,0 +1,65 @@
+"""Record the selected lines with the optional, isolated Manbo voice environment."""
+from argparse import ArgumentParser
+from pathlib import Path
+import os
+import random
+import sys
+
+from prepare import CODE, verify
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from course import BUILD, LANG, LEXICON, chapters, settings, spoken, take  # noqa: E402
+
+
+def record(args):
+    pending = [(b, language, take(b, language)) for chapter in chapters(args.chapter)
+               for b in chapter["beats"] for language in args.lang
+               if not args.line or b["id"] in args.line]
+    if not pending:
+        raise ValueError("No matching cue")
+    pending = [p for p in pending if not p[2].exists()]
+    if not pending:
+        print("Takes are up to date.")
+        return
+    verify()
+    cache = BUILD / "voice-cache"
+    cache.mkdir(exist_ok=True)
+    os.environ.update(HF_HUB_OFFLINE="1", HF_HOME=str(cache), TOKENIZERS_PARALLELISM="false",
+                      NUMBA_CACHE_DIR=str(cache), TEMP=str(cache), TMP=str(cache), TMPDIR=str(cache),
+                      NLTK_DATA=str(CODE / "tokenizer/gpt_sovits_tokenizer/resources/nltk_data"))
+    sys.path.insert(0, str(CODE))
+    # Loading the multilingual text encoder costs more than a single line.
+    # Hold one instance for the whole session and save each take atomically.
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from wrappers import BertVITS2ppInference
+    torch.set_num_threads(4)
+    model = BertVITS2ppInference(CODE / "outputs/曼波.pt", dictionary_path=LEXICON,
+                                bert_model_path=CODE / "pretrained/ModernBERT-CJE-large")
+    print(model.device, model.speakers, len(pending), "takes", flush=True)
+    for i, (beat, lang, target) in enumerate(pending):
+        target.parent.mkdir(exist_ok=True, parents=True)
+        opts = settings(beat, lang)
+        seed = opts.pop("seed")
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        with torch.inference_mode():
+            wave, hz = model.synthesize(spoken(beat, lang), **opts)
+        pcm = wave.detach().cpu().numpy().squeeze()
+        if pcm.ndim != 1 or not np.isfinite(pcm).all() or np.max(abs(pcm)) < .01:
+            raise ValueError(f"Check {target.name}")
+        pcm = pcm / max(1., np.max(abs(pcm)) / .97)
+        temp = target.with_suffix(".partial")
+        sf.write(temp, pcm, hz, format="FLAC", subtype="PCM_24")
+        temp.replace(target)
+        print(f"{i+1:03}/{len(pending):03} {lang} {beat['id']:<23} {len(pcm)/hz:5.2f}s", flush=True)
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--lang", nargs="+", choices=LANG, default=list(LANG))
+    parser.add_argument("--chapter", nargs="+")
+    parser.add_argument("--line", nargs="+")
+    record(parser.parse_args())

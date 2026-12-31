@@ -1,0 +1,66 @@
+"""Shared cut list. Printed words never come from a pronunciation alias."""
+from hashlib import sha256
+from pathlib import Path
+import json
+import re
+
+ROOT = Path(__file__).resolve().parent
+ASSETS = ROOT / "assets"
+LESSONS = ROOT / "lessons"
+BUILD = ROOT / ".build"
+RELEASE = ROOT / "release"
+LANG = {"zh": "中国话", "en": "English"}
+LEXICON = LESSONS / "reading.jsonl"
+ROUTES = {r["id"]: r for r in json.loads((LESSONS / "routes.json").read_text(encoding="utf-8"))}
+
+
+def chapters(select=()):
+    """Give each beat a stable global name so a new take only moves its tail."""
+    found = set()
+    result = []
+    for file in sorted(LESSONS.glob("[0-9]*.json")):
+        for chapter in json.loads(file.read_text(encoding="utf-8")):
+            if select and chapter["id"] not in select:
+                continue
+            for row in [chapter, *chapter["beats"]]:
+                key = row["id"]
+                if key in found or not re.fullmatch(r"[a-z0-9-]+", key):
+                    raise ValueError(f"Invalid or duplicate cue in {file.name}: {key}")
+                if not all(row[k].strip() for k in LANG):
+                    raise ValueError("Missing translation " + key)
+                found.add(key)
+            result.append(chapter)
+    if not result or set(select) - {c["id"] for c in result}:
+        raise ValueError(f"Unknown chapter selection {select}")
+    return result
+
+
+def spoken(beat, lang):
+    return beat["say"] if lang == "zh" else beat.get("voice_en", beat["en"])
+
+
+def settings(beat, lang):
+    # Keep the intonation of individual takes repeatable even when other
+    # chapters are inserted, re-timed or recorded on different days.
+    seed = int(sha256((beat["id"] + lang).encode()).hexdigest()[:7], 16)
+    return {
+        "seed": seed + beat.get("take_" + lang, 0),
+        "language": {"zh": "chinese", "en": "english"}[lang],
+        "noise_scale": .47, "noise_scale_w": .43, "sdp_ratio": .27,
+        "length_scale": beat.get("rate_" + lang, 1.055 if lang == "zh" else 1.045),
+        "max_chars": 168, "sentence_pause": .23, "clause_pause": .11,
+    }
+
+
+def signature(beat, lang):
+    opts = settings(beat, lang)
+    opts["input"] = spoken(beat, lang)
+    if lang == "zh":
+        # Unrelated new readings do not invalidate existing takes.
+        opts["overrides"] = [e for e in map(json.loads, LEXICON.read_text(encoding="utf-8").splitlines())
+                             if e["word"] in opts["input"]]
+    return sha256(json.dumps(opts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:14]
+
+
+def take(beat, lang):
+    return BUILD / "takes" / lang / (beat["id"] + "-" + signature(beat, lang) + ".flac")
