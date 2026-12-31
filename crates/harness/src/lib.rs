@@ -80,11 +80,11 @@ fn edit_modifier(modifiers: ModifiersState) -> bool {
     modifiers.control_key() || (cfg!(target_os = "macos") && modifiers.super_key())
 }
 
-/// A late clipboard reply can span a task finish, a new request on the
+/// A late clipboard, selection or history reply can span a task finish, a new request on the
 /// same pin or a model change. Keep that text editable in all three cases
 /// but never silently send it to a different recipient.
 #[derive(PartialEq)]
-struct PasteTarget {
+struct DraftTarget {
     request: Option<u64>,
     task: input::Task,
     pin: Option<String>,
@@ -108,7 +108,9 @@ struct Preview {
     frame: Frame,
     opened: Instant,
     changed: Instant,
-    paste: Option<clipboard::Pending<PasteTarget>>,
+    // Every asynchronous insertion uses the same explicit send intent.
+    // Only its reader may take this slot. Dropping the window cancels it.
+    insertion: Option<clipboard::Pending<DraftTarget>>,
     next: Instant,
     mouse: [f32; 2],
     pointing: bool,
@@ -269,7 +271,7 @@ impl Preview {
             opened: now,
             next: now,
             changed: now,
-            paste: None,
+            insertion: None,
             mouse: [0.; 2],
             pointing: false,
             hover: false,
@@ -358,7 +360,7 @@ impl Preview {
     // delivers it after this event, once the actions have been refreshed.
     fn invalidate_edit(&mut self) {
         self.panel.loading_context = None;
-        if let Some(paste) = &mut self.paste {
+        if let Some(paste) = &mut self.insertion {
             paste.edited();
         }
         self.refresh = true;
@@ -712,7 +714,7 @@ impl Preview {
     }
 
     fn activate(&mut self, enter: bool) {
-        if let Some(pending) = &mut self.paste {
+        if let Some(pending) = &mut self.insertion {
             pending.defer();
             return;
         }
@@ -1418,7 +1420,7 @@ struct App {
     shows: delivery::Stack,
     loading_messages: bool,
     shortcuts: wake::Shortcuts,
-    selecting: bool,
+    selecting: Option<selection::Read>,
     snip: Option<snip::Selection>,
     encoding_snip: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
@@ -1741,7 +1743,7 @@ impl App {
             return Ok(());
         }
         if let Some(v) = &mut self.preview {
-            if let Some(pending) = &mut v.paste {
+            if let Some(pending) = &mut v.insertion {
                 pending.defer();
                 return Ok(());
             }
@@ -1805,7 +1807,7 @@ impl App {
         }
         if shortcut == Shortcut::Wake {
             if self.preview.as_ref().is_some_and(|view| {
-                view.paste.is_some()
+                view.insertion.is_some()
                     || view.input.recording() != audio::State::Off
                     || (!view.input.native()
                         && !view.input.empty()
@@ -2066,7 +2068,7 @@ impl App {
             || !self.input().empty()
             || self.profile_in_use()
             || self.outbox.unsent() != 0
-            || self.selecting
+            || self.insertion_pending()
             || self.encoding_snip
             || self.pasting.is_some()
             || self
@@ -3051,8 +3053,13 @@ impl App {
         Ok(())
     }
 
-    fn paste_target(&self) -> PasteTarget {
-        PasteTarget {
+    fn insertion_pending(&self) -> bool {
+        self.selecting.as_ref().is_some_and(selection::Read::active)
+            || self.preview.as_ref().is_some_and(|v| v.insertion.is_some())
+    }
+
+    fn draft_target(&self) -> DraftTarget {
+        DraftTarget {
             request: self.engine.run.as_ref().map(|r| r.id),
             task: self.input().task,
             pin: self.controls.app.pinned_session.clone(),
@@ -3088,11 +3095,11 @@ impl App {
                 _ => None,
             });
         }
-        let destination = self.paste_target();
+        let destination = self.draft_target();
         let Some(v) = self.preview.as_mut().filter(|v| v.window.id() == id) else {
             return Ok(());
         };
-        let Some(pending) = v.paste.take() else {
+        let Some(pending) = v.insertion.take() else {
             return Ok(());
         };
         let after = pending.finish(destination);
@@ -3127,15 +3134,27 @@ impl App {
             return Ok(());
         }
         v.sync_picker(&self.controls, false);
+        self.finish_insertion(events, after)
+    }
+
+    fn finish_insertion(
+        &mut self,
+        events: &ActiveEventLoop,
+        after: clipboard::AfterPaste,
+    ) -> Result<()> {
+        use clipboard::AfterPaste;
+        let Some(v) = &mut self.preview else {
+            return Ok(());
+        };
         if after == AfterPaste::DestinationChanged {
             v.notice("任务或模型已更改，草稿未发送", "Target changed. Draft kept");
         } else if after == AfterPaste::Submit
-            && !picking
+            && v.picker.line.is_none()
             && v.input.command().is_none()
             && !v.panel.settings
             && self.engine.dictation.is_none()
         {
-            // A paste must never activate a command, start recording or
+            // A delayed insert must never activate a command, record or
             // turn an empty submission into a stop after a late key press.
             v.submit_draft(true);
             if let Some(command) = v.request.take() {
@@ -3239,6 +3258,7 @@ impl App {
             let editor = self.preview.as_ref().filter(|v| {
                 v.window.id() == id
                     && crate::edit_modifier(v.modifiers)
+                    && v.insertion.is_none()
                     && v.input.pending.is_empty()
                     && !v.panel.settings
                     && v.showcase.is_none()
@@ -3263,8 +3283,9 @@ impl App {
                     self.delivery.as_mut().unwrap().begin_paste();
                     self.clear_listener();
                 } else {
-                    let target = self.paste_target();
-                    self.preview.as_mut().unwrap().paste = Some(clipboard::Pending::new(target));
+                    let target = self.draft_target();
+                    self.preview.as_mut().unwrap().insertion =
+                        Some(clipboard::Pending::new(target));
                 }
                 return Ok(());
             }
@@ -3600,6 +3621,7 @@ impl ApplicationHandler<Event> for App {
             } else {
                 self.idle_deadline(now)
             },
+            self.selection_deadline(now),
             self.result_window_mut().and_then(|window| window.tick(now)),
             self.user_voice.as_ref().and_then(|editor| editor.tick(now)),
             self.providers.as_ref().and_then(|editor| editor.tick(now)),

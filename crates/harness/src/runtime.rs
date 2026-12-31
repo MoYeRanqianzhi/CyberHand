@@ -477,7 +477,7 @@ impl App {
                 && !self.pending_question()
                 && !self.replaying()
                 && self.engine.dictation.is_none()
-                && !self.selecting
+                && !self.insertion_pending()
                 && self.pasting.is_none()
                 && !self.encoding_snip,
             "editor busy"
@@ -867,7 +867,7 @@ impl App {
             || self.pending_question()
             || self.snip.is_some()
             || self.encoding_snip
-            || self.selecting
+            || self.insertion_pending()
             || self.pasting.is_some()
             || self.menu.is_some()
         {

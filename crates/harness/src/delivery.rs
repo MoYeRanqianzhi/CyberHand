@@ -2306,12 +2306,12 @@ mod tests {
             app.paste_reply(Some("A different answer"))?;
             assert!(matches!(rx.try_recv()??, Answer::Text(s) if s == "A different answer"));
 
-            let target = app.paste_target();
+            let target = app.draft_target();
             let editor = app.preview.as_mut().unwrap();
             editor.input.insert_plain("First ");
             editor.update();
             let id = editor.window.id();
-            editor.paste = Some(Pending::new(target));
+            editor.insertion = Some(Pending::new(target));
             app.pasting = Some((id, editor.changed));
             editor.activate(true);
             assert!(editor.request.is_none());
@@ -2320,14 +2320,34 @@ mod tests {
             assert_eq!(app.input().value(), "First part");
             assert!(app.engine.run.is_none());
 
-            let target = app.paste_target();
+            let target = app.draft_target();
             let editor = app.preview.as_mut().unwrap();
-            editor.paste = Some(Pending::new(target));
+            editor.insertion = Some(Pending::new(target));
             app.pasting = Some((id, editor.changed));
             editor.activate(false);
             editor.input.insert_plain(" edited");
             editor.update();
             app.finish_paste(events, id, Ok(Clip::Text("omitted".into())))?;
+            assert_eq!(app.input().value(), "First part edited");
+            assert!(app.engine.run.is_none());
+
+            // Explorer selection uses the same destination and deferred
+            // send gate. A stalled file manager must release that gate
+            // without sending the caption alone or touching the desktop.
+            let start = std::time::Instant::now();
+            app.reserve_selection(start);
+            app.shortcut(events, crate::Shortcut::Wake)?;
+            assert!(app.insertion_pending());
+            assert!(app.engine.run.is_none());
+            assert_eq!(
+                app.selection_deadline(start),
+                Some(start + std::time::Duration::from_secs(2))
+            );
+            assert_eq!(
+                app.selection_deadline(start + std::time::Duration::from_secs(3)),
+                None
+            );
+            assert!(!app.insertion_pending());
             assert_eq!(app.input().value(), "First part edited");
             assert!(app.engine.run.is_none());
             Ok(())

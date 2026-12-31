@@ -956,7 +956,7 @@ impl App {
         let parts = if draft {
             // An explicit --draft snapshots the same editor as Enter. A
             // pending clipboard conversion must not omit its attachment.
-            if self.pasting.is_some() || self.selecting || self.encoding_snip {
+            if self.pasting.is_some() || self.insertion_pending() || self.encoding_snip {
                 return Err("draft_pending");
             }
             let input = self.input();
@@ -1422,7 +1422,7 @@ impl App {
                     || self.engine.dictation.is_some()
                     || self.context.busy()
                     || self.outbox.unsent() != 0
-                    || self.selecting
+                    || self.insertion_pending()
                     || self.encoding_snip
                     || self.pasting.is_some()
                     || !matches!(input.task, Task::Idle | Task::Stopped)

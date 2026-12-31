@@ -12,9 +12,9 @@ pub enum Clip {
     Image(Arc<[u8]>),
 }
 
-/// The clipboard owner may be slow or may render an image on demand.
+/// Clipboard, desktop selection and history reads can all finish late.
 /// Keep one explicit send intent with the destination that started the
-/// paste. Repeated Enter, mouse and hotkey events coalesce. Changing the
+/// read. Repeated Enter, mouse and hotkey events coalesce. Changing the
 /// input invalidates the insertion, while changing the recipient only
 /// cancels automatic delivery and leaves the pasted draft for inspection.
 pub(super) struct Pending<T> {

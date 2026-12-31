@@ -301,7 +301,7 @@ impl App {
         if self.engine.preparing
             || self.engine.dictation.is_some()
             || self.pending_question()
-            || self.selecting
+            || self.insertion_pending()
             || self.pasting.is_some()
             || self.snip.is_some()
             || self.encoding_snip

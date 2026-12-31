@@ -691,7 +691,7 @@ impl App {
             || self.input().overflow
             || !self.input().pending.is_empty()
             || self.pasting.is_some()
-            || self.selecting
+            || self.insertion_pending()
             || self.snip.is_some()
             || self.engine.preparing
             || self.engine.dictation.is_some()

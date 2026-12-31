@@ -607,6 +607,7 @@ pub(super) struct Loaded {
     changed: Instant,
     pin: Option<String>,
     play: bool,
+    attaching: bool,
     remote: Option<oneshot::Sender<Value>>,
     page: Result<Page>,
 }
@@ -674,7 +675,8 @@ impl App {
         };
         // Key repeat can outpace a disk read. Keep the current selection
         // until that read completes, without displacing its panel.
-        if self.loading_messages {
+        let attaching = matches!(target, View::Attach { .. });
+        if self.loading_messages || (attaching && self.insertion_pending()) {
             error(remote, "busy");
             return;
         }
@@ -696,6 +698,9 @@ impl App {
             return;
         }
         let previous = self.result_window().and_then(Window::id);
+        // Ordinary browsing does not participate in Send. An explicit
+        // reference, on the other hand, is a part of this exact draft.
+        let intent = attaching.then(|| crate::clipboard::Pending::new(self.draft_target()));
         let view = self.preview.as_mut().unwrap();
         let pin = self.controls.app.pinned_session.clone();
         let window = view.window.id();
@@ -715,6 +720,7 @@ impl App {
                     changed,
                     pin,
                     play,
+                    attaching,
                     remote,
                     page,
                 })));
@@ -722,6 +728,8 @@ impl App {
         self.loading_messages = job.is_ok();
         if job.is_err() {
             view.notice("无法读取消息", "Cannot read messages");
+        } else if attaching {
+            view.insertion = intent;
         }
     }
 
@@ -733,13 +741,26 @@ impl App {
             changed,
             pin,
             play,
+            attaching,
             remote,
             page,
         } = loaded;
+        let after = if attaching {
+            let destination = self.draft_target();
+            self.preview
+                .as_mut()
+                .filter(|v| v.window.id() == window)
+                .and_then(|v| v.insertion.take())
+                .map(|pending| pending.finish(destination))
+                .unwrap_or(crate::clipboard::AfterPaste::Discard)
+        } else {
+            crate::clipboard::AfterPaste::Insert
+        };
         // A journal read can finish after typing, a pin switch, or a
         // fresh presentation. Inserting into the new draft or replacing
         // its question would apply a stale gesture to a different target.
-        let result = if remote.as_ref().is_some_and(|tx| tx.is_closed())
+        let result = if after == crate::clipboard::AfterPaste::Discard
+            || remote.as_ref().is_some_and(|tx| tx.is_closed())
             || self
                 .preview
                 .as_ref()
@@ -775,6 +796,7 @@ impl App {
                 Err(_) => Err("message_unavailable"),
             }
         };
+        let inserted = attaching && result.is_ok();
         if let Some(tx) = remote {
             let _ = tx.send(match result {
                 Ok(()) => json!({"status":"ok","replaying":self.replaying(),"attachments":self.input().files.len()}),
@@ -791,6 +813,10 @@ impl App {
                 ),
                 _ => {}
             }
+        }
+        if inserted {
+            let result = self.finish_insertion(events, after);
+            self.check(events, result);
         }
     }
 

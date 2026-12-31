@@ -1,13 +1,67 @@
 //! Import one selection from the foreground application into the draft.
 //! No synthetic keystroke or clipboard mutation may be part of this path.
-use crate::{App, clipboard::Clip, focus::Previous, tray::Event};
+use crate::{
+    App,
+    clipboard::{AfterPaste, Clip, Pending},
+    focus::Previous,
+    tray::Event,
+};
 use anyhow::{Context, Result};
-use std::{path::PathBuf, time::Instant};
-use winit::event_loop::ActiveEventLoop;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use winit::{event_loop::ActiveEventLoop, window::WindowId};
+
+/// An external application can stop responding in the middle of a COM
+/// or accessibility read. Retire the editor intent at its deadline, but
+/// keep the worker slot until it exits so repeated shortcuts stay bounded.
+pub(super) struct Read {
+    editor: Option<WindowId>,
+    pin: Option<String>,
+    until: Option<Instant>,
+}
+
+impl Read {
+    pub(super) fn active(&self) -> bool {
+        self.until.is_some()
+    }
+}
 
 impl App {
+    pub(super) fn selection_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let read = self.selecting.as_mut()?;
+        let until = read.until?;
+        if now < until {
+            return Some(until);
+        }
+        read.until = None;
+        if let Some(view) = &mut self.preview
+            && Some(view.window.id()) == read.editor
+            && view.insertion.take().is_some()
+        {
+            view.notice("读取选区超时，未发送", "Selection timed out. Nothing sent");
+        }
+        None
+    }
+
+    pub(super) fn reserve_selection(&mut self, start: Instant) {
+        let destination = self.draft_target();
+        let editor = self.preview.as_mut().map(|view| {
+            view.insertion = Some(Pending::new(destination));
+            view.window.id()
+        });
+        self.selecting = Some(Read {
+            editor,
+            pin: self.controls.app.pinned_session.clone(),
+            until: Some(start + Duration::from_secs(2)),
+        });
+    }
+
     pub fn select_previous(&mut self, quote: bool) -> Result<()> {
-        if self.selecting
+        if self.selecting.is_some()
+            || self.insertion_pending()
+            || self.snip.is_some()
             || self.engine.preparing
             || self.engine.dictation.is_some()
             || self.pending_question()
@@ -59,7 +113,7 @@ impl App {
                 };
                 let _ = proxy.send_event(Event::Selection(source, start, value));
             })?;
-        self.selecting = true;
+        self.reserve_selection(start);
         Ok(())
     }
 
@@ -70,20 +124,45 @@ impl App {
         start: Instant,
         selection: Result<Clip>,
     ) -> Result<()> {
-        self.selecting = false;
-        // Ignore a delayed answer after the user switched applications,
-        // edited a different draft or started submitting this one.
-        if self.engine.preparing
+        let Some(read) = self.selecting.take().filter(Read::active) else {
+            return Ok(());
+        };
+        // Never reopen a deliberately hidden editor or put an old
+        // selection on a newly opened window, even for the same pin.
+        if self.preview.as_ref().map(|v| v.window.id()) != read.editor {
+            return Ok(());
+        }
+        let destination = self.draft_target();
+        let after = if let Some(view) = &mut self.preview {
+            let Some(pending) = view.insertion.take() else {
+                return Ok(());
+            };
+            pending.finish(destination)
+        } else {
+            AfterPaste::Insert
+        };
+        if after == AfterPaste::Discard
+            || read.pin != self.controls.app.pinned_session
+            || self.engine.preparing
             || self.engine.dictation.is_some()
             || self.pending_question()
             || start.elapsed().as_secs() >= 2
             || self.preview.as_ref().is_some_and(|v| v.changed > start)
             || Previous::capture() != Some(source)
         {
+            if let Some(view) = &mut self.preview
+                && !view.panel.active()
+            {
+                view.notice(
+                    "选区或草稿已更改，未发送",
+                    "Selection or draft changed. Nothing sent",
+                );
+            }
             return Ok(());
         }
         self.show(events)?;
         let view = self.preview.as_mut().unwrap();
+        let native = view.input.native();
         let added = match selection {
             Ok(Clip::Files(paths)) => view.input.attach_files(paths),
             Ok(Clip::Text(text)) if !text.trim().is_empty() && text.len() <= 16384 => {
@@ -97,6 +176,9 @@ impl App {
             _ => false,
         };
         view.update();
+        if added && native == view.input.native() {
+            return self.finish_insertion(events, after);
+        }
         if !added && !view.input.overflow {
             view.notice(
                 "未取得可用选区，可用 Ctrl+V 粘贴或 @ 选文件",

@@ -376,7 +376,7 @@ impl App {
             || self.pending_question()
             || self.snip.is_some()
             || self.pasting.is_some()
-            || self.selecting
+            || self.insertion_pending()
             || self.user_voice.is_some()
             || self
                 .providers

@@ -767,7 +767,7 @@ impl App {
             || self.pending_question()
             || self.replaying()
             || self.snip.is_some()
-            || self.selecting
+            || self.insertion_pending()
             || self.pasting.is_some()
     }
 
