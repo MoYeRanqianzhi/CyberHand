@@ -299,13 +299,13 @@ $audio = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path request
 
 例如，模型可以调用 `shell({"command":"cargo test","background":true,"timeout_s":1800})`，在测试期间读取文件，再调用 `wait({})`。如需取消，向 `stop` 传入 `{"id":"启动时返回的任务 ID"}`。任务 ID 只属于发起它的模型和本次运行；恢复会话不会重启后台进程，桌面会话 ID 也不能用来停止某一次操作。在 Windows、macOS 与 X11 上，双击 Esc 仍会停止整组桌面任务。
 
-**光标上的信息**　主指针 `main` 默认显示 `cursor.name`，其他指针默认显示自己的 `pointer_id`。`computer_use` 和 `computer_exec` 可选填 `cursor_name` 和 `cursor_summary`，独立 `exec` 的原生 `computer` 工具也支持这两个字段。例如：
+**光标上的信息**　主指针 `main` 默认显示 `cursor.name`，其他指针默认显示可公开的 `pointer_id`，纯数字或像私密信息的标识只显示指针编号。`computer_use` 和 `computer_exec` 可选填 `cursor_name` 和 `cursor_summary`，独立 `exec` 的原生 `computer` 工具也支持这两个字段。例如：
 
 ```json
 {"pointer_id":"sheet","cursor_name":"表格","cursor_summary":"核对本季度总额","window_id":"ID","observe":"snapshot"}
 ```
 
-同一任务里，名字对这支指针持续生效，直到再次修改。摘要只用于当前这次操作或委派，结束后恢复当前工作阶段。这两个字段不会重命名会话，也不会改变控件引用、颜色和操作目标。名字最多 32 个字符，摘要最多 48 个字符，避免填写敏感信息。仅查询系统指针位置或显示器列表不会创建光标。
+同一任务里，成功取得桌面操作权限后才修改指针名称，之后一直保留到下次修改。摘要只用于当前这次操作或委派，结束后恢复当前工作阶段。这两个字段不会重命名会话，也不会改变控件引用、颜色和操作目标。名字最多 32 个字符，摘要最多 48 个字符，避免填写敏感信息。仅查询系统指针位置或显示器列表不会创建光标。
 
 **多指针并行**　两个桌面工具按 `pointer_id` 共享操作记录，默认名为 `main`。同一模型可以用不同的指针名和不同的 `window_id`，并行操作多个窗口中的无障碍控件。例如用 `notes` 和 `sheet` 分别获取两个窗口的 `snapshot`，随后用各自的指针名和返回的 `ref_id` 操作控件；两者的引用、颜色和历史彼此独立，摘要和恢复会话都会保留指针名。每个会话最多保留 64 个名称，每个名称限 1 至 48 个英文字母、数字、下划线或短横线。
 

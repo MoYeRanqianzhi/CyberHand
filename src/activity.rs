@@ -161,6 +161,43 @@ mod tests {
     }
 
     #[test]
+    fn an_unopened_display_cannot_rename_a_retained_pointer() {
+        let live = Live::default();
+        drop(live.open("main", Some("Canvas"), None).activate(true));
+        let invalid = live.open("main", Some("Other screen"), None);
+        drop(invalid);
+        assert_eq!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .name
+                .as_deref(),
+            Some("Canvas")
+        );
+        let badge = live.open("main", None, Some("Open menu")).activate(false);
+        assert!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .resting
+                .is_some()
+        );
+        drop(badge);
+        assert!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .resting
+                .is_none()
+        );
+        for id in ["123456", "case_12345678", "sk-private"] {
+            drop(live.open(id, None, None).activate(false));
+            let display = live.0.display.lock().unwrap();
+            assert!(
+                display.pointers[id]
+                    .name
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("Pointer ")
+            );
+        }
+    }
+
+    #[test]
     fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
         let live = Live::default();
         let count = Arc::new(AtomicUsize::new(0));
@@ -179,6 +216,9 @@ mod tests {
 #[derive(Default)]
 struct Pointer {
     labels: Labels,
+    // An accessibility step may temporarily use the same logical ID
+    // as the retained physical cursor. Its gesture is for the badge only.
+    resting: Option<Labels>,
     name: Option<String>,
     active: bool,
     // A delegated worker shares just this badge. Respect a caption that
@@ -196,13 +236,33 @@ pub(crate) struct Step {
     fixed_summary: bool,
 }
 
-impl Step {
+/// A desktop request can fail while validating its monitor, opening a
+/// journal or acquiring an input lease. Give the first frame a private
+/// label source so none of those paths can rename the preceding cursor.
+pub(crate) struct Opening {
+    live: Live,
+    id: String,
+    labels: Labels,
+    name: Option<String>,
+    summary: Option<String>,
+}
+
+impl Opening {
     pub fn labels(&self) -> Labels {
-        self.live.0.display.lock().unwrap().pointers[&self.id]
-            .labels
-            .clone()
+        self.labels.clone()
     }
 
+    pub fn activate(self, coordinate: bool) -> Step {
+        self.live.start_step(
+            self.id,
+            self.name,
+            self.summary,
+            Some((self.labels, coordinate)),
+        )
+    }
+}
+
+impl Step {
     /// The parent keeps owning the title and the task-level name. Let
     /// the worker publish its own stages only inside this reservation.
     pub fn worker(&self) -> Live {
@@ -232,6 +292,9 @@ impl Drop for Step {
         let mut display = self.live.0.display.lock().unwrap();
         let pointer = display.pointers.get_mut(&self.id).expect("active pointer");
         pointer.active = false;
+        if let Some(resting) = pointer.resting.take() {
+            pointer.labels = resting;
+        }
         // Worker names can change inside the task. Restore this owner's
         // last choice before the next idle frame, even after cancellation.
         pointer.labels.set_name(pointer.name.as_deref());
@@ -348,6 +411,9 @@ impl Live {
         }
         text.clone_into(&mut display.activity.summary);
         for pointer in display.pointers.values() {
+            if let Some(resting) = &pointer.resting {
+                resting.set_summary(Some(text));
+            }
             if !pointer.active && !pointer.fixed_summary {
                 pointer.labels.set_summary(Some(text));
             }
@@ -374,22 +440,77 @@ impl Live {
         );
     }
 
-    pub fn step(&self, id: &str, name: Option<&str>, summary: Option<&str>) -> Step {
+    pub fn open(&self, id: &str, name: Option<&str>, summary: Option<&str>) -> Opening {
         let name = name.and_then(title::suggested_title);
         let summary = summary.and_then(title::suggested_title);
+        let display = self.0.display.lock().unwrap();
+        let labels = Labels::default();
+        let previous = display.pointers.get(id).and_then(|p| p.name.as_deref());
+        labels.set(
+            name.as_deref().or(previous),
+            display.activity.title.as_deref(),
+            summary.as_deref(),
+        );
+        Opening {
+            live: self.clone(),
+            id: id.into(),
+            labels,
+            name,
+            summary,
+        }
+    }
+
+    // Standalone exec already has its validated desktop lease. It must
+    // keep publishing to that same native subscription for each gesture.
+    pub fn step(&self, id: &str, name: Option<&str>, summary: Option<&str>) -> Step {
+        self.start_step(
+            id.into(),
+            name.and_then(title::suggested_title),
+            summary.and_then(title::suggested_title),
+            None,
+        )
+    }
+
+    fn start_step(
+        &self,
+        id: String,
+        name: Option<String>,
+        summary: Option<String>,
+        opening: Option<(Labels, bool)>,
+    ) -> Step {
         let mut display = self.0.display.lock().unwrap();
         let Display {
-            pointers, activity, ..
+            pointers,
+            activity,
+            chinese,
+            ..
         } = &mut *display;
-        let pointer = pointers.entry(id.into()).or_insert_with(|| {
+        let number = pointers.len() + 1;
+        let pointer = pointers.entry(id.clone()).or_insert_with(|| {
             let labels = Labels::default();
             labels.set_title(activity.title.as_deref());
             Pointer {
                 labels,
-                name: (id != "main").then(|| id.to_owned()),
+                // IDs remain intact for isolation and color assignment.
+                // An opaque ID is not permission to display a secret.
+                name: (id != "main").then(|| {
+                    title::suggested_title(&id).unwrap_or_else(|| {
+                        if *chinese {
+                            format!("指针 {number}")
+                        } else {
+                            format!("Pointer {number}")
+                        }
+                    })
+                }),
                 ..Pointer::default()
             }
         });
+        if let Some((labels, coordinate)) = opening {
+            // A rename can arrive during asynchronous admission.
+            labels.set_title(activity.title.as_deref());
+            let previous = std::mem::replace(&mut pointer.labels, labels);
+            pointer.resting = (!coordinate).then_some(previous);
+        }
         pointer.active = true;
         let fixed_name = pointer.fixed_name || name.is_some();
         if !pointer.fixed_name && name.is_some() {
@@ -403,7 +524,7 @@ impl Live {
         }
         Step {
             live: self.clone(),
-            id: id.into(),
+            id,
             fixed_name,
             fixed_summary: pointer.fixed_summary || summary.is_some(),
         }
@@ -436,6 +557,9 @@ impl Live {
         if display.activity.title != name {
             for pointer in display.pointers.values() {
                 pointer.labels.set_title(name.as_deref());
+                if let Some(resting) = &pointer.resting {
+                    resting.set_title(name.as_deref());
+                }
             }
             display.activity.title = name;
             drop(display);

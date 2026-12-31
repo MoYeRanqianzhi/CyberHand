@@ -636,14 +636,15 @@ impl Host {
             // Publish only after validation and after the previous owner of
             // this pointer has released it. A queued job must not relabel
             // the active gesture. Queries above never create a cursor.
-            let step = activity.step(&label_id, cursor_name.as_deref(), cursor_summary.as_deref());
+            let opening =
+                activity.open(&label_id, cursor_name.as_deref(), cursor_summary.as_deref());
             let lease = computer
                 .begin_labeled(
                     &options,
                     origin,
                     style,
                     delegate.then_some(task.as_str()),
-                    step.labels(),
+                    opening.labels(),
                     &mut info,
                 )
                 .await
@@ -654,6 +655,7 @@ impl Host {
                         env.stopped.send_replace(true);
                     }
                 })?;
+            let step = opening.activate(options.input == Input::Coordinate);
             env.desktop_started.notify_one();
             // Physical jobs hold an exclusive reservation. Arm the latch
             // before the first possible effect, so cancellation at an

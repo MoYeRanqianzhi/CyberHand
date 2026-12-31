@@ -317,7 +317,7 @@ impl Desktop<'_> {
         let mut info = json!({});
         // A batch needs only its cursor title. Delegation must also load
         // previous turns, including those from an earlier exec invocation.
-        let step = self.activity.step(
+        let opening = self.activity.open(
             "main",
             call.cursor_name.as_deref(),
             call.cursor_summary.as_deref(),
@@ -329,10 +329,11 @@ impl Desktop<'_> {
                 origin,
                 self.settings.cursor.clone(),
                 Some(&call.task),
-                step.labels(),
+                opening.labels(),
                 &mut info,
             )
             .await?;
+        let step = opening.activate(options.input == Input::Coordinate);
         self.pin(task.session.id.clone(), out);
         self.token.check()?;
         let delivery = delivery(&mut info, out);
@@ -399,7 +400,7 @@ impl Desktop<'_> {
         }
         let origin = options.resolve()?;
         let mut info = json!({});
-        let step = self.activity.step(
+        let opening = self.activity.open(
             "main",
             direct.cursor_name.as_deref(),
             direct.cursor_summary.as_deref(),
@@ -411,10 +412,11 @@ impl Desktop<'_> {
                 origin,
                 self.settings.cursor.clone(),
                 None,
-                step.labels(),
+                opening.labels(),
                 &mut info,
             )
             .await?;
+        let _step = opening.activate(options.input == Input::Coordinate);
         self.pin(task.session.id.clone(), out);
         self.token.check()?;
         let delivery = delivery(&mut info, out);

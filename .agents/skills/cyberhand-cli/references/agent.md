@@ -55,7 +55,7 @@ Check `error` and any `message` before repeating an action. A failed screenshot 
 
 Use `computer_use` with `{"observe":"list-windows"}` to find a target. For a background control, request `{"pointer_id":"orders","window_id":"ID","observe":"snapshot"}`, then reuse the same pointer and window with `"actions":[{"type":"click","ref":"REF"}]`. A delegated `computer_exec` task with `window_id` or `app` also uses accessibility by default.
 
-`pointer_id` identifies control references and history. The default `main` pointer displays the configured name. Other pointers display their IDs. On either tool, use `cursor_name` (up to 32 characters) to give that pointer a public name for the task and `cursor_summary` (up to 48 characters) to describe only this step. Keep private details out of both. Neither changes the session title or target.
+`pointer_id` identifies control references and history. The default `main` pointer displays the configured name. Other pointers display a safe ID or a numbered label. A rejected target leaves the previous name intact. On either tool, use `cursor_name` (up to 32 characters) to give that pointer a public name for the task and `cursor_summary` (up to 48 characters) to describe only this step. Keep private details out of both. Neither changes the session title or target.
 
 When the built-in main agent offers `"observe":"live"`, use it for a changing foreground display. It samples the selected monitor during one coordinate batch. Inspect the last frame on the next turn before continuing. Previews may be downscaled. Use `live.display_size` for physical coordinates. The frame cache expires with the observation. Use screenshots or accessibility to confirm uncertain results.
 
