@@ -1183,6 +1183,7 @@ impl App {
         status["timeline"] = json!(self.preview.as_ref().and_then(|v| v.panel.timeline_scope()));
         status["replaying"] = json!(self.replaying());
         status["attachments"] = json!(input.files.len());
+        status["parked_drafts"] = json!(self.drafts.len());
         status["editing_command"] = json!(input.editing_command() || self.query_line().is_some());
         status["traffic_lights"] = json!(c.app.traffic_lights);
         status["uniform_text"] = json!(c.app.uniform_text);
@@ -1429,6 +1430,7 @@ impl App {
                 {
                     Ok(error("busy"))
                 } else if self.providers.as_ref().is_some_and(|e| e.dirty())
+                    || self.drafts.len() != 0
                     || !input.empty()
                     || self.query_line().is_some()
                 {
@@ -1512,7 +1514,12 @@ impl App {
                     return error(code);
                 }
             }
-            Status | Sessions { .. } => return self.remote_status(),
+            Status => return self.remote_status(),
+            Sessions { .. } => {
+                let mut status = self.remote_status();
+                status["draft_sessions"] = json!(self.drafts.sessions().collect::<Vec<_>>());
+                return status;
+            }
             Rename { title } => {
                 if cyberhand_computer_use::session::title::manual_title(&title).is_err() {
                     return error("invalid_title");
@@ -1728,8 +1735,12 @@ impl App {
                     Resume { id } => Some(id),
                     _ => None,
                 };
-                if self.change_pin(target).is_err() {
-                    return error("session_unavailable");
+                if let Err(problem) = self.change_pin(target) {
+                    return error(if problem.is::<crate::drafts::Full>() {
+                        "draft_capacity"
+                    } else {
+                        "session_unavailable"
+                    });
                 }
             }
             BrowserShow { id, close } => {

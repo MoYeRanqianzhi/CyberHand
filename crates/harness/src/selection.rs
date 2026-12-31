@@ -23,6 +23,12 @@ pub(super) struct Read {
 }
 
 impl Read {
+    // Keep the single native reader slot occupied, but permanently
+    // revoke its right to insert into a later editor with the same pin.
+    pub(super) fn cancel(&mut self) {
+        self.until = None;
+    }
+
     pub(super) fn active(&self) -> bool {
         self.until.is_some()
     }

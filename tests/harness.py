@@ -1750,6 +1750,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         draft.write_text("local-only-1732")
         assert not control("attach", str(draft))["visible"]
         control("quit", error="draft_pending")
+        # An IPC session switch must not retarget an unsent file. Closing
+        # an empty editor in another session still protects the old draft.
+        initial = control("status")["pinned_session"]
+        switched = control("new")
+        assert switched["attachments"] == 0 and switched["parked_drafts"] == 1
+        assert initial in control("sessions")["draft_sessions"]
+        control("send", "--draft", error="draft_unavailable")
+        control("quit", error="draft_pending")
+        assert control("resume", initial)["attachments"] == 1
         receipt = control("send", "/quit", "--attach", str(root / "case sample.txt"))
         turn = next_request()
         pending = control("result", receipt["request_id"])

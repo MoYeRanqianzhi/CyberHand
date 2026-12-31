@@ -18,7 +18,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `messages ID --attach` | Insert a quote into the visible draft without sending. Check the `attachments` count. Include `--all-sessions` again for a foreign ID |
 | `quit` | Exit an idle instance. It refuses to discard a draft, recording or unfinished task |
 | `send "Request" --attach FILE` | Start with literal text, files or both. Repeat `--attach` for more files. Use `-` for UTF-8 stdin. Keep the editor draft intact |
-| `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files |
+| `attach [--focus] FILE...`, `send --draft` | Add files to the user's draft without sending. Use `--focus` to reveal it without starting a recording. Only `send --draft` submits the prepared text and files. When `editing_command` is true, leave the local command intact |
 | `unsent` | Recover the oldest compatible local draft in the current conversation. Other recordings stay parked. Check `preparing_messages`, `unsent_drafts` (current conversation) and `total_unsent_drafts` in `status` |
 | `send --steer REQUEST_ID "Update"` | Send a correction to the active `request_id`. Repeat freely, or use `--draft` to send the editor contents. A file still loading at IPC timeout or disconnect loses its queue position. The next inference reads the pending messages together, in send order. Check `queued_messages` in status |
 | `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
@@ -39,7 +39,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `keep-open-after-send on`, `keep-open-after-send off` | Keep the editor visible after sending or restore automatic hiding |
 | `auto-record-next-turn on`, `auto-record-next-turn off` | Start a new recording after a spoken turn or cancel that behavior. Enable only at the user's request |
 | `voice-wake on`, `voice-wake off` | Enable or disable an already configured wake service. Only enable at the user's explicit request. Monitoring continues with the window hidden |
-| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map |
+| `sessions`, `new`, `resume UUID`, `pin UUID` | List recent IDs, create and pin a conversation or switch to an existing one. Use `sessions --titles` for the optional `session_titles` map. Switching restores that conversation’s own editor. Find parked edits in `draft_sessions` and check `parked_drafts` in status |
 | `rename "Quarterly budget"` | Rename the pinned conversation without sending a model message. The pin stays unchanged |
 | `tasks`, `stop ID`, `stop`, `force-stop` | List work, cancel one task or stop the request. Force stop also cancels the closing report and pauses voice wake |
 | `continue`, `retry` | Resume a stopped request |

@@ -85,6 +85,12 @@ impl Controls {
     // An explicit selection and a submission to a pinned conversation
     // must give the same recovery choices. Neither changes the pin.
     pub(super) fn session_format_notice(&self, error: &anyhow::Error) -> Option<&'static str> {
+        if error.is::<crate::drafts::Full>() {
+            return Some(self.tr(
+                "草稿已满，请先处理现有草稿",
+                "Finish an existing draft before switching",
+            ));
+        }
         error
             .is::<cyberhand_computer_use::session::HeaderError>()
             .then(|| {
@@ -124,9 +130,19 @@ impl Controls {
         Ok(())
     }
 
-    pub fn sessions(&self, home: &Path) -> Result<Panel> {
+    pub fn sessions(&self, home: &Path, drafts: &crate::drafts::Drafts) -> Result<Panel> {
         use cyberhand_computer_use::session::Session;
-        let recent = Session::recent(&home.join("agent"), 64)?;
+        let store = home.join("agent");
+        let mut recent = Session::recent(&store, 64)?;
+        // Keep parked edits reachable even after newer journals push a
+        // draft's session beyond the normal recent-history cutoff.
+        for id in drafts.sessions() {
+            if !recent.iter().any(|s| s.id == id)
+                && let Ok(session) = Session::summary(&store, id)
+            {
+                recent.push(session);
+            }
+        }
         let rows = recent
             .into_iter()
             .map(|s| {
@@ -143,7 +159,12 @@ impl Controls {
                     }
                     .into()
                 });
-                Item::choice(label, s.id[..8].to_owned(), Command::Pin(s.id), checked)
+                let hint = if drafts.sessions().any(|id| id == s.id) {
+                    format!("{}  {}", self.tr("草稿", "Draft"), &s.id[..8])
+                } else {
+                    s.id[..8].to_owned()
+                };
+                Item::choice(label, hint, Command::Pin(s.id), checked)
             })
             .collect::<Vec<_>>();
         if rows.is_empty() {
@@ -775,7 +796,7 @@ mod tests {
         );
         assert!(!restarted.app.glass_cursor);
         assert_eq!(
-            restarted.sessions(home)?.accept(),
+            restarted.sessions(home, &Default::default())?.accept(),
             Some(Command::Pin(first.clone()))
         );
         assert_eq!(

@@ -297,6 +297,63 @@ pub struct Input {
 }
 
 impl Input {
+    /// A new session inherits the preferred input surface, never a
+    /// recording, text selection, previous undo stack or auto-send flag.
+    /// Continue allocating IDs above any still outstanding thumbnail.
+    pub(super) fn blank_session(&self) -> Self {
+        Self {
+            voice: self.voice,
+            mode: if self.ready() {
+                Mode::Ready
+            } else {
+                Mode::Text
+            },
+            next_id: self.next_id,
+            ..Self::default()
+        }
+    }
+
+    /// Only committed edits can move between a window and the pin cache.
+    /// The OS owns the preedit string, and streams belong to the caller.
+    pub(super) fn park_session(&mut self) {
+        self.discard_recording();
+        self.pending.clear();
+        self.hovering_files = false;
+        self.live_audio = false;
+        self.duplex = None;
+        self.task = Task::Idle;
+    }
+
+    /// Count shared attachment identities once across the live edit and
+    /// its bounded undo stack. A removed clipboard image can be by far the
+    /// largest object still retained even if the visible line is tiny.
+    pub(super) fn draft_bytes(&self) -> usize {
+        let mut seen = std::collections::BTreeSet::new();
+        let files = self
+            .files
+            .iter()
+            .chain(self.undo.iter().flat_map(|edit| &edit.files));
+        let data = files
+            .filter(|file| seen.insert(file.id))
+            .map(|file| {
+                std::mem::size_of::<Attachment>()
+                    + file.label.capacity()
+                    + file.source.path().map_or(0, |p| p.capacity())
+                    + file.source.retained_bytes()
+            })
+            .sum::<usize>();
+        let history = self
+            .undo
+            .iter()
+            .map(|edit| {
+                std::mem::size_of::<Snapshot>()
+                    + edit.text.capacity()
+                    + edit.files.capacity() * std::mem::size_of::<Rc<Attachment>>()
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Input>() + self.text.capacity() + data + history
+    }
+
     // The order of the objects in the string is the order of the paths.
     // Count before editing, including when a drop replaces a mixed range.
     fn file_range(&self, range: &Range<usize>) -> Range<usize> {

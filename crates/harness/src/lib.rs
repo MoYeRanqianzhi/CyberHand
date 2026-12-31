@@ -6,6 +6,7 @@ mod clipboard;
 mod context;
 mod controls;
 mod delivery;
+mod drafts;
 mod focus;
 mod glass;
 mod input;
@@ -1406,6 +1407,7 @@ struct App {
     // Only the edit and selection survive a hide. Recreate suggestions
     // against the latest task and catalog instead of reviving old actions.
     parked_line: Option<Input>,
+    drafts: drafts::Drafts,
     resources: Option<Resources>,
     controls: Controls,
     // A reload can change the pin, microphone destination and access
@@ -2109,6 +2111,7 @@ impl App {
             || !self.input().empty()
             || self.profile_in_use()
             || self.outbox.unsent() != 0
+            || self.drafts.len() != 0
             || self.insertion_pending()
             || self.encoding_snip
             || self.pasting.is_some()
@@ -2618,7 +2621,7 @@ impl App {
             }
             Sessions => {
                 let panel = cyberhand_config::home()
-                    .and_then(|home| c.sessions(&home))
+                    .and_then(|home| c.sessions(&home, &self.drafts))
                     .unwrap_or_else(|_| {
                         Panel::notice(c.tr("无法读取会话", "Cannot read conversations"))
                     });
@@ -2631,9 +2634,9 @@ impl App {
                 };
                 let result = self.change_pin(target);
                 let c = &self.controls;
-                let message = if let Err(error) = result {
+                let message = if let Err(error) = &result {
                     eprintln!("Cannot pin conversation: {error:#}");
-                    c.session_format_notice(&error)
+                    c.session_format_notice(error)
                         .unwrap_or_else(|| {
                             c.tr(
                                 "会话不可用或配置已改变，请检查后 /reload",
@@ -2648,7 +2651,11 @@ impl App {
                         c.app.pinned_session.as_deref().unwrap()
                     )
                 };
-                self.panel(events, Panel::notice(message))?;
+                if result.is_err()
+                    || (self.input().command().is_none() && self.query_line().is_none())
+                {
+                    self.panel(events, Panel::notice(message))?;
+                }
                 self.sync_tray();
             }
             Stop => self.stop_request(),
@@ -2822,34 +2829,12 @@ impl App {
     // presentation to the caller so a remote change never opens a panel.
     fn change_pin(&mut self, target: Option<String>) -> Result<()> {
         let previous = self.controls.app.pinned_session.clone();
-        self.controls.pin(&cyberhand_config::home()?, target)?;
-        let c = &self.controls;
-        if previous != c.app.pinned_session {
-            self.context.invalidate();
-            self.engine.last_result = None;
-            self.engine.conversation = Default::default();
-            self.listener = None;
-            self.delivery = None;
-            self.shows = Default::default();
-            self.engine.dictation = None;
-            let input = self
-                .preview
-                .as_mut()
-                .map_or(&mut self.parked, |v| &mut v.input);
-            input.task = Task::Idle;
-            input.discard_recording();
-            if let Some(resources) = &mut self.resources {
-                resources.recorder.discard();
-            }
-            if let Some(v) = &mut self.preview {
-                v.recall = Default::default();
-                v.recorder.configure(c, self.engine.sharing_desktop());
-                if v.panel.is_timeline() {
-                    v.end_picker();
-                }
-                v.update();
-            }
+        if target != previous && !self.can_park(target.as_deref()) {
+            return Err(drafts::Full.into());
         }
+        let fresh = target.is_none();
+        self.controls.pin(&cyberhand_config::home()?, target)?;
+        self.switched_pin(previous, fresh);
         Ok(())
     }
 
@@ -3006,8 +2991,23 @@ impl App {
         let in_use = self.profile_in_use();
         let bind = (destination && in_use && self.controls.bound_input.is_none())
             .then(|| self.controls.chosen_input());
-        let result = change(self);
+        let mut result = change(self);
         let refreshed = result.is_ok() || self.controls.failed;
+        if previous != self.controls.app.pinned_session {
+            // A reload can change the persisted pin independently of
+            // the catalog. Keep the in-memory pin on a failed transfer.
+            // Submission checks the on-disk pin before contacting a model.
+            if in_use || !self.can_park(self.controls.app.pinned_session.as_deref()) {
+                self.controls.app.pinned_session.clone_from(&previous);
+                result = Err(if in_use {
+                    anyhow::anyhow!("conversation in use")
+                } else {
+                    drafts::Full.into()
+                });
+            } else {
+                self.switched_pin(previous.clone(), false);
+            }
+        }
         if result.is_ok() {
             if let Some(binding) = bind {
                 self.controls.bound_input = Some(binding);
@@ -3050,22 +3050,6 @@ impl App {
             if let Some(resources) = &mut self.resources {
                 resources.recorder.discard();
             }
-        }
-        if previous != c.app.pinned_session {
-            self.engine.last_result = None;
-            self.engine.conversation = Default::default();
-            self.delivery = None;
-            self.shows = Default::default();
-            if let Some(v) = &mut self.preview {
-                v.recall = Default::default();
-                if v.panel.is_timeline() {
-                    v.end_picker();
-                }
-            }
-            self.preview
-                .as_mut()
-                .map_or(&mut self.parked, |v| &mut v.input)
-                .task = Task::Idle;
         }
         if refreshed && let Some(v) = &mut self.preview {
             v.profile_changed(c);
