@@ -4008,6 +4008,7 @@ pub fn run() -> Result<()> {
     app.controls.app.wake = None;
     app.controls.app.attach = None;
     let _ = app.reload();
+    app.parked.task = drafts::resting_task(app.controls.app.pinned_session.as_deref());
     let _server = remote::Server::start(events.create_proxy(), app.engine.annotations.clone())
         .map_err(|e| {
             app.controls.available = false;

@@ -1,7 +1,8 @@
 //! Unsubmitted edits belong to a conversation, whether or not its editor
 //! currently has a native window. Keep them in memory only. Never serialize
 //! clipboard bytes, paths or a command the user has not executed.
-use super::{App, Input, audio};
+use super::{App, Input, Task, audio};
+use cyberhand_computer_use::session::Session;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -34,6 +35,29 @@ impl std::fmt::Display for Full {
 }
 
 impl std::error::Error for Full {}
+
+// A stopped request can have an empty editor. Derive its action from the
+// selected journal on both restart and pin changes instead of attaching
+// it to a parked draft. A new turn from another client supersedes it.
+// Playback interruption inside a live call is not a stopped agent.
+pub(super) fn resting_task(pin: Option<&str>) -> Task {
+    if let Some(id) = pin
+        && let Ok(home) = cyberhand_config::home()
+        && let Ok(Some(last)) = Session::last_receipt(&home.join("agent"), id)
+        && resumable(&last)
+    {
+        Task::Stopped
+    } else {
+        Task::Idle
+    }
+}
+
+fn resumable(last: &cyberhand_computer_use::session::Entry) -> bool {
+    last.role == "failed"
+        || (last.role == "interrupted"
+            && last.details["run"].is_object()
+            && last.details["playback"] != true)
+}
 
 impl App {
     // Reserve room before persisting a new pin. Switching back to an
@@ -124,6 +148,9 @@ impl App {
             }
             line = destination.line;
         }
+        if !fresh {
+            input.task = resting_task(self.controls.app.pinned_session.as_deref());
+        }
         input.set_voice(self.controls.voice());
         if let Some(view) = &mut self.preview {
             view.picker.line = line;
@@ -144,6 +171,34 @@ mod tests {
     fn select(app: &mut App, pin: &str, fresh: bool) {
         let old = app.controls.app.pinned_session.replace(pin.into());
         app.switched_pin(old, fresh);
+    }
+
+    #[test]
+    fn only_a_terminal_agent_failure_or_stop_allows_continuation() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut log = Session::open(home.path(), None, false, String::new(), String::new())?;
+        let id = log.id.clone();
+        let ready = || {
+            Session::last_receipt(home.path(), &id)
+                .unwrap()
+                .as_ref()
+                .is_some_and(resumable)
+        };
+        log.record_event("interrupted", "stop", serde_json::json!({"run":{}}))?;
+        assert!(ready());
+        log.record("user", "another request")?;
+        assert!(!ready());
+        log.record_event(
+            "interrupted",
+            "barge in",
+            serde_json::json!({"playback":true}),
+        )?;
+        assert!(!ready());
+        log.record("failed", "failed")?;
+        assert!(ready());
+        log.record("done", "another client finished")?;
+        assert!(!ready());
+        Ok(())
     }
 
     #[test]

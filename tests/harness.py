@@ -1634,6 +1634,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         settled("stopped")
         until(focused, "force stop did not restore the input")
         assert server.pending.empty(), "force stop issued an extra model call"
+        # The button is a property of the interrupted conversation even
+        # when there is no draft. No previous successful usage may leak in.
+        stopped_pin = pin()
+        usage = control("usage")
+        assert usage["outcome"] == "interrupted" and usage["metrics"]["turns"] == 0, usage
+        assert control("new")["task"] == "idle"
+        assert control("resume", stopped_pin)["task"] == "stopped"
         enter("/retry")
         retry = next_request()
         assert "Continue the stopped task" in retry.text

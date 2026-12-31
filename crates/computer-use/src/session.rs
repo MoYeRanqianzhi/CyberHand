@@ -747,6 +747,34 @@ impl Session {
         Ok(())
     }
 
+    /// Inspect a small terminal receipt without loading the conversation.
+    /// A missing, oversized or still-being-written last record is not a
+    /// reason to offer an action from an earlier turn. Never scan backwards
+    /// beyond the bounded tail or decode audio to populate a UI button.
+    pub fn last_receipt(home: &Path, id: &str) -> Result<Option<Entry>> {
+        ensure!(valid(id), "invalid CyberHand session ID");
+        let path = home.join("sessions").join(format!("{id}.jsonl"));
+        let (mut file, size) = checked_file(&path, OpenOptions::new().read(true))?;
+        let mut header = String::new();
+        BufReader::new((&mut file).take(64 << 10)).read_line(&mut header)?;
+        Metadata::parse(&header)?.check(id, None)?;
+        let start = size.saturating_sub(8192).max(header.len() as u64 - 1);
+        if start + 1 >= size {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = vec![0; (size - start) as usize];
+        file.read_exact(&mut tail)?;
+        let Some(line) = tail.strip_suffix(b"\n") else {
+            return Ok(None);
+        };
+        let Some(before) = line.iter().rposition(|&c| c == b'\n') else {
+            return Ok(None);
+        };
+        let offset = before + 1;
+        Entry::parse(&line[offset..], start + offset as u64).map(Some)
+    }
+
     /// Check a particular journal in the selected store. Do not follow file
     /// links or use a session ID from a different journal's header.
     pub fn summary(home: &Path, id: &str) -> Result<Summary> {
@@ -1511,6 +1539,26 @@ mod tests {
         let missing = Uuid::new_v4().to_string();
         assert!(Session::resume_for_caller(home, &missing, "parent").is_err());
         assert!(!home.join(format!("sessions/{missing}.lock")).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn last_receipt_never_revives_a_decision_below_a_later_record() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut log = Session::open(home.path(), None, false, String::new(), String::new())?;
+        let id = log.id.clone();
+        let last = || Session::last_receipt(home.path(), &id);
+        assert!(last()?.is_none());
+        log.record("failed", "first")?;
+        assert_eq!(last()?.unwrap().role, "failed");
+        log.record_with_payload("user", "speech", Value::Null, &vec![1; 1 << 20])?;
+        assert!(last()?.is_none());
+        let offset = log.next_id();
+        log.record("interrupted", "stop")?;
+        assert_eq!(last()?.unwrap().id, offset);
+        log.log.write_all(br#"{"id":0,"text":"still writing"#)?;
+        assert!(last()?.is_none());
+        assert!(Session::last_receipt(home.path(), "../").is_err());
         Ok(())
     }
 

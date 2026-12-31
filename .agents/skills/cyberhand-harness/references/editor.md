@@ -91,7 +91,7 @@ Open cards stay together until dismissed, the pin changes or Harness exits. Clic
 
 Alt+H hides all windows and pauses manual recording. During a full-duplex call it ends the call. The minus button hides just the cards. Press Alt+H again to restore hidden cards, including notices that arrived while hidden. Alt+D closes the current card. On a question it warns first. Press it again within three seconds to skip. Editing or hiding the question clears the warning. Press Alt+Shift+D or click **Close all** to the right of the page markers to dismiss all notices and keep the pending question and reply.
 
-With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows, macOS and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows, macOS and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch conversations when idle or stopped.
+With no content, click the square or use `/stop`. Use `/tasks` and `/stop UUID` for one task. On Windows, macOS and X11, two Esc taps within 400 ms stop the task group by default. On Wayland use `/stop` or end desktop sharing. Use `/force-stop` to also cancel the closing model request and pause voice wake. Windows, macOS and X11 bind this to Ctrl+Alt+X. Once stopped, click the triangle or use `/continue` or `/retry`. Switch conversations when idle or stopped. Returning to a conversation or restarting restores Continue if the last entry is a task stop or failure. Recovery always needs an explicit action.
 
 ## Browser controllers
 
