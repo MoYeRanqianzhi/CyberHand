@@ -66,7 +66,7 @@ CI 还会检查可执行文件的动态依赖，在空 `PATH` 下单独启动 CL
 项目文档位于根目录的 README 与本目录 `docs/`，写给使用和开发 CyberHand 的人，而不是 Agent 的工作记录。改动影响文档所描述的行为时，请在同一个 Pull Request 中更新文档。
 
 - [`README.md`](../README.md) 与 [`README.en.md`](../README.en.md) 分别用中文和英文写成，各自按语言习惯表述。两者结构大致对应，修改其中一份时，请同步检查另一份的事实和数字。
-- `docs/` 下的指南目前只有中文版。各项配置的默认值和校验规则以[配置参考](configuration.md)为准，停止行为以[安全停止与人工接管](desktop-control.md#安全停止与人工接管)为准，其他页面链接到这两处，不重复整段说明。
+- `docs/` 下的指南以中文为主。[视频教程](tutorial-video.md)另有[英文版](tutorial-video.en.md)，请同步维护。各项配置的默认值和校验规则以[配置参考](configuration.md)为准，停止行为以[安全停止与人工接管](desktop-control.md#安全停止与人工接管)为准，其他页面链接到这两处，不重复整段说明。
 - 性能数据须注明构建、硬件、分辨率和测量方法，见[性能实测与测试指南](benchmarks.md)。
 - 根目录 README 同时是 crates.io 上 `cyberhand` 包的说明页，也会被打包进 npm 包。
 - 增删或改名公开 Skill 文件时，请同步 `src/install.rs` 的内嵌清单、根 `Cargo.toml` 的 `include` 和 `npm/cli/package.json` 的 `files`。合并包沿用 CLI 模板，所以该模板列出两份指南。Harness 指南还需同步 `npm/harness/package.json`。请逐个列出文件，按目录打包可能带入 Git 忽略的本地记录。

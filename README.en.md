@@ -72,6 +72,8 @@ cyberhand use --continue annotate clear
 
 ## Install and try it
 
+Follow [Lesson 01 · Installation and setup](docs/tutorial-video.en.md) in English or Chinese. Choose an installation method, jump to your model provider and copy the settings from the guide to get your first reply.
+
 ### Let an agent install it
 
 Send this line to an agent that can read web pages and run local commands. It will install or update CyberHand for you and check your `PATH` and short commands.
@@ -184,4 +186,4 @@ Issues and pull requests are welcome, and so is help from AI, provided a person 
 
 ## License
 
-[MIT](LICENSE)
+The code uses the [MIT license](LICENSE). The tutorial's AI-generated Manbo narration is shared under CC BY-NC-SA 4.0 and the fonts under SIL OFL 1.1. See [credits and reuse](docs/tutorial-video.en.md#credits-and-reuse).

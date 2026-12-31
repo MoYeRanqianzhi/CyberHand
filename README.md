@@ -72,6 +72,8 @@ cyberhand use --continue annotate clear
 
 ## 安装与试用
 
+第一次用 CyberHand，可以跟着[双语视频第一课《安装与配置》](docs/tutorial-video.md)操作。选一种安装方式，跳到你用的模型平台，跟着发出第一条消息。讲义里的命令和配置项可以直接复制。
+
 ### 让 Agent 代为安装
 
 把下面这句话发给能读取网页、能执行本地命令的 Agent，它会替你安装或升级 CyberHand，并核对 `PATH` 与短命令。
@@ -183,6 +185,6 @@ ch agent --model provider/model "项目在 $PWD。应用重启后会丢失已保
 
 ## 许可
 
-[MIT](LICENSE)
+程序代码采用 [MIT 许可](LICENSE)。教程的曼波 AI 配音和字体分别采用 CC BY-NC-SA 4.0 和 SIL OFL 1.1，详见[署名和复用](docs/tutorial-video.md#署名和复用)。
 
 感谢 [LinuxDo](https://linux.do/) 社区
