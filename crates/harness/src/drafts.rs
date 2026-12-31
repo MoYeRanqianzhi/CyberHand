@@ -92,6 +92,7 @@ impl App {
         }
         self.context.invalidate();
         self.engine.last_result = None;
+        self.pending_problem = None;
         self.engine.conversation = Default::default();
         self.engine.dictation = None;
         self.engine.playback = None;

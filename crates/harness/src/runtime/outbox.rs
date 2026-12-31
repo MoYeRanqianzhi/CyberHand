@@ -266,16 +266,15 @@ impl App {
 
     pub(super) fn editor_loaded(
         &mut self,
-        events: &ActiveEventLoop,
         key: u64,
         message: Result<Message>,
         reply: Option<Receipt>,
-    ) -> Result<()> {
+    ) {
         let Some(Pending { ticket, backup, .. }) = self.outbox.pending.remove(&key) else {
             if let Some(reply) = reply {
                 reply.reject("cancelled");
             }
-            return Ok(());
+            return;
         };
         let expired = reply.as_ref().is_some_and(Receipt::expired);
         let accepted = if expired {
@@ -297,7 +296,7 @@ impl App {
                 && self.try_restore(key)
             {
                 if !remote {
-                    self.request_problem(events, error)?;
+                    self.request_problem(error);
                 }
             } else {
                 self.hint_unsent();
@@ -309,7 +308,6 @@ impl App {
         } else if let Some(reply) = reply {
             self.answer_submission(reply, Ok(()));
         }
-        Ok(())
     }
 
     pub(super) fn retire_guidance(&mut self) {

@@ -130,6 +130,13 @@ impl Picker {
             return;
         }
         let completed = self.worker.take().unwrap().join();
+        // A tray command can claim the popup without editing the @ line.
+        // A matching path alone no longer grants this scan the right to
+        // replace a conversation or report row under the user's Enter.
+        if !matches!(panel.caption, Caption::Input) {
+            self.requested = None;
+            return;
+        }
         if let Ok((query, result)) = completed
             && self.requested.as_ref() == Some(&query)
             && self.files()
@@ -447,7 +454,7 @@ impl App {
             return;
         }
         view.recall.pending = false;
-        if changed != view.changed || self.engine.preparing {
+        if changed != view.changed || self.engine.preparing || view.choosing() {
             return;
         }
         let Ok(recall) = history else {
@@ -508,6 +515,32 @@ mod tests {
         assert!(panel.accept().is_none());
         assert!(picker.refresh(&mut panel, &controls, Task::Idle));
         assert_eq!(panel.accept(), Some(Command::New));
+    }
+
+    #[test]
+    fn a_late_directory_scan_cannot_replace_a_tray_selection() {
+        let mut picker = Picker::default();
+        picker.set("@old");
+        picker.requested = Some("old".into());
+        picker.worker = Some(thread::spawn(|| {
+            (
+                "old".into(),
+                Ok(vec![Item::new(
+                    "old.txt",
+                    Command::Path("old.txt".into(), false),
+                )]),
+            )
+        }));
+        let mut panel = Panel::choices(
+            "Recent",
+            vec![Item::new("Current", Command::Pin("same".into()))],
+        );
+        while !picker.worker.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        picker.poll(&mut panel, false);
+        assert_eq!(panel.accept(), Some(Command::Pin("same".into())));
+        assert!(picker.requested.is_none() && picker.worker.is_none());
     }
 
     #[test]

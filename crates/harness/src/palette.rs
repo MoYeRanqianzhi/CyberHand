@@ -704,6 +704,13 @@ impl Panel {
         !self.title.is_empty()
     }
 
+    /// A list opened from the tray or a completed command can sit over
+    /// another edit. Its Enter key still belongs to that list, even while
+    /// it is empty, loading, or displaying an error.
+    pub(super) fn standalone(&self) -> bool {
+        self.active() && self.expires.is_none() && !self.editable()
+    }
+
     // A footer also owns an uncommitted composition or a file search.
     // Those edits share the presentation cache, but have no slash
     // source and must never acquire command completion or consent.

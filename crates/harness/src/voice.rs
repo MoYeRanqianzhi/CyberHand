@@ -909,7 +909,7 @@ impl App {
                         if let Err(error) =
                             self.deliver_voice(events, target, std::mem::take(&mut *wav))
                         {
-                            self.request_problem(events, error)?;
+                            self.request_problem(error);
                         }
                     }
                     (None, Err(_)) => return self.listener_failed(events),

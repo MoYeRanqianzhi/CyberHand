@@ -2520,6 +2520,48 @@ mod tests {
             assert_eq!(app.input().value(), "/effort low");
             assert!(app.preview.as_ref().unwrap().panel.accept().is_none());
 
+            // Neither the tray nor a delayed completion may redirect a
+            // press intended for a row to the ordinary draft underneath.
+            let v = app.preview.as_mut().unwrap();
+            v.input.place(0, false);
+            v.input.place(v.input.value().len(), true);
+            v.input.replace("private draft");
+            let original = Command::Pin("visible choice".into());
+            app.panel(
+                events,
+                Panel::choices(
+                    "Resume",
+                    vec![crate::Item::new("Selected", original.clone())],
+                ),
+            )?;
+            app.execute(events, select("b"))?;
+            app.request_problem(anyhow::anyhow!("late completion"));
+            let v = app.preview.as_mut().unwrap();
+            v.sync_picker(&app.controls, false);
+            v.activate(true);
+            assert_eq!(v.request.take(), Some(original));
+            assert_eq!(v.input.value(), "private draft");
+            v.dismiss_panel();
+            app.flush_problem();
+            assert!(app.preview.as_ref().unwrap().panel.expires.is_some());
+            // Reproduce a delayed ASR packet in the very same batch as
+            // Enter. The model action stays selected and the inserted
+            // words remain an unsent, editable part of the original text.
+            app.panel(events, Panel::models(&app.controls))?;
+            let v = app.preview.as_mut().unwrap();
+            v.panel.step(true);
+            let expected = v.panel.accept().unwrap();
+            assert!(matches!(expected, Command::Apply(Setting::Model(_), _)));
+            app.engine.dictation = Some(crate::runtime::Dictation::pending_for_test(91));
+            app.transcript(91, Ok(" with dictation".into()));
+            let v = app.preview.as_mut().unwrap();
+            v.sync_picker(&app.controls, false);
+            v.activate(true);
+            assert_eq!(v.request.take(), Some(expected));
+            assert_eq!(v.input.value(), "private draft with dictation");
+            v.dismiss_panel();
+            app.change_profile(select("a"))?;
+
             // Retrying a failed local edit must not send the ordinary
             // message underneath it. Exercise the actual picker twice.
             let v = app.preview.as_mut().unwrap();

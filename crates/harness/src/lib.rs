@@ -333,8 +333,24 @@ impl Preview {
         );
     }
 
+    // Commands, file queries and independent menus all own the next
+    // confirmation. Replacing any one of them with a toast redirects
+    // Enter to the draft beneath it, sometimes in the same event batch.
+    fn choosing(&self) -> bool {
+        (self.panel.active() && self.panel.expires.is_none())
+            || self.picker.line.is_some()
+            || self.input.command().is_some()
+    }
+
     fn notice(&mut self, zh: &'static str, en: &'static str) {
-        self.panel = Panel::notice(if self.line.chinese { zh } else { en });
+        let message = if self.line.chinese { zh } else { en };
+        if self.choosing() {
+            if self.panel.active() && self.panel.expires.is_none() {
+                self.query_problem(message.into());
+            }
+            return;
+        }
+        self.panel = Panel::notice(message);
         self.refresh = false;
         self.window.request_redraw();
     }
@@ -363,10 +379,16 @@ impl Preview {
     // delivers it after this event, once the actions have been refreshed.
     fn invalidate_edit(&mut self) {
         self.panel.report = None;
+        self.refresh = true;
+        self.draft_changed();
+    }
+
+    // An ASR result is a real edit to the draft and invalidates a
+    // deferred paste. It did not edit or confirm the active command.
+    fn draft_changed(&mut self) {
         if let Some(paste) = &mut self.insertion {
             paste.edited();
         }
-        self.refresh = true;
         self.tooltip.aim(None);
         self.frame.hovered = None;
         self.changed = Instant::now();
@@ -476,23 +498,23 @@ impl Preview {
             let live = self.recorder.live_audio();
             if self.input.live_audio != live {
                 self.input.live_audio = live;
-                self.update();
+                self.refresh_state();
             }
             if let Some(text) = self.recorder.live.as_mut().and_then(|s| s.partial()) {
                 self.input.interim(text);
-                self.update();
+                self.refresh_state();
             }
             let snapshot = self.recorder.snapshot();
             self.frame.bars = snapshot.bars;
             self.input.set_voice_seconds(snapshot.seconds);
             if snapshot.failed {
                 self.microphone_failed();
-                self.update();
+                self.refresh_state();
                 self.microphone_notice();
             } else if snapshot.full && self.input.recording() == audio::State::Listening {
                 if self.input.native() {
                     self.input.pause_recording();
-                    self.update();
+                    self.refresh_state();
                     self.limit_notice();
                 } else {
                     self.input.pause_recording();
@@ -1032,7 +1054,12 @@ impl Preview {
                         if key.repeat {
                             return Ok(());
                         }
-                        if self.picker.line.is_some() {
+                        if self.panel.standalone() {
+                            // A tray list may sit over an unfinished @ or
+                            // slash query. Esc returns to that exact edit.
+                            self.dismiss_panel();
+                            self.update();
+                        } else if self.picker.line.is_some() {
                             self.end_picker();
                             self.update();
                         } else if self.panel.expires.is_some() && self.input.cancel_voice() {
@@ -1060,7 +1087,7 @@ impl Preview {
                         return Ok(());
                     }
                     Key::Named(NamedKey::Tab) if self.panel.active() => {
-                        if self.picker.files() {
+                        if self.picker.files() && !self.panel.standalone() {
                             self.choose();
                         } else if let Some(text) = self.panel.completion() {
                             self.set_query(&text);
@@ -1449,6 +1476,9 @@ struct App {
     encoding_snip: bool,
     inputs: Option<std::thread::JoinHandle<Result<audio::Inputs>>>,
     session_scan: Option<uuid::Uuid>,
+    // Keep only the latest human-readable failure for this conversation.
+    // Background work cannot take focus away from another application.
+    pending_problem: Option<String>,
 }
 
 impl App {
@@ -1675,6 +1705,27 @@ impl App {
         Ok(())
     }
 
+    fn queue_problem(&mut self, message: String) {
+        self.pending_problem = Some(message);
+        self.flush_problem();
+    }
+
+    // If a menu is open, deliver feedback when the user returns to the
+    // draft. A hidden Harness has no focus to reclaim. Its tray and IPC
+    // still expose the result immediately.
+    fn flush_problem(&mut self) {
+        if self.pending_problem.is_some()
+            && let Some(v) = &mut self.preview
+            && !v.choosing()
+            && v.showcase.is_none()
+            && let Some(message) = self.pending_problem.take()
+        {
+            v.panel = Panel::notice(message);
+            v.refresh = false;
+            v.window.request_redraw();
+        }
+    }
+
     fn panel(&mut self, events: &ActiveEventLoop, mut panel: Panel) -> Result<()> {
         // A tray catalog can own keyboard navigation during a duplex
         // call. Give it the same non-editing input filter as /settings.
@@ -1685,6 +1736,10 @@ impl App {
             self.show(events)?;
         }
         let v = self.preview.as_mut().unwrap();
+        if panel.expires.is_some() && v.choosing() {
+            self.queue_problem(panel.title);
+            return Ok(());
+        }
         v.tooltip.aim(None);
         if v.showcase.take().is_some() {
             v.focus();
@@ -3225,13 +3280,11 @@ impl App {
         };
         // A selection made in the notification area while hidden
         // must not steal focus from another application.
-        let choosing = self
-            .preview
-            .as_ref()
-            .is_some_and(|v| v.panel.source.is_some() || v.panel.catalog.is_some());
         if result.is_err() && editing {
             self.query_problem(events, true, message)?;
-        } else if (self.preview.is_some() && !choosing) || result.is_err() || c.wake_failed {
+        } else if result.is_err() || c.wake_failed {
+            self.queue_problem(message);
+        } else if self.preview.as_ref().is_some_and(|v| !v.choosing()) {
             self.panel(events, Panel::notice(message))?;
         }
         self.sync_tray();
@@ -3824,6 +3877,7 @@ impl ApplicationHandler<Event> for App {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() && !self.providers_only {
             self.release_profile();
+            self.flush_problem();
             self.settle_shows(events);
             self.quiet_for_recording();
             self.sync_shortcuts();

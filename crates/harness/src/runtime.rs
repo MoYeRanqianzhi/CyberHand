@@ -271,6 +271,15 @@ pub struct Dictation {
     cancel: Option<oneshot::Sender<()>>,
 }
 
+#[cfg(all(test, windows))]
+impl Dictation {
+    // Deliver a deterministic final packet between menu navigation and
+    // Enter in the native UI test, without starting capture or a service.
+    pub(super) fn pending_for_test(id: u64) -> Self {
+        Self { id, cancel: None }
+    }
+}
+
 impl Drop for Dictation {
     fn drop(&mut self) {
         if let Some(cancel) = self.cancel.take() {
@@ -618,7 +627,6 @@ use crate::{
     App,
     controls::Command,
     input::{Action, Task},
-    palette::Panel,
     settings::Setting,
 };
 use winit::event_loop::ActiveEventLoop;
@@ -674,7 +682,7 @@ impl App {
             if self.engine.remote_submission.is_some() {
                 self.acknowledge_submission(Err("input_rejected"));
             } else {
-                self.request_problem(events, error)?;
+                self.request_problem(error);
             }
         } else if action == Some(Action::Steer) && !self.engine.preparing {
             self.admitted(events)?;
@@ -716,7 +724,7 @@ impl App {
             let take = view.recorder.export()?;
             let live = view.recorder.live.take();
             view.input.pause_recording();
-            view.update();
+            view.refresh_state();
             self.engine.transcribe(&self.controls, take, live)?;
             view.notice("正在转写…", "Transcribing…");
             return Ok(());
@@ -793,13 +801,14 @@ impl App {
             return;
         };
         v.input.interim(String::new());
-        v.update();
+        v.refresh_state();
         if let Ok(text) = result {
             if v.input.insert_transcript(&text) {
                 // A switch back to text may have parked this same take.
                 // Only a successful insertion retires its PCM and marker.
                 v.input.discard_recording();
-                v.update();
+                v.draft_changed();
+                v.refresh_state();
             } else {
                 v.notice(
                     "无法插入转写，请检查指令、光标或长度",
@@ -840,7 +849,7 @@ impl App {
         if self.engine.run.as_ref().is_some_and(|r| r.admitted) {
             self.set_task(Task::Stopping);
         } else if let Some(view) = &mut self.preview {
-            view.update();
+            view.refresh_state();
         }
     }
 
@@ -867,7 +876,7 @@ impl App {
         self.stop_request();
         if let Some(view) = &mut self.preview {
             view.input.pause_recording();
-            view.update();
+            view.refresh_state();
         }
         self.sync_tray();
     }
@@ -883,7 +892,7 @@ impl App {
             v.refresh_state();
             // A command typed while the worker was closing can become
             // available now. Refresh its menu without submitting it.
-            if v.input.command().is_some() || v.picker.line.is_some() {
+            if !v.panel.standalone() && (v.input.command().is_some() || v.picker.line.is_some()) {
                 v.panel.source = None;
                 v.refresh_picker(&self.controls);
             }
@@ -893,11 +902,7 @@ impl App {
         self.sync_tray();
     }
 
-    pub(super) fn request_problem(
-        &mut self,
-        events: &ActiveEventLoop,
-        error: anyhow::Error,
-    ) -> Result<()> {
+    pub(super) fn request_problem(&mut self, error: anyhow::Error) {
         let c = &self.controls;
         let message = if let Some(notice) = c.selection_notice() {
             notice.to_owned()
@@ -1002,7 +1007,7 @@ impl App {
                 .to_owned()
             }
         };
-        self.panel(events, Panel::notice(message))
+        self.queue_problem(message);
     }
 
     pub(super) fn admitted(&mut self, events: &ActiveEventLoop) -> Result<()> {
@@ -1124,7 +1129,7 @@ impl App {
                 run.duplex = Some(state);
                 if let Some(v) = &mut self.preview {
                     v.input.duplex = Some((state, run.live_screen));
-                    v.update();
+                    v.refresh_state();
                 }
             }
             Signal::Interaction(interaction::Event::Ready { session, accept }) => {
@@ -1176,6 +1181,7 @@ impl App {
                 self.delivery = None;
                 self.engine.run.as_mut().unwrap().admitted = true;
                 self.engine.last_result = None;
+                self.pending_problem = None;
                 if let Some(parked) = parked {
                     self.shelve_recording(parked, destination);
                 } else {
@@ -1205,14 +1211,12 @@ impl App {
                     self.show(events)?;
                 }
             }
-            Signal::EditorLoaded(key, message, reply) => {
-                self.editor_loaded(events, key, message, reply)?
-            }
+            Signal::EditorLoaded(key, message, reply) => self.editor_loaded(key, message, reply),
             Signal::SpokenGuidance(ticket, message) => {
                 if !run.stopping
                     && let Err(error) = message.and_then(|m| ticket.submit(m))
                 {
-                    self.request_problem(events, error)?;
+                    self.request_problem(error);
                 }
             }
             Signal::Finished(result) => {
@@ -1223,7 +1227,7 @@ impl App {
                     self.parked.duplex = None;
                     if let Some(v) = &mut self.preview {
                         v.input.duplex = None;
-                        v.update();
+                        v.refresh_state();
                     }
                 }
                 // The agent waits for speak's playback receipt. A
@@ -1312,7 +1316,7 @@ impl App {
                 if let Err(error) = result {
                     self.engine.resume_after_stop = None;
                     if !rejected_remote && !cancelled_input {
-                        self.request_problem(events, error)?;
+                        self.request_problem(error);
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
                     return self.execute(events, command);
@@ -1523,6 +1527,17 @@ mod tests {
             app.parked.discard_recording();
             assert!(!app.confirm_exit());
         }
+    }
+
+    #[test]
+    fn late_failures_stay_hidden_and_do_not_cross_conversations() {
+        let mut app = App::default();
+        app.request_problem(anyhow!("background error"));
+        app.flush_problem();
+        assert!(app.preview.is_none() && app.pending_problem.is_some());
+        app.controls.app.pinned_session = Some(uuid::Uuid::new_v4().to_string());
+        app.switched_pin(None, true);
+        assert!(app.pending_problem.is_none());
     }
 
     #[test]
