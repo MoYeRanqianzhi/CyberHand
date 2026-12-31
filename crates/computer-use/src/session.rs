@@ -803,17 +803,21 @@ impl Session {
         let mut line = line.into_bytes();
         line.clear();
         let has_records = reader.get_ref().get_ref().metadata()?.len() > start;
-        let first_request = reader
+        let first = reader
             .read_until(b'\n', &mut line)
             .ok()
             .and_then(|_| payload::preview(&mut line))
-            .filter(|entry| entry.id == start && entry.role == "user")
-            .map(|entry| entry.text.chars().take(140).collect());
+            .filter(|entry| entry.id == start && entry.role == "user");
+        // The short raw preview is for journal readers. A picker title has
+        // its own bounded privacy check and needs the surrounding sentence
+        // even when it starts beyond the preview's 140-character cutoff.
         Ok(Summary {
             id: meta.session,
             has_records,
-            title: first_request.as_deref().and_then(title::local_title),
-            first_request,
+            title: first
+                .as_ref()
+                .and_then(|entry| title::local_title(&entry.text)),
+            first_request: first.map(|entry| entry.text.chars().take(140).collect()),
         })
     }
 

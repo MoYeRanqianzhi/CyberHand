@@ -202,7 +202,13 @@ mod tests {
                 .resting
                 .is_none()
         );
-        for id in ["123456", "case_12345678", "sk-private"] {
+        for id in [
+            "123456",
+            "case_12345678",
+            "sk-private",
+            "PIN5831",
+            "otp_5831",
+        ] {
             drop(live.open(id, None, None).activate(false));
             let display = live.0.display.lock().unwrap();
             assert!(

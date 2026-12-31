@@ -44,7 +44,7 @@ pub fn display_line(text: &str, limit: usize) -> String {
 // Keep ordinary dates and verbs such as "pin this chat" usable.
 fn reveals_code(text: &str) -> bool {
     static CODE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)验证码|校验码|动态码|密码|口令|安全码|(?-u:\b)(?:pin|otp|totp)(?-u:\b)|(?:one[ -]?time|verification|security|access|login|authentication)[ -]?(?:code|password)|password|passcode").unwrap()
+        Regex::new(r"(?i)验证码|校验码|动态码|密码|口令|安全码|(?:^|[^a-z])(?:pin|otp|totp)(?:$|[^a-z])|(?:one[ -]?time|verification|security|access|login|authentication)[ -]?(?:code|password)|password|passcode").unwrap()
     });
     text.chars().any(char::is_numeric) && CODE.is_match(text)
 }
@@ -270,7 +270,7 @@ fn save(
         file.seek(SeekFrom::End(-1))?;
         let mut last = [0];
         file.read_exact(&mut last)?;
-        if last != [b'\n'] {
+        if last[0] != b'\n' {
             // Do not accidentally commit a previously torn final object.
             bytes.extend_from_slice(b"!\n");
         }
@@ -330,6 +330,9 @@ mod tests {
             "Type 7204! This is my one-time code",
             "验证码是１２３４",
             "OTP 4301",
+            "PIN5831",
+            "otp_5831",
+            "Login-TOTP4401",
             "12-34",
         ] {
             assert!(local_title(request).is_none(), "{request}");
@@ -337,7 +340,28 @@ mod tests {
         }
         assert!(local_title("处理 2026 年度账单").is_some());
         assert!(local_title("Pin this chat").is_some());
+        assert!(local_title("Shopping in 2026").is_some());
         assert_eq!(manual_title("2026").unwrap(), "2026");
+    }
+
+    #[test]
+    fn the_picker_checks_context_beyond_the_raw_request_preview() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut log = Session::open(home.path(), None, false, String::new(), String::new())?;
+        log.record(
+            "user",
+            &format!("输入 5831。{}这是验证码", "说明".repeat(80)),
+        )?;
+        let row = Session::summary(home.path(), &log.id)?;
+        assert_eq!(row.first_request.unwrap().chars().count(), 140);
+        assert!(row.title.is_none());
+        assert!(Session::recent(home.path(), 1)?[0].title.is_none());
+        rename(home.path(), &log.id, "2026")?;
+        assert_eq!(
+            Session::summary(home.path(), &log.id)?.title.as_deref(),
+            Some("2026")
+        );
+        Ok(())
     }
 
     #[test]
