@@ -21,3 +21,12 @@
 /cyberhand
 /cyberhand.exe
 /tests/__pycache__/
+
+# Isolated editorial tools, private recording inputs and encoded exports.
+# The small, reviewed lesson assets live under tutorial/assets/ instead.
+/tutorial/.build/
+/tutorial/.venv/
+/tutorial/voice/.venv/
+/tutorial/release/
+/tutorial/**/__pycache__/
+/tutorial/*.local.*

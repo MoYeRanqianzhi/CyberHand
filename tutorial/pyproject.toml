@@ -1,0 +1,17 @@
+[project]
+name = "cyberhand-lessons"
+version = "0.1.0"
+description = "Offline animation, sound design and mastering of CyberHand tutorials"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "av==19.1.0",
+    "numpy==2.3.5",
+    "pillow==13.0.0",
+    "pyloudnorm==0.2.0",
+    "scipy==1.18.1",
+    "skia-python==144.1",
+    "soundfile==0.14.0",
+]
+
+[tool.uv]
+package = false
