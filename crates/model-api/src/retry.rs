@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 #[derive(Debug)]
 pub struct Transient {
     message: String,
+    status: Option<StatusCode>,
     pub retry_after: Option<Duration>,
 }
 
@@ -18,6 +19,7 @@ impl Transient {
     pub(super) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            status: None,
             retry_after: None,
         }
     }
@@ -50,6 +52,19 @@ impl std::fmt::Display for Rejection {
 }
 
 impl std::error::Error for Rejection {}
+
+/// Return the numeric status only when it came from the transport.
+/// Never parse a provider's message or the surrounding error chain to
+/// decide whether to recommend replacing a key or switching a model.
+pub fn request_http_status(error: &anyhow::Error) -> Option<u16> {
+    match error.downcast_ref::<Rejection>() {
+        Some(Rejection::Http(status)) => Some(status.as_u16()),
+        _ => error
+            .downcast_ref::<Transient>()?
+            .status
+            .map(|s| s.as_u16()),
+    }
+}
 
 /// Only these typed failures have diagnostics made from local text and
 /// protocol constants. A wrapper or the provider body may contain the
@@ -181,6 +196,7 @@ pub(super) async fn check_status(mut response: Response) -> Result<Response> {
     {
         return Err(Transient {
             message: rejection.to_string(),
+            status: Some(status),
             retry_after: delay(response.headers(), SystemTime::now()),
         }
         .into());
@@ -191,6 +207,22 @@ pub(super) async fn check_status(mut response: Response) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_http_status_is_numeric_and_never_inferred_from_text() {
+        let rejection = anyhow::Error::new(Rejection::Http(StatusCode::UNAUTHORIZED))
+            .context("upstream mentioned 503 and a private URL");
+        assert_eq!(request_http_status(&rejection), Some(401));
+        assert_eq!(
+            request_http_status(&anyhow::anyhow!("401 Unauthorized")),
+            None
+        );
+        let transient = Transient {
+            status: Some(StatusCode::TOO_MANY_REQUESTS),
+            ..Transient::new("slow down")
+        };
+        assert_eq!(request_http_status(&transient.into()), Some(429));
+    }
 
     #[test]
     fn server_delay_supports_seconds_dates_and_milliseconds() {

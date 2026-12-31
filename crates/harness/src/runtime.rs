@@ -27,6 +27,84 @@ pub(super) use outbox::Outbox;
 
 pub const CONTINUE: &str = "Continue the stopped task. Verify any partial effects before resuming.";
 
+// The same short explanation belongs in the notice and the explicit IPC
+// result. Never copy endpoint bodies, command output, error chains or URLs
+// into a desktop surface. Only typed transport facts influence the advice.
+fn failure_report(c: &Controls, error: &anyhow::Error) -> serde_json::Value {
+    use cyberhand::model_api::{
+        ContextOverflow, OutputLimit, Transient, request_diagnostic, request_http_status,
+    };
+    let status = request_http_status(error);
+    let (reason, detail) = match status {
+        Some(401 | 403) => (
+            "model_access",
+            c.tr(
+                "请检查模型密钥及访问权限，或用 /model 切换",
+                "Check the model key and access, or switch with /model",
+            ),
+        ),
+        Some(404) => (
+            "model_not_found",
+            c.tr(
+                "请检查模型名称和接口地址，或用 /model 切换",
+                "Check the model ID and endpoint, or switch with /model",
+            ),
+        ),
+        Some(429) => (
+            "model_rate_limit",
+            c.tr(
+                "请检查额度或稍后使用 /retry 继续",
+                "Check quota or continue later with /retry",
+            ),
+        ),
+        _ if error.is::<ContextOverflow>() => (
+            "context_limit",
+            c.tr(
+                "上下文过长，可用 /compact 压缩后继续",
+                "Context limit reached. Try /compact before continuing",
+            ),
+        ),
+        _ if error.is::<OutputLimit>() => (
+            "output_limit",
+            c.tr(
+                "模型输出已达上限，可用 /retry 继续",
+                "Output limit reached. Continue with /retry",
+            ),
+        ),
+        _ if error.is::<Transient>() => (
+            "model_unavailable",
+            c.tr(
+                "模型连接中断或服务繁忙，稍后用 /retry 继续",
+                "Model connection interrupted or busy. Try /retry later",
+            ),
+        ),
+        _ if request_diagnostic(error).is_some() => (
+            "model_rejected",
+            c.tr(
+                "模型拒绝请求，请检查协议、输入和模型设置",
+                "Model rejected request. Check protocol, inputs and model settings",
+            ),
+        ),
+        _ => (
+            "request_failed",
+            c.tr(
+                "请求未完成，请检查模型、配置和输入",
+                "Request failed. Check model, settings and input",
+            ),
+        ),
+    };
+    let message = status.map_or_else(
+        || detail.to_owned(),
+        |code| format!("HTTP {code}   {detail}"),
+    );
+    let mut result =
+        serde_json::json!({"status":"error","completed":false,"reason":reason,"message":message});
+    if let Some(code) = status {
+        result["http_status"] = code.into();
+    }
+    result
+}
+
 pub enum Fragment {
     Text(String),
     Document(std::sync::Arc<str>),
@@ -823,6 +901,11 @@ impl App {
                 c.tr("模型不支持此输入", "Unsupported input"),
                 e.modality
             )
+        } else if cyberhand::model_api::request_diagnostic(&error).is_some() {
+            failure_report(c, &error)["message"]
+                .as_str()
+                .unwrap()
+                .to_owned()
         } else if c.selected.is_empty() {
             c.tr("请用 /model 选择主模型", "Choose a model with /model")
                 .to_owned()
@@ -1105,12 +1188,10 @@ impl App {
                     }
                     stopped
                 });
-                if admitted && result.is_err() {
-                    // Errors can contain private endpoint or device details.
-                    // Keep diagnostics on the normal local presentation path.
+                if admitted && let Err(error) = &result {
                     self.engine.last_result = Some((
                         run.request_id.clone(),
-                        serde_json::json!({"status":"error","completed":false}),
+                        failure_report(&self.controls, error),
                     ));
                 }
                 let recording_grant = can_record
@@ -1202,6 +1283,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_hints_use_typed_facts_without_exposing_the_prompt_or_url() {
+        let c = Controls::default();
+        let private = "401 https://private.invalid/secret";
+        let unknown = failure_report(&c, &anyhow!(private));
+        assert_eq!(unknown["reason"], "request_failed");
+        assert!(unknown.get("http_status").is_none());
+        assert!(!unknown.to_string().contains(private));
+        let limit = anyhow::Error::new(cyberhand::model_api::ContextOverflow).context(private);
+        let report = crate::remote::public_result(failure_report(&c, &limit));
+        assert_eq!(report["reason"], "context_limit");
+        assert!(report["message"].as_str().unwrap().contains("/compact"));
+        assert!(!report.to_string().contains(private));
+    }
 
     #[test]
     fn automatic_capture_expires_on_pin_or_destination_change_but_not_effort() -> Result<()> {
