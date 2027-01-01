@@ -380,6 +380,20 @@ impl Model {
                     !entry.api_key.trim().is_empty(),
                     "empty provider key in auth.json"
                 );
+                // An existing run may resolve credentials much later, e.g.
+                // for a child, a stop report or a queued summary. The
+                // provider editor writes the new address before its new
+                // key. Check the address *after* reading the key so an old
+                // worker cannot send a replacement provider's key back to
+                // its retired endpoint. Inline profiles never use auth.json.
+                let profile = format!("{}/{}", self.provider, self.id);
+                ensure!(
+                    Config::read(home)?
+                        .models
+                        .get(&profile)
+                        .is_some_and(|current| self.same_destination(current)),
+                    "model destination changed, reload settings before retrying"
+                );
                 return Ok(Some(entry.api_key));
             }
         }

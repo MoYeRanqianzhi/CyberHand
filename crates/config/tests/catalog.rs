@@ -544,6 +544,45 @@ fn malformed_models_fail_closed_but_do_not_disable_direct_control() -> Result<()
 }
 
 #[test]
+fn retired_worker_cannot_pick_up_a_replacement_providers_key() -> Result<()> {
+    let dir = tempdir()?;
+    let home = dir.path();
+    let catalog = |port, name: &str| {
+        fs::write(
+            home.join("models.json"),
+            serde_json::json!({"providers":{"local":{
+                "base_url":format!("http://127.0.0.1:{port}/v1"),
+                "models":[{"id":"task","name":name}]
+            }}})
+            .to_string(),
+        )
+    };
+    catalog(8111, "Original")?;
+    let original = Config::read(home)?;
+    let old = &original.models["local/task"];
+    fs::write(
+        home.join("auth.json"),
+        r#"{"local":{"api_key":"example-old"}}"#,
+    )?;
+    catalog(8111, "Changed display name")?;
+    assert_eq!(old.key(home)?.as_deref(), Some("example-old"));
+    catalog(8222, "Replacement")?;
+    fs::write(
+        home.join("auth.json"),
+        r#"{"local":{"api_key":"example-new"}}"#,
+    )?;
+    let error = old.key(home).unwrap_err().to_string();
+    assert!(error.contains("destination changed") && !error.contains("example-new"));
+    assert_eq!(
+        Config::read(home)?.models["local/task"]
+            .key(home)?
+            .as_deref(),
+        Some("example-new")
+    );
+    Ok(())
+}
+
+#[test]
 fn changed_destinations_do_not_inherit_secrets() -> Result<()> {
     let dir = tempdir()?;
     let home = dir.path();
