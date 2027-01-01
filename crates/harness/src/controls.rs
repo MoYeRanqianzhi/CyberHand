@@ -249,6 +249,7 @@ pub enum Command {
     Usage,
     Compact(Option<String>),
     CancelCompaction(u64),
+    CancelInput(u64),
     Models,
     Providers,
     Efforts,

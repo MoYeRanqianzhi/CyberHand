@@ -394,6 +394,14 @@ impl Engine {
         self.allow_next_take = voice;
     }
 
+    // A queued Continue also sets preparing while a previous worker
+    // drains or a compaction yields. Neither is the new editor request.
+    // Never treat a duplex connection as an attachment cancellation.
+    pub(super) fn admission_target(&self) -> Option<u64> {
+        let run = self.run.as_ref()?;
+        (self.preparing && !run.admitted && !run.stopping && run.duplex.is_none()).then_some(run.id)
+    }
+
     pub(super) fn suppress_next_take(&mut self) {
         self.allow_next_take = false;
     }

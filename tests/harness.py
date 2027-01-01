@@ -802,6 +802,48 @@ def command_navigation(pid, seconds, press, *, same_choices=False):
             cpu_ms=round(after["cpu_ms"] - before["cpu_ms"], 3), rss_mib=after["rss_mib"])
 
 
+def cancel_slow_input(path, desk, send, control, gesture, settled):
+    """Hold a real file open until the editor has released its request.
+
+    A Linux write lease blocks the reader in open(), even on a RAM disk.
+    Use only on the private Xvfb fixture. Neither cancellation can depend
+    on the file actually becoming readable, and neither consumes a chip.
+    """
+    import fcntl
+    import signal
+
+    if not hasattr(fcntl, "F_SETLEASE"):
+        return
+    previous = signal.signal(signal.SIGIO, signal.SIG_IGN)
+    try:
+        for with_mouse in (False, True):
+            with path.open("r+b") as file:
+                try:
+                    fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                except OSError as exc:
+                    log(file_lease_unavailable=exc.errno)
+                    return
+                try:
+                    gesture("press", "enter")
+                    until(lambda: control("status")["can_cancel_input"], "no cancel action")
+                    # A reader requests a downgrade to F_RDLCK. The
+                    # actual open still waits for us to release the lease.
+                    until(lambda: fcntl.fcntl(file, fcntl.F_GETLEASE) != fcntl.F_WRLCK,
+                          "worker never attempted to open the leased attachment")
+                    if with_mouse:
+                        assert send("--no-cursor", "click", *desk.action_center())["status"] == "ok"
+                    else:
+                        gesture("press", "esc")
+                    settled()
+                    info = control("status")
+                    assert not info["can_cancel_input"] and info["attachments"] == 2
+                finally:
+                    fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        log(cancel_input="Esc and pointer released a blocked open, both attachments preserved")
+    finally:
+        signal.signal(signal.SIGIO, previous)
+
+
 def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse,
              cold_commands, navigation):
     root = Path(env["CYBERHAND_HOME"])
@@ -2119,6 +2161,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         until(focused, "editor did not return after attaching files")
         assert control("status")["attachments"] == 2
         control("dismiss")
+        cancel_slow_input(right, desk, send, control, gesture, settled)
         # The draft must survive a moved or unreadable attachment. A
         # partial turn would give the model misleading evidence.
         displaced = right.rename(root / "moved.txt")

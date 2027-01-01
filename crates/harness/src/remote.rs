@@ -1173,6 +1173,7 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["can_cancel_input"] = json!(self.engine.admission_target().is_some());
         status["last_failure"] = json!(self.last_failure());
         status["effort"] = json!(c.effective_effort());
         status["speed"] = json!(c.effective_speed());
@@ -1514,9 +1515,10 @@ impl App {
             // Hide can quit a foreground-only app. A remote caller does
             // not own the editor draft, so never fall through to that path.
             Operation::Hide if !self.controls.available => Ok(error("cannot_hide")),
-            Operation::Hide if self.engine.preparing || self.engine.dictation.is_some() => {
-                Ok(error("busy"))
-            }
+            // Parking the editor preserves its exact input through
+            // admission. An in-progress transcript still needs a live
+            // insertion target, so do not silently cancel it over IPC.
+            Operation::Hide if self.engine.dictation.is_some() => Ok(error("busy")),
             Operation::Hide => self
                 .execute(events, Command::Hide)
                 .map(|_| self.remote_status()),

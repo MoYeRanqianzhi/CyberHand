@@ -80,7 +80,13 @@ impl App {
         let pending = self.pending_question();
         let run = self.engine.run.as_ref();
         let mut rows = Vec::new();
-        let title = if pending {
+        let title = if self.engine.admission_target().is_some() {
+            rows.push(line(
+                c.tr("取消准备，保留草稿", "Cancel and keep draft"),
+                "Esc",
+            ));
+            c.tr("正在准备输入", "Preparing input")
+        } else if pending {
             let mut action = Item::new(c.tr("回答问题", "Answer question"), Command::Show);
             action.hint = "Enter".into();
             rows.push(action);

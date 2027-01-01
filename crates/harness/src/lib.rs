@@ -95,6 +95,14 @@ struct DraftTarget {
     question: bool,
 }
 
+// An unaccepted request is still a draft. Its cancel button must not
+// borrow the editor's Send press, even across a fast cancel and retry.
+struct PreparingInput {
+    request: u64,
+    since: Instant,
+    pressed: bool,
+}
+
 struct Preview {
     previous: Option<focus::Previous>,
     window: Arc<Window>,
@@ -119,6 +127,7 @@ struct Preview {
     pointing: bool,
     hover: bool,
     pressed: Option<(Target, Action)>,
+    preparing: Option<PreparingInput>,
     dragging: bool,
     modifiers: ModifiersState,
     dropped: Option<Instant>,
@@ -279,6 +288,7 @@ impl Preview {
             pointing: false,
             hover: false,
             pressed: None,
+            preparing: None,
             dragging: false,
             modifiers: ModifiersState::empty(),
             dropped: None,
@@ -489,6 +499,57 @@ impl Preview {
         self.resize(layout.size, layout.scale)
     }
 
+    fn prepare_input(&mut self, target: Option<u64>) {
+        if self.preparing.as_ref().map(|p| p.request) == target {
+            return;
+        }
+        self.pressed = None;
+        self.dragging = false;
+        self.preparing = target.map(|request| PreparingInput {
+            request,
+            since: Instant::now(),
+            pressed: false,
+        });
+        if self.panel.preparing_input {
+            self.dismiss_panel();
+        }
+        self.window.request_redraw();
+    }
+
+    fn cancel_input_event(&mut self, event: &WindowEvent) -> bool {
+        let over = self.pointing
+            && matches!(event, WindowEvent::MouseInput { .. })
+            && self.target() == Target::Button;
+        let Some(pending) = &mut self.preparing else {
+            return false;
+        };
+        match event {
+            WindowEvent::KeyboardInput {
+                event: key,
+                is_synthetic: false,
+                ..
+            } => {
+                key.state.is_pressed()
+                    && !key.repeat
+                    && key.logical_key == Key::Named(NamedKey::Escape)
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let started_here =
+                    std::mem::replace(&mut pending.pressed, state.is_pressed() && over);
+                !state.is_pressed() && over && started_here
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) => {
+                pending.pressed = false;
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.picker.poll(&mut self.panel, self.line.chinese);
         if self.files_changed {
@@ -552,6 +613,28 @@ impl Preview {
         if self.panel.expires.is_some_and(|until| now >= until) {
             self.dismiss_panel();
             self.refresh = true;
+        }
+        // Keep small local attachments free of popup flashes. The
+        // editor keeps its actual text, voice mode and task until Ready.
+        // Never cover the separate /live confirmation or a tray menu.
+        self.frame.action = self.input.action();
+        if let Some(pending) = &self.preparing {
+            self.frame.action = Action::Stop;
+            if now.duration_since(pending.since) >= Duration::from_millis(250)
+                && !self.panel.active()
+                && !self.choosing()
+                && self.showcase.is_none()
+            {
+                self.panel = Panel::choices(
+                    if self.line.chinese {
+                        "正在准备输入    Esc 取消"
+                    } else {
+                        "Preparing input    Esc to cancel"
+                    },
+                    vec![],
+                );
+                self.panel.preparing_input = true;
+            }
         }
         if self.panel.active() {
             self.show_panel(events)?;
@@ -1210,7 +1293,8 @@ impl Preview {
                 self.mouse = [position.x as f32, position.y as f32];
                 let target = self.target();
                 self.pointing = target != Target::Outside;
-                let hover = target == Target::Button && self.input.action() != Action::Disabled;
+                let hover = target == Target::Button
+                    && (self.preparing.is_some() || self.input.action() != Action::Disabled);
                 let card = match target {
                     Target::Card(id) | Target::Remove(id) => Some(id),
                     Target::Text if !self.dragging => {
@@ -1435,6 +1519,7 @@ impl Activation {
 #[derive(Default)]
 struct App {
     preview: Option<Preview>,
+    tray_admission: Option<u64>,
     activation: render::activation::ActivationLight,
     user_voice: Option<user_voice::Editor>,
     providers: Option<providers::Editor>,
@@ -1548,7 +1633,22 @@ impl App {
             menu.title.push_str("    ");
             menu.title.push_str(&summary);
         }
-        menu.items.splice(1..1, self.recovery_choices());
+        if let Some(request) = self.engine.admission_target() {
+            menu.title = format!(
+                "CyberHand    {}",
+                self.controls.tr("正在准备输入", "Preparing input")
+            );
+            menu.items.insert(
+                1,
+                Item::new(
+                    self.controls
+                        .tr("取消准备，保留草稿", "Cancel and keep draft"),
+                    Command::CancelInput(request),
+                ),
+            );
+        } else {
+            menu.items.splice(1..1, self.recovery_choices());
+        }
         let pages = self.show_pages();
         if pages.count > 0 {
             let label = self.controls.tr("未关闭的卡片", "Open cards");
@@ -1574,6 +1674,7 @@ impl App {
         // The tray and an open status page describe the same request.
         // Neither should depend on the other surface being installed.
         self.refresh_report();
+        self.tray_admission = self.engine.admission_target();
         let menu = self.tray_menu();
         if let Some(tray) = &mut self.tray {
             tray.update(&menu);
@@ -2358,7 +2459,10 @@ impl App {
         if self.engine.preparing
             && !matches!(
                 cmd,
-                Show | Stop
+                Show | Hide
+                    | Status
+                    | Stop
+                    | CancelInput(_)
                     | Key(Shortcut::ForceStop
                         | Shortcut::Focus
                         | Shortcut::HideAll
@@ -2784,6 +2888,13 @@ impl App {
                 self.sync_tray();
             }
             Stop => self.stop_request(),
+            CancelInput(request) => {
+                // The tray can stay open longer than the request. A late
+                // selection must not stop an admitted or replacement task.
+                if self.engine.admission_target() == Some(request) {
+                    self.stop_request();
+                }
+            }
             Tasks => {
                 let rows: Vec<_> = self
                     .engine
@@ -3650,6 +3761,13 @@ impl App {
                 v.window.request_redraw();
             }
         }
+        // Native input and Ready may be delivered in one batch, before
+        // about_to_wait. Retire a stale press before every dispatch.
+        v.prepare_input(self.engine.admission_target());
+        if v.window.id() == id && v.cancel_input_event(&event) {
+            self.stop_request();
+            return Ok(());
+        }
         // Until admission, the worker references the exact draft on
         // screen. Keep it editable again on failure, never clear later edits.
         if self.engine.preparing
@@ -3961,6 +4079,13 @@ impl ApplicationHandler<Event> for App {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() && !self.providers_only {
+            let admission = self.engine.admission_target();
+            if let Some(v) = &mut self.preview {
+                v.prepare_input(admission);
+            }
+            if self.tray_admission != admission {
+                self.sync_tray();
+            }
             self.release_profile();
             self.flush_problem();
             self.settle_shows(events);

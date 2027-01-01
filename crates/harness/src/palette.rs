@@ -201,6 +201,7 @@ pub struct Panel {
     pub settings: bool,
     pub capture: Option<crate::wake::Shortcut>,
     pub loading_inputs: bool,
+    pub(super) preparing_input: bool,
     // Only the visible report owns the right to display a late result.
     // Replacing it, editing the draft or hiding the window revokes it.
     pub(super) report: Option<crate::reports::Report>,
