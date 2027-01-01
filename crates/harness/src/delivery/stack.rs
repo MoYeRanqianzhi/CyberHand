@@ -203,10 +203,17 @@ impl App {
         // a scroll offset, or a previous page all indicate active reading.
         // Test against the old count: after insertion even the old last
         // page would look like a deliberate step back through the stack.
-        let reading =
-            self.shows.window.as_ref().is_some_and(|v| {
-                v.focused() || v.page.offset > 0. || v.frame.pages.index + 1 < index
-            });
+        let activate = self
+            .shows
+            .window
+            .as_ref()
+            .is_some_and(|v| v.owns_shortcut());
+        let reading = activate
+            || self
+                .shows
+                .window
+                .as_ref()
+                .is_some_and(|v| v.page.offset > 0. || v.frame.pages.index + 1 < index);
         self.shows.push(card, photo)?;
         if self.snip.is_some() || self.delivery.as_ref().is_some_and(Window::reviewing) {
             // Queue the new page behind the current reading or selection
@@ -216,7 +223,6 @@ impl App {
             }
         } else if !hidden {
             let target = if reading { self.shows.index } else { index };
-            let activate = self.shows.window.as_ref().is_some_and(|v| v.focused());
             if let Err(error) = self.open_page(events, target, activate) {
                 // A failed delivery can be retried by the model. Retaining
                 // its unacknowledged copy would produce duplicate pages.
@@ -343,7 +349,9 @@ impl App {
 
     pub(super) fn close_notice(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let view = self.shows.window.as_ref().unwrap();
-        let activate = view.focused();
+        // Do not passively remount the next card underneath an active
+        // reader, or steal focus when a global dismissal came from elsewhere.
+        let activate = view.owns_shortcut();
         let index = view.frame.pages.index;
         self.park_notice();
         self.shows.notices.remove(index);

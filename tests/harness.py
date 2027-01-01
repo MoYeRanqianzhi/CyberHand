@@ -1961,8 +1961,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         stack(4, 1)
         gesture("press", "right", card)
         stack(4, 2)
-        gesture("press", "alt+d", card)
-        stack(3, 2)
+        # A global Alt+D can temporarily send FocusOut on X11. An
+        # actively read stack must keep the keyboard after remounting.
+        for index in range(3):
+            if index:
+                turn = notice(turn, f"Follow-up {index}")
+                stack(4, 2)
+            gesture("press", "alt+d", card)
+            stack(3, 2)
+            until(lambda: focused(card), "closing a notice lost keyboard focus", 2)
         click_card(378, 30 + 38)
         stack(3, 2, hidden=True)
         turn = notice(turn, "While hidden")

@@ -1140,14 +1140,19 @@ impl Window {
         self.review.is_some()
     }
 
+    // Only use at the gesture or page transition, not during rendering.
+    // X11 grabs can temporarily clear winit's cached focus flag while
+    // Alt+D is still held. A new card must inherit the actual focus owner.
+    fn owns_shortcut(&self) -> bool {
+        self.visible()
+            && self
+                .surface
+                .as_ref()
+                .is_some_and(|s| crate::focus::owns_shortcut(&s.window))
+    }
+
     pub(super) fn focused_position(&self) -> Option<&Position> {
-        self.position().filter(|_| {
-            self.visible()
-                && self
-                    .surface
-                    .as_ref()
-                    .is_some_and(|s| crate::focus::owns_shortcut(&s.window))
-        })
+        self.position().filter(|_| self.owns_shortcut())
     }
 
     pub(super) fn position(&self) -> Option<&Position> {

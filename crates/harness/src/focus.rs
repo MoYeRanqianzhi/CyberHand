@@ -3,8 +3,8 @@
 //! a closed window or a stale handle always takes priority over restoration.
 use winit::window::Window;
 
-/// Resolve the owner of a global gesture when it matters which content
-/// gets attached. A newly mapped window can receive the shortcut before
+/// Resolve the owner when selecting an attachment or passing keyboard
+/// focus to the next card. A newly mapped window can receive input before
 /// winit delivers FocusIn. X11 passive grabs can also report FocusOut
 /// while GetInputFocus still names the card. Never guess by visibility:
 /// a background card must not steal a file-manager selection.
