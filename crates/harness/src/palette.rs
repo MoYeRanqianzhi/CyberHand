@@ -181,6 +181,9 @@ pub struct Panel {
     grab: Option<f32>,
     navigated: bool,
     pub source: Option<String>,
+    // Help has slash names but owns no editor text. Giving it a fake
+    // query would let a successful choice clear the draft under the list.
+    help_commands: bool,
     pub popup: Option<Popup>,
     // An input event can be followed immediately by more keys or by
     // Enter. The rows are current synchronously, but until the editor
@@ -310,7 +313,10 @@ impl Panel {
     }
 
     pub fn help(c: &Controls, task: Task) -> Self {
-        Self::commands(c, task, "")
+        Self {
+            help_commands: true,
+            ..Self::commands(c, task, "")
+        }
     }
 
     fn commands(c: &Controls, task: Task, needle: &str) -> Self {
@@ -1262,7 +1268,10 @@ impl Panel {
     }
 
     pub fn completion(&self) -> Option<String> {
-        let source = self.source.as_ref()?;
+        let source = self
+            .source
+            .as_deref()
+            .or(self.help_commands.then_some(""))?;
         let item = self.rows.get(self.selected)?;
         let text = match item.command.as_ref()? {
             Command::Apply(Setting::Model(id), _) => format!("/model {id}"),
@@ -1278,7 +1287,9 @@ impl Panel {
                 if matches!(
                     item.command,
                     Some(Command::Models | Command::Efforts | Command::Speeds)
-                ) {
+                ) || (self.help_commands
+                    && matches!(item.command, Some(Command::Rename(_) | Command::Live(_))))
+                {
                     " "
                 } else {
                     ""
@@ -1847,6 +1858,21 @@ mod tests {
         c.select(&Setting::Model("local/still".into()), None)?;
         assert_eq!(Panel::query(&c, Task::Idle, "live go").accept(), None);
         Ok(())
+    }
+
+    #[test]
+    fn help_completes_commands_without_inferring_commands_from_other_panels() {
+        let mut c = Controls::default();
+        c.app.pinned_session = Some("current".into());
+        let mut help = Panel::help(&c, Task::Idle);
+        help.selected = help.rows.iter().position(|i| i.label == "/rename").unwrap();
+        assert_eq!(help.completion().as_deref(), Some("/rename "));
+        assert_eq!(help.source, None);
+        let unrelated = Panel::choices(
+            "Recent",
+            vec![Item::new("draft", Command::Rename(String::new()))],
+        );
+        assert_eq!(unrelated.completion(), None);
     }
 
     #[test]

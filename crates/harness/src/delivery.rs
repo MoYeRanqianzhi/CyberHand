@@ -2590,6 +2590,17 @@ mod tests {
             v.input.place(0, false);
             v.input.place(v.input.value().len(), true);
             v.input.replace("unsent message");
+            v.panel = Panel::choices(
+                "Help",
+                vec![crate::Item::new("/rename", Command::Rename(String::new()))],
+            );
+            v.activate(true);
+            v.sync_picker(&app.controls, false);
+            v.activate(true);
+            assert!(v.request.is_none());
+            assert_eq!(v.picker.line.as_ref().unwrap().value(), "/rename ");
+            assert_eq!(v.input.value(), "unsent message");
+            v.end_picker();
             let query = "/resume 00000000-0000-4000-8000-000000000001";
             v.start_picker(query);
             v.refresh_picker(&app.controls);

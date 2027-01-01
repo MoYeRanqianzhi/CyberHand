@@ -57,7 +57,7 @@ Send, stop and compaction commands acknowledge receipt. Check `status` for compl
 
 ## Slash commands
 
-In text mode, type `/` in the editor. Suggestions appear above it, even with a recording parked. Ctrl+/ protects an existing draft by opening a separate command line. In voice mode, `/` opens that same line while recording continues. It stays below the suggestions as you filter them. Navigate with arrows or scroll, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text.
+In text mode, type `/` in the editor. Suggestions appear above it, even with a recording parked. Ctrl+/ protects an existing draft by opening a separate command line. In `/help`, use Tab to complete a command. Selecting `/rename` or `/live` also preserves the underlying draft while you fill in the argument. In voice mode, `/` opens that same line while recording continues. It stays below the suggestions as you filter them. Navigate with arrows or scroll, Tab to complete and Enter to confirm. Esc dismisses the menu, cancels recording or hides the editor. Begin with `//` to send ordinary text.
 
 | Command | Action |
 | --- | --- |

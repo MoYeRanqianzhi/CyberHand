@@ -284,6 +284,15 @@ impl Preview {
     pub fn set_query(&mut self, text: &str) {
         if self.picker.line.is_some() {
             self.picker.set(text);
+        } else if !self.input.inline_commands()
+            || (!self.input.empty() && self.input.command().is_none())
+        {
+            // Choosing /help closed the Ctrl+/ footer. Completing a
+            // command from that list must reopen it when the main line
+            // belongs to a draft or a recording. Otherwise the next
+            // Enter would send the underlying input without an argument.
+            self.start_picker(text);
+            return;
         } else {
             self.input.set_command(text);
         }
