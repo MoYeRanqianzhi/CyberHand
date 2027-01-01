@@ -327,7 +327,15 @@ impl App {
         if let Some(speed) = m.speed.as_deref() {
             lines.push(crate::reports::line(
                 c.describe_speed(Some(speed)),
-                c.tr("速度", "Speed"),
+                c.tr("请求速度", "Requested speed"),
+            ));
+        }
+        if let Some(tier) = m.reported_tier.as_deref() {
+            // Show the wire identifier so "priority" and a silent
+            // fallback to "default" are distinguishable in /usage.
+            lines.push(crate::reports::line(
+                crate::controls::clean(tier),
+                c.tr("服务回报", "Reported tier"),
             ));
         }
         let mut add = |zh, en, value: String| {

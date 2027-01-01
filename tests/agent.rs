@@ -2125,6 +2125,32 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
         assert_eq!(second.body["service_tier"], "priority");
         assert!(second.body.to_string().contains("Reasoning effort: high"));
         assert!(second.body.to_string().contains("opaque-original-only"));
+        // Change just the tier. The previous native continuation and
+        // system prefix must survive even when the service downgraded
+        // the requested priority inference to default processing.
+        let prefix = second.body["messages"][0].clone();
+        control.select_profile(
+            ActiveProfile {
+                model: "local/main".into(),
+                effort: Some("high".into()),
+                speed: Some("ultrafast".into()),
+            },
+            std::sync::Arc::new(profiles["local/main"].clone()),
+        );
+        second.answer(json!({
+            "service_tier":"default",
+            "choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[
+                {"id":"speed-only","type":"function","function":{"name":"read","arguments":"{\"path\":\".\"}"}}
+            ]}}]
+        })).await?;
+        let second = peer.request().await?;
+        assert_eq!(second.body["service_tier"], "ultrafast");
+        assert_eq!(second.body["reasoning_effort"], "high");
+        assert_eq!(second.body["messages"][0], prefix);
+        assert!(second.body.to_string().contains("opaque-original-only"));
+        let metrics = control.metrics().unwrap();
+        assert_eq!(metrics.speed.as_deref(), Some("fast"));
+        assert_eq!(metrics.reported_tier.as_deref(), Some("default"));
         let file = control.prepare_guidance()?;
         choose("local/main", "low");
         second.handoff("superseded").await?;
@@ -2170,7 +2196,9 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
     .await??;
     assert_eq!(report["model"], "local/sibling");
     assert_eq!(report["effort"], "high");
-    assert_eq!(report["turns"], 5);
+    assert_eq!(report["speed"], "ultrafast");
+    assert!(report.get("reported_tier").is_none());
+    assert_eq!(report["turns"], 6);
     Ok(())
 }
 

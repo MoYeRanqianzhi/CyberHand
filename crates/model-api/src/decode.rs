@@ -261,6 +261,7 @@ impl Decoder {
     }
 
     fn chat(&mut self, v: &Value, stream: bool) -> Result<()> {
+        self.batch.observe_tier(&v["service_tier"]);
         let usage = &v["usage"];
         if usage.is_object() {
             self.usage = Usage {
@@ -430,8 +431,9 @@ impl Decoder {
     }
 
     fn responses(&mut self, mut v: Value, stream: bool) -> Result<()> {
+        let response = if stream { &v["response"] } else { &v };
+        self.batch.observe_tier(&response["service_tier"]);
         if let Some(budget) = &self.persistent {
-            let response = if stream { &v["response"] } else { &v };
             if response["incomplete_details"]["reason"] == "reasoning_deadline_exceeded" {
                 bail!("persistent reasoning deadline reached");
             }
@@ -598,6 +600,9 @@ impl Decoder {
     }
 
     fn message_usage(&mut self, v: &Value) {
+        // Anthropic service_tier describes capacity allocation. The
+        // independent inference-speed receipt lives in usage.speed.
+        self.batch.observe_tier(&v["speed"]);
         self.server_usage(v);
         // Delta usage is cumulative, but providers omit unchanged fields.
         // Recompute the inclusive input sum without losing cached tokens.

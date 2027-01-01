@@ -294,7 +294,7 @@ async fn native_computer_loopback() -> Result<()> {
                 };
                 respond(
                     &mut socket,
-                    json!({"choices":[{"message":message,"finish_reason":stop}]}),
+                    json!({"service_tier":"default","choices":[{"message":message,"finish_reason":stop}]}),
                 )
                 .await?;
                 if (scenario == "text" && i == 2)
@@ -316,6 +316,8 @@ async fn native_computer_loopback() -> Result<()> {
         if scenario == "complete" {
             assert_eq!(result["status"], "done", "{result}");
             assert_eq!(result["actions"], 18);
+            assert_eq!(result["speed"], "fast");
+            assert_eq!(result["reported_tier"], "default");
         } else if scenario == "text" {
             assert_eq!(result["status"], "error", "{result}");
             assert_eq!(result["actions"], 0);

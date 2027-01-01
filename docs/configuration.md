@@ -357,7 +357,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | `openai-completions`、`openai-responses` | `service_tier`。标准档 `standard` 发送 `default`，快速档 `fast` 发送 `priority`，`ultrafast` 和 `flex` 按原名发送 |
 | `anthropic-messages` | `speed`。按部署支持情况选择 `standard` 或 `fast`。使用 `fast` 时附加 `anthropic-beta: fast-mode-2026-02-01` |
 
-兼容网关的其他档位原样发送。档位名以小写字母开头，可含小写字母、数字、下划线和连字符。`default` 保留给重置指令。不同服务和账户支持的档位、价格和限额可能不同，指定的档位只表示请求偏好。用量估算沿用模型的 `cost`，不另算加速溢价。WebSocket 实时语音、Skydive、实时 JPEG 和独立语音服务不使用这项设置。
+兼容网关的其他档位原样发送。档位名以小写字母开头，可含小写字母、数字、下划线和连字符。`default` 保留给重置指令。不同服务和账户支持的档位、价格和限额可能不同，指定的档位只表示请求偏好。`agent` 和 `exec` 的运行结果中，`speed` 是请求值。服务回报了实际档位时，`reported_tier` 会保留最近一轮返回的原始标识。例如请求 `fast`，服务可能回报 `default`。没有回报时省略该字段。用量估算沿用模型的 `cost`，不另算加速溢价。WebSocket 实时语音、Skydive、实时 JPEG 和独立语音服务不使用这项设置。
 
 单次执行可用 `cyberhand agent --speed fast "检查报告"` 或 `cyberhand exec --vision single --speed standard "读取窗口标题"`。未指定时，依次采用同一模型的 `agent.speed` 或 `exec.speed`、模型的 `default_speed`。都没设置就省略速度字段。速度与 `effort`、持续模式和 Ultrahand 独立。新子代理使用相同模型时继承当前速度，换模型后使用对应模型的默认值。
 

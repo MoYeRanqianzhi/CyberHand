@@ -4,7 +4,41 @@ use super::{Api, Client, HeaderMap, HeaderValue, Model, Route};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
+impl super::ToolBatch {
+    // A stream can set the tier on its initial, usage or terminal event.
+    // Missing fields in subsequent deltas do not retract an earlier
+    // observation. Keep a bounded identifier, never a provider message.
+    pub(super) fn observe_tier(&mut self, value: &Value) {
+        if let Some(tier) = value.as_str()
+            && tier.len() <= 64
+            && (tier == "default" || Model::valid_speed(tier))
+            && self.reported_tier.as_deref() != Some(tier)
+        {
+            self.reported_tier = Some(tier.to_owned());
+        }
+    }
+}
+
 impl Client {
+    /// Return the wire identifier actually reported for this turn. Only
+    /// known protocol IDs and explicitly configured gateway IDs belong on
+    /// user-visible surfaces. Absence is not confirmation of the request.
+    pub fn take_reported_tier(&self, batch: &mut super::ToolBatch) -> Option<String> {
+        batch.reported_tier.take().filter(|tier| {
+            matches!(
+                tier.as_str(),
+                "auto"
+                    | "default"
+                    | "standard"
+                    | "priority"
+                    | "fast"
+                    | "ultrafast"
+                    | "flex"
+                    | "scale"
+            ) || self.speeds.contains(tier)
+        })
+    }
+
     /// Desktop capability discovery runs without credentials. Exclude a
     /// live-only route if it cannot carry the configured HTTP service tier.
     pub fn validate_speed(model: &Model, route: Route, speed: Option<&str>) -> Result<()> {
@@ -75,6 +109,60 @@ mod tests {
     use super::*;
     use crate::Prompt;
     use std::collections::VecDeque;
+
+    #[test]
+    fn provider_receipts_are_scoped_to_one_response_and_never_echo_untrusted_text() -> Result<()> {
+        let model: Model = serde_json::from_value(json!({
+            "id":"test","api":"openai-responses","base_url":"https://example.test",
+            "type":"chat","tools":true,"input":["text"],"output":["text"],
+            "speeds":["fast","on_demand"]
+        }))?;
+        let client = Client::new(&model, None, None)?.with_speed(Some("fast"))?;
+        for (api, data, wire) in [
+            (
+                Api::OpenaiCompletions,
+                json!({"service_tier":"default",
+                "choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}),
+                "default",
+            ),
+            (
+                Api::OpenaiResponses,
+                json!({"service_tier":"on_demand","status":"completed",
+                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}),
+                "on_demand",
+            ),
+            (
+                Api::AnthropicMessages,
+                json!({"stop_reason":"end_turn",
+                "content":[{"type":"text","text":"ok"}],"usage":{"speed":"fast","service_tier":"standard"}}),
+                "fast",
+            ),
+        ] {
+            let mut decoder = crate::decode::Decoder::new(api);
+            decoder.consume(data, false)?;
+            let Some(crate::Event::Done { mut batch, .. }) = decoder.queue.pop_back() else {
+                anyhow::bail!("missing completed turn")
+            };
+            assert_eq!(client.take_reported_tier(&mut batch).as_deref(), Some(wire));
+            assert!(client.take_reported_tier(&mut batch).is_none());
+        }
+        let mut batch = crate::ToolBatch::default();
+        for raw in [
+            "unauthorized_gateway_label",
+            "https://private.invalid",
+            "input\\nmessage",
+        ] {
+            batch.observe_tier(&json!(raw));
+            assert!(client.take_reported_tier(&mut batch).is_none());
+        }
+        batch.observe_tier(&json!("priority"));
+        batch.observe_tier(&Value::Null);
+        assert_eq!(
+            client.take_reported_tier(&mut batch).as_deref(),
+            Some("priority")
+        );
+        Ok(())
+    }
 
     #[test]
     fn tier_is_explicit_and_switches_without_changing_credentials_or_reasoning() -> Result<()> {

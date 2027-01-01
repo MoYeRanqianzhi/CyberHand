@@ -364,6 +364,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "model"
                     | "effort"
                     | "speed"
+                    | "reported_tier"
                     | "persistent"
                     | "usage"
             )

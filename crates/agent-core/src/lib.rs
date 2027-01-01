@@ -228,7 +228,9 @@ pub struct TurnInfo {
 /// The most recent inference and the run's cumulative billing are different
 /// quantities. Backends without input accounting use the preflight estimate.
 #[derive(Clone, Copy, Default, Debug)]
-pub struct Progress {
+pub struct Progress<'a> {
+    /// The most recent response's tier, not an aggregate or a requested speed.
+    pub reported_tier: Option<&'a str>,
     pub context_tokens: u64,
     pub estimated: bool,
     pub usage: Usage,
@@ -257,7 +259,7 @@ pub trait Runtime {
 
     /// Receipts live outside the model context. Observers may display
     /// them without invalidating an otherwise reusable prompt prefix.
-    fn progress(&mut self, _progress: Progress) {}
+    fn progress(&mut self, _progress: Progress<'_>) {}
 
     /// The provider has accepted the first complete prompt. A host can
     /// reuse its stable prefix for out-of-band metadata (e.g. a title).
@@ -343,6 +345,9 @@ pub trait Runtime {
 
 #[derive(Default)]
 pub struct Stats {
+    /// Last completed inference on the active deployment and speed.
+    /// A missing receipt must not inherit a previous turn's tier.
+    pub reported_tier: Option<String>,
     pub usage: Usage,
     pub compactions: usize,
     pub retries: usize,
@@ -577,6 +582,9 @@ pub async fn run<R: Runtime>(
                     && runtime.activate_inference(&next, stats.usage)
                 {
                     let model_changed = current.model() != next.client.model();
+                    if model_changed || current.speed() != next.client.speed() {
+                        stats.reported_tier = None;
+                    }
                     transcript.reprice(fixed, model_changed);
                     if model_changed {
                         measured_view = 0;
@@ -709,7 +717,7 @@ pub async fn run<R: Runtime>(
             first = false;
         }
         drop(view);
-        let (text, batch, usage) = match response {
+        let (text, mut batch, usage) = match response {
             Ok(response) => response,
             Err(error) => {
                 // A line protocol may already have delivered a gesture.
@@ -750,7 +758,9 @@ pub async fn run<R: Runtime>(
         transcript.acknowledged();
         stats.usage.add(usage);
         runtime.check()?;
+        stats.reported_tier = client.take_reported_tier(&mut batch);
         runtime.progress(Progress {
+            reported_tier: stats.reported_tier.as_deref(),
             context_tokens: if usage.input_tokens == 0 {
                 input
             } else {

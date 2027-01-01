@@ -85,6 +85,9 @@ pub struct ToolBatch {
     pub calls: Vec<ToolCall>,
     /// Public citations, separated from function calls and private reasoning.
     pub sources: Vec<String>,
+    // A provider can serve a different tier than the one requested.
+    // The run takes this once for its receipt, before retaining a turn.
+    reported_tier: Option<String>,
     reasoning: Vec<Value>,
     reasoning_text: String,
     // Responses persistent continuations include interleaved clock,

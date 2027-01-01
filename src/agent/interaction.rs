@@ -121,6 +121,10 @@ pub struct Metrics {
     pub model: String,
     pub effort: Option<String>,
     pub speed: Option<String>,
+    /// The last successful inference can be downgraded by the provider.
+    /// Never derive this from the preference or an earlier response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_tier: Option<String>,
     pub context_tokens: u64,
     pub estimated: bool,
     pub usage: cyberhand_model_api::Usage,

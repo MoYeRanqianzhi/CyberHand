@@ -400,10 +400,11 @@ class Exchange:
         self.reply.put(None)
         assert self.closed.wait(12), "client kept the cancelled model request open"
 
-    def call(self, name, **args):
+    def call(self, name, *, reported_tier=None, **args):
         tool = dict(type="function", id=uuid.uuid4().hex,
                     function=dict(name=name, arguments=json.dumps(args)))
-        self.reply.put({"choices": [{"finish_reason": "tool_calls",
+        self.reply.put({**({"service_tier": reported_tier} if reported_tier else {}),
+                        "choices": [{"finish_reason": "tool_calls",
                                     "message": {"tool_calls": [tool]}}],
                         "usage": {"prompt_tokens": 18000, "completion_tokens": 50}})
 
@@ -1878,8 +1879,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert active["active_speed"] == "ultrafast" and turn.payload["service_tier"] == "ultrafast"
         assert not active["profile_pending"] and settings.read_bytes() == saved_settings
         turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
-                  wait_for_reply=True)
+                  wait_for_reply=True, reported_tier="default")
         until(lambda: control("status")["waiting_for_reply"], "no remote question")
+        usage = control("usage")["metrics"]
+        assert usage["speed"] == "ultrafast" and usage["reported_tier"] == "default"
         question = control("question")
         assert question["options"] == ["first", "second"] and question["text"] == "Pick one"
         # Editing during a question must keep its reply addressable. The

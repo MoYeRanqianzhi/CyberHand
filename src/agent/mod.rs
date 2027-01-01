@@ -584,6 +584,7 @@ impl Host {
         self.metrics.model.clone_from(&self.profile);
         self.metrics.effort.clone_from(&self.effort);
         self.metrics.speed.clone_from(&self.speed);
+        self.metrics.reported_tier.clone_from(&stats.reported_tier);
         self.metrics.usage = stats.usage;
         self.metrics.compactions = stats.compactions;
         self.metrics.retries = stats.retries;
@@ -665,6 +666,9 @@ impl Host {
         report["model"] = json!(self.profile);
         report["effort"] = json!(self.effort);
         report["speed"] = json!(self.speed);
+        if let Some(tier) = &stats.reported_tier {
+            report["reported_tier"] = json!(tier);
+        }
         if self.persistent {
             report["persistent"] = json!(true);
         }
@@ -848,7 +852,7 @@ impl Runtime for Host {
     fn take_compaction(&mut self) -> Option<Compact> {
         self.interaction.as_ref()?.take_compaction()
     }
-    fn progress(&mut self, p: core::Progress) {
+    fn progress(&mut self, p: core::Progress<'_>) {
         // This is the same successful response boundary at which the
         // core drops immediate parts. A retry or summary is not a receipt.
         self.unconfirmed = 0;
@@ -857,6 +861,7 @@ impl Runtime for Host {
             model: self.profile.clone(),
             effort: self.effort.clone(),
             speed: self.speed.clone(),
+            reported_tier: p.reported_tier.map(str::to_owned),
             context_tokens: p.context_tokens,
             estimated: p.estimated,
             usage: p.usage,
@@ -1557,6 +1562,9 @@ async fn run_request(
         }
     }
     host.account(&stats);
+    if let Some(tier) = &host.metrics.reported_tier {
+        receipt["reported_tier"] = json!(tier);
+    }
     receipt["usage"] = json!(host.metrics.usage);
     receipt["turns"] = json!(host.metrics.turns);
     receipt["retries"] = json!(host.metrics.retries);

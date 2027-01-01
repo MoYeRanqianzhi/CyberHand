@@ -327,6 +327,11 @@ impl<'a> Request<'a> {
             out["reason"] = json!("user_question");
         }
         out["frames"] = json!(frames.get());
+        // A closing report or title may use a separate inference. Report
+        // only what the last completed desktop decision actually used.
+        if let Some(tier) = &stats.reported_tier {
+            out["reported_tier"] = json!(tier);
+        }
         let mut usage = stats.usage;
         if stats.compactions > 0 {
             out["compactions"] = json!(stats.compactions);
