@@ -3883,8 +3883,8 @@ impl ApplicationHandler<Event> for App {
                 self.check(events, result);
                 None
             }
-            Event::History(window, changed, id, menu, result) => {
-                self.history_loaded(window, changed, id, menu, result);
+            Event::History(window, ticket, id, result) => {
+                self.history_loaded(window, ticket, id, result);
                 None
             }
             Event::Messages(loaded) => {

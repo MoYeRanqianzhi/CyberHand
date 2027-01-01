@@ -31,9 +31,8 @@ pub enum Event {
     Replayed(std::sync::Arc<std::sync::atomic::AtomicBool>, bool),
     History(
         winit::window::WindowId,
-        std::time::Instant,
+        uuid::Uuid,
         String,
-        bool,
         anyhow::Result<crate::picker::Recall>,
     ),
     Agent(u64, crate::runtime::Signal),

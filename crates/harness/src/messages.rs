@@ -604,6 +604,10 @@ enum Page {
 pub(super) struct Loaded {
     window: WindowId,
     previous: Option<WindowId>,
+    // Changing panels does not edit the draft. An editor timestamp alone
+    // cannot distinguish a waiting /timeline from a newer /status panel.
+    panel: Option<uuid::Uuid>,
+    placeholder: bool,
     changed: Instant,
     pin: Option<String>,
     play: bool,
@@ -694,6 +698,15 @@ impl App {
             return;
         }
         let previous = self.result_window().and_then(Window::id);
+        // Card navigation keeps the old card available. IPC waits for
+        // its own receipt, and attachment reads already have a separate
+        // insertion ticket. Only an explicit local open needs a panel
+        // that consumes Enter before the first row is available.
+        let placeholder = !attaching
+            && remote.is_none()
+            && !self.delivery.as_ref().is_some_and(Window::reviewing)
+            && !self.preview.as_ref().unwrap().panel.is_timeline();
+        let panel = (!attaching).then(uuid::Uuid::new_v4);
         // Ordinary browsing does not participate in Send. An explicit
         // reference, on the other hand, is a part of this exact draft.
         let intent = attaching.then(|| crate::clipboard::Pending::new(self.draft_target()));
@@ -714,6 +727,8 @@ impl App {
                 let _ = proxy.send_event(Event::Messages(Box::new(Loaded {
                     window,
                     previous,
+                    panel,
+                    placeholder,
                     changed,
                     pin,
                     play,
@@ -724,8 +739,14 @@ impl App {
             });
         self.loading_messages = job.is_ok();
         if job.is_err() {
-            view.notice("无法读取消息", "Cannot read messages");
-        } else if attaching {
+            view.recall_notice(placeholder, "无法读取消息", "Cannot read messages");
+        } else if let Some(ticket) = panel {
+            if placeholder {
+                view.loading_history(ticket, "正在读取消息", "Reading messages");
+            } else {
+                view.panel.history_reader = Some(ticket);
+            }
+        } else {
             view.insertion = intent;
         }
     }
@@ -735,6 +756,8 @@ impl App {
         let Loaded {
             window,
             previous,
+            panel,
+            placeholder,
             changed,
             pin,
             play,
@@ -742,6 +765,18 @@ impl App {
             remote,
             page,
         } = loaded;
+        // Take the marker before painting the result, without clearing
+        // a newer popup or another reader. Attachments retain the same
+        // destination and deferred-send checks as clipboard insertions.
+        let owns_panel = panel.is_none_or(|ticket| {
+            self.preview.as_mut().is_some_and(|v| {
+                v.window.id() == window
+                    && v.panel
+                        .history_reader
+                        .take_if(|current| *current == ticket)
+                        .is_some()
+            })
+        });
         let after = if let Some(ticket) = attachment {
             let destination = self.draft_target();
             self.preview
@@ -756,7 +791,8 @@ impl App {
         // A journal read can finish after typing, a pin switch, or a
         // fresh presentation. Inserting into the new draft or replacing
         // its question would apply a stale gesture to a different target.
-        let result = if after == crate::clipboard::AfterPaste::Discard
+        let result = if !owns_panel
+            || after == crate::clipboard::AfterPaste::Discard
             || remote.as_ref().is_some_and(|tx| tx.is_closed())
             || self
                 .preview
@@ -803,7 +839,10 @@ impl App {
             && let Some(view) = &mut self.preview
         {
             match reason {
-                "message_unavailable" => view.notice("无法读取这条消息", "Message unavailable"),
+                "message_unavailable" => {
+                    view.recall_notice(placeholder, "无法读取这条消息", "Message unavailable")
+                }
+                "busy" if owns_panel && placeholder => view.dismiss_panel(),
                 "not_attached" => view.notice(
                     "已引用此消息或附件已满",
                     "Already attached or attachment limit reached",
@@ -904,6 +943,32 @@ pub(super) fn open_test_history(
         "Earlier result",
         json!({"kind":"show","card":{}}),
     )?;
+    // Hold the result of a real journal read until a different panel
+    // takes over. The editor timestamp does not change in this race.
+    let previous = app.result_window().and_then(Window::id);
+    let view = app.preview.as_mut().unwrap();
+    let ticket = uuid::Uuid::new_v4();
+    view.loading_history(ticket, "正在读取消息", "Reading messages");
+    view.activate(true);
+    assert!(view.request.is_none());
+    let pending = Loaded {
+        window: view.window.id(),
+        previous,
+        panel: Some(ticket),
+        placeholder: true,
+        changed: view.changed,
+        pin: app.controls.app.pinned_session.clone(),
+        play: false,
+        attachment: None,
+        remote: None,
+        page: Ok(View::TIMELINE.load(store, Some(&log.id), false)?),
+    };
+    app.execute(events, Command::Status)?;
+    app.messages_loaded(events, pending);
+    let view = app.preview.as_mut().unwrap();
+    assert_eq!(view.panel.report, Some(crate::reports::Report::Status));
+    view.dismiss_panel();
+
     let Page::Detail(detail) = View::LATEST.load(store, Some(&log.id), false)? else {
         anyhow::bail!("missing history detail")
     };

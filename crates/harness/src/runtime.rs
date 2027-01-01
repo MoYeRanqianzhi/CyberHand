@@ -1059,7 +1059,7 @@ impl App {
             }
         }
         if let Some(v) = &mut self.preview {
-            v.recall = Default::default();
+            v.clear_recall();
         }
         if self.controls.available && !keep_open {
             self.execute(events, Command::Hide)?;

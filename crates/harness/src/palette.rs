@@ -209,6 +209,9 @@ pub struct Panel {
     // A delayed journal scan may update only this exact open list.
     // A title event starts a newer scan and invalidates the older one.
     pub(super) sessions: Option<uuid::Uuid>,
+    // Replacing a panel or dismissing it with Esc revokes this reader,
+    // even if nothing changed in the text editor beneath it.
+    pub(super) history_reader: Option<uuid::Uuid>,
     pub(super) recovery_sessions: bool,
     pub loading_annotations: Option<uuid::Uuid>,
     // A drawing can change while a submenu is open. Revisit the parent

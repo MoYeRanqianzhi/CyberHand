@@ -371,7 +371,15 @@ impl Preview {
 pub struct Recall {
     texts: VecDeque<String>,
     index: usize,
-    pub pending: bool,
+    pending: Option<RecallRead>,
+}
+
+// Readers belong to one editor and conversation. A menu request can
+// upgrade an existing arrow-key scan instead of starting parallel scans.
+struct RecallRead {
+    ticket: uuid::Uuid,
+    changed: Instant,
+    menu: bool,
 }
 
 impl Recall {
@@ -427,33 +435,48 @@ impl App {
         }
         let view = self.preview.as_mut().unwrap();
         let Some(id) = self.controls.app.pinned_session.clone() else {
-            view.notice("当前会话没有历史", "No history in this conversation");
+            view.recall_notice(menu, "当前会话没有历史", "No history in this conversation");
             return Ok(());
         };
-        if view.recall.pending {
-            return Ok(());
-        }
         let window = view.window.id();
-        let changed = view.changed;
-        let proxy = self.engine.proxy.clone().context("no event loop")?;
-        let job = thread::Builder::new()
-            .name("input-history".into())
-            .spawn(move || {
-                let history = cyberhand_config::home().and_then(|home| Recall::read(&home, &id));
-                let _ = proxy.send_event(crate::tray::Event::History(
-                    window, changed, id, menu, history,
-                ));
-            });
-        view.recall.pending = job.is_ok();
+        let ticket = if let Some(read) = &view.recall.pending {
+            if !menu {
+                return Ok(());
+            }
+            read.ticket
+        } else {
+            let proxy = self.engine.proxy.clone().context("no event loop")?;
+            let ticket = uuid::Uuid::new_v4();
+            let job = thread::Builder::new()
+                .name("input-history".into())
+                .spawn(move || {
+                    let history =
+                        cyberhand_config::home().and_then(|home| Recall::read(&home, &id));
+                    let _ =
+                        proxy.send_event(crate::tray::Event::History(window, ticket, id, history));
+                });
+            if job.is_err() {
+                view.recall_notice(menu, "无法读取历史", "Cannot read history");
+                return Ok(());
+            }
+            ticket
+        };
+        view.recall.pending = Some(RecallRead {
+            ticket,
+            changed: view.changed,
+            menu,
+        });
+        if menu {
+            view.loading_history(ticket, "正在读取历史输入", "Reading input history");
+        }
         Ok(())
     }
 
     pub fn history_loaded(
         &mut self,
         window: winit::window::WindowId,
-        changed: Instant,
+        ticket: uuid::Uuid,
         id: String,
-        menu: bool,
         history: Result<Recall>,
     ) {
         let Some(view) = &mut self.preview else {
@@ -462,17 +485,31 @@ impl App {
         if view.window.id() != window || self.controls.app.pinned_session.as_ref() != Some(&id) {
             return;
         }
-        view.recall.pending = false;
-        if changed != view.changed || self.engine.preparing || view.choosing() {
+        let Some(read) = view
+            .recall
+            .pending
+            .take_if(|pending| pending.ticket == ticket)
+        else {
+            return;
+        };
+        let menu = read.menu;
+        if menu && view.panel.history_reader != Some(ticket) {
+            return;
+        }
+        if read.changed != view.changed || self.engine.preparing || (!menu && view.choosing()) {
+            if menu {
+                view.dismiss_panel();
+            }
             return;
         }
         let Ok(recall) = history else {
-            view.notice("无法读取历史", "Cannot read history");
+            view.recall_notice(menu, "无法读取历史", "Cannot read history");
             return;
         };
         view.recall = recall;
         if view.recall.texts.is_empty() {
-            view.notice(
+            view.recall_notice(
+                menu,
                 "当前会话没有文字历史",
                 "No text history in this conversation",
             );
@@ -493,6 +530,43 @@ impl App {
         } else if view.input.empty() && view.recall.step(&mut view.input, true) {
             view.update();
         }
+    }
+}
+
+impl Preview {
+    // An explicit menu owns confirmation even while empty. Exposing the
+    // draft under a temporary toast would let a second Enter send it.
+    // Plain Up/Down recall stays unobtrusive and never opens a menu.
+    pub(super) fn recall_notice(&mut self, menu: bool, zh: &'static str, en: &'static str) {
+        if menu {
+            self.panel = Panel::choices(if self.line.chinese { zh } else { en }, vec![]);
+            self.refresh = false;
+            self.window.request_redraw();
+        } else {
+            self.notice(zh, en);
+        }
+    }
+
+    pub(super) fn clear_recall(&mut self) {
+        if self
+            .recall
+            .pending
+            .as_ref()
+            .is_some_and(|r| self.panel.history_reader == Some(r.ticket))
+        {
+            self.dismiss_panel();
+        }
+        self.recall = Recall::default();
+    }
+
+    pub(super) fn loading_history(
+        &mut self,
+        ticket: uuid::Uuid,
+        zh: &'static str,
+        en: &'static str,
+    ) {
+        self.recall_notice(true, zh, en);
+        self.panel.history_reader = Some(ticket);
     }
 }
 

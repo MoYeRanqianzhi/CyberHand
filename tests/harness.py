@@ -1294,6 +1294,14 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         gesture("press", "esc")
         gesture("text", "ac")
         gesture("press", "left")
+        # The empty pin has no text history. A second Enter during the
+        # scan or on the empty list must not send the draft underneath.
+        before_history = list(server.requests)
+        gesture("press", "ctrl+/")
+        enter("history")
+        gesture("press", "enter")
+        assert not control("status")["active"] and server.requests == before_history
+        gesture("press", "esc")
         gesture("press", "ctrl+/")
         enter("timeline")
         until(lambda: control("status")["timeline"] == "current", "draft command lost the timeline")

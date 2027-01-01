@@ -72,7 +72,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | `/voice`, `/text`, `/voice-once` | Switch input or speak just once |
 | `/duplex`, `/duplex --live-screen` | Start a [full-duplex call](voice.md#full-duplex-calls) with continuous microphone upload. Only the second command shares the primary screen. Press Esc in the editor to end the call |
 | `/pause`, `/resume-recording`, `/retake` | Control a recording |
-| `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or focus the editor |
+| `/history`, `/attach`, `/send`, `/focus` | Recall an input, pick a file, send or focus the editor. Esc dismisses a loading, empty or failed history list without sending the draft |
 | `/messages` | View the latest card or speech. Left and Right step through messages. Space plays or stops recorded speech. Esc opens the timeline |
 | `/timeline` | Use Up and Down to select a message and Enter to view it. Tab switches between the pin and all local conversations |
 | `/move` | Move with arrows, Shift for precision, Tab for another display, Home for default placement. Enter accepts and Esc restores the original position |
