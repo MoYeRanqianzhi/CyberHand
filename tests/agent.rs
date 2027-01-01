@@ -6686,6 +6686,12 @@ async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()
     let proc = p.start(&["watch commands"], None).await?;
     let r = p.request().await?;
     let delay = r.delay();
+    // The shell's budget starts before spawn. On a cold Windows runner
+    // Git Bash or PowerShell can take over two seconds to reach the first
+    // write. Leave room for startup while keeping the deadline well below
+    // both the peer's 15 s wait and the command's 30 s sleep. This test
+    // needs partial output on both pipes, even when the command times out.
+    let budget = if cfg!(windows) { 6 } else { 2 };
     let command = if delay.starts_with("Start-Sleep") {
         format!(
             "[Console]::Out.WriteLine('build-start'); [Console]::Error.WriteLine('build-warning'); {delay}"
@@ -6696,25 +6702,22 @@ async fn background_timeout_and_automatic_delivery_are_single_use() -> Result<()
     r.calls(&[
         (
             "shell",
-            json!({"command":command,"timeout_s":2,"background":true}),
+            json!({"command":command,"timeout_s":budget,"background":true}),
         ),
         ("wait", json!({})),
     ])
     .await?;
     let r = p.request().await?;
-    assert_eq!(r.last()?["status"], "timeout");
-    assert_eq!(r.last()?["timeout_s"], 2);
+    let report = r.last()?;
+    assert_eq!(report["status"], "timeout", "{report}");
+    assert_eq!(report["timeout_s"], budget);
     assert!(
-        r.last()?["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("build-start")
+        report["stdout"].as_str().unwrap().contains("build-start"),
+        "{report}"
     );
     assert!(
-        r.last()?["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("build-warning")
+        report["stderr"].as_str().unwrap().contains("build-warning"),
+        "{report}"
     );
     r.calls(&[(
         "shell",
