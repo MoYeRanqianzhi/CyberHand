@@ -265,6 +265,9 @@ pub struct Run {
     pub ultrahand: bool,
     pub persistent: bool,
     pub live_screen: bool,
+    // Only a local /live command can consume its exact editor query.
+    // Keep ownership on the run so cancellation cannot leak to a retry.
+    pub(super) live_query: Option<String>,
     pub duplex: Option<crate::audio::duplex::State>,
     // External guidance can outlive the process that assigned a local
     // event sequence number. An opaque ID avoids reuse across restarts.
@@ -572,6 +575,7 @@ impl Engine {
                 ultrahand,
                 persistent,
                 live_screen,
+                live_query: None,
                 duplex: phase,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 control,
@@ -1204,7 +1208,11 @@ impl App {
                     return Ok(());
                 }
                 self.delivery = None;
-                self.engine.run.as_mut().unwrap().admitted = true;
+                let run = self.engine.run.as_mut().unwrap();
+                run.admitted = true;
+                if let Some(query) = run.live_query.take() {
+                    self.consume_live_query(&query);
+                }
                 self.engine.last_result = None;
                 self.pending_problem = None;
                 if let Some(parked) = parked {

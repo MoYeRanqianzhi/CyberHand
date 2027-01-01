@@ -2616,6 +2616,34 @@ mod tests {
             }
             app.preview.as_mut().unwrap().end_picker();
 
+            // An unavailable worker must leave the sharing confirmation
+            // in place. Repeated Enter cannot submit the draft or lose its
+            // position. A matching receipt may arrive after Alt+H.
+            app.change_profile(Command::Apply(
+                Setting::Model("live/realtime".into()),
+                false,
+            ))?;
+            let v = app.preview.as_mut().unwrap();
+            v.start_picker("/live check");
+            v.refresh_picker(&app.controls);
+            for _ in 0..2 {
+                let v = app.preview.as_mut().unwrap();
+                v.activate(true);
+                let command = v.request.take().unwrap();
+                assert_eq!(command, Command::Live("check".into()));
+                app.execute(events, command)?;
+                assert!(app.engine.run.is_none());
+                assert_eq!(app.query_line().unwrap().value(), "/live check");
+                assert_eq!(app.input().value(), "unsent message");
+            }
+            app.execute(events, Command::Hide)?;
+            app.consume_live_query("live old");
+            assert!(app.query_line().is_some());
+            app.consume_live_query("live check");
+            assert!(app.query_line().is_none());
+            assert_eq!(app.input().value(), "unsent message");
+            app.show(events)?;
+
             // Restore a suspended take on its own profile without sending
             // it through a later typed request or duplicating its caption.
             app.change_profile(select("voice-a"))?;

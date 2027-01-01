@@ -694,8 +694,10 @@ impl Preview {
                 // it. A menu choice alone only fills in the command name.
                 if text.is_empty() {
                     self.set_query(&format!("/{} ", controls::LIVE_COMMAND));
-                    return;
+                } else {
+                    self.request = Some(cmd);
                 }
+                return;
             } else if self.picker.line.is_some() {
                 self.end_picker();
             } else if self.panel.source.is_some() {
@@ -1705,6 +1707,23 @@ impl App {
     // draft. A hidden Harness has no focus to reclaim. Its tray and IPC
     // still expose the result immediately.
     fn flush_problem(&mut self) {
+        // A rejected /live stays editable. Put the error on the same
+        // confirmation surface so Enter remains an explicit sharing action.
+        if self.pending_problem.is_some()
+            && let Some(v) = &mut self.preview
+            && v.showcase.is_none()
+            && matches!(v.panel.selected_item().and_then(|row| row.command.as_ref()), Some(Command::Live(text)) if !text.is_empty())
+            && let Some(message) = self.pending_problem.take()
+        {
+            v.query_problem(format!(
+                "{}    {message}",
+                self.controls.tr(
+                    "Enter 重试并共享主屏",
+                    "Enter to retry sharing the primary screen"
+                )
+            ));
+            return;
+        }
         if self.pending_problem.is_some()
             && let Some(v) = &mut self.preview
             && !v.choosing()
@@ -2389,12 +2408,15 @@ impl App {
                     .submit_message(Some(text), vec![], false, None, true, &mut None)
                     .is_ok()
                 {
-                    // A slash command can also live above an unrelated
-                    // draft. Only consume the editor if it held the command.
-                    self.engine.preserve_draft = self.input().command().is_none();
-                    if let Some(view) = &mut self.preview {
-                        view.end_picker();
-                    }
+                    // A spawned worker can still reject the pin or the
+                    // session. Bind the local command to this exact run.
+                    // IPC --live-screen does not own either editor line.
+                    let query = self
+                        .query_line()
+                        .unwrap_or_else(|| self.input())
+                        .command()
+                        .map(str::to_owned);
+                    self.engine.run.as_mut().expect("live request").live_query = query;
                 } else if let Some(view) = &mut self.preview {
                     view.notice(
                         "无法开始桌面共享，请检查模型和任务状态",
@@ -2932,6 +2954,33 @@ impl App {
     // presentation to the caller so a remote change never opens a panel.
     fn change_pin(&mut self, target: Option<String>) -> Result<()> {
         self.change_pin_from(target, false)
+    }
+
+    // An explicit hide can park either line during admission. Check the
+    // original query again before consuming it, and leave any newer tray
+    // panel or draft untouched. A rejection drops the run, not the query.
+    fn consume_live_query(&mut self, query: &str) {
+        let footer = self.query_line();
+        if footer.unwrap_or_else(|| self.input()).command() != Some(query) {
+            return;
+        }
+        if footer.is_some() {
+            if let Some(view) = &mut self.preview {
+                view.picker.set("");
+                view.window.set_ime_allowed(!view.input.native());
+            } else {
+                self.parked_line = None;
+            }
+        } else {
+            self.input_mut().set_command("");
+        }
+        if let Some(view) = &mut self.preview {
+            if view.panel.source.as_deref() == Some(query) {
+                view.dismiss_panel();
+            }
+            view.draft_changed();
+            view.refresh_state();
+        }
     }
 
     fn consume_query(&mut self) {
