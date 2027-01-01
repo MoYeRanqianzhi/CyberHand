@@ -19,7 +19,7 @@
 
 你也可以让 Codex、Claude Code 等外部 Agent 通过 CLI 或 MCP 调用 CyberHand，或把同一套 Rust 桌面内核嵌入 Rust、C 和 Python 程序。
 
-[安装与试用](#安装与试用)　[核心特点](#为什么是-cyberhand)　[实机展示](#实机展示)　[四种用法](#一核四用)　[性能一览](#性能一览)　[文档导航](#文档导航)
+[安装与试用](#安装与试用)　[视频教程](https://github.com/MoYeRanqianzhi/CyberHand/blob/tutorial-video/README.md)　[核心特点](#为什么是-cyberhand)　[实机展示](#实机展示)　[四种用法](#一核四用)　[性能一览](#性能一览)　[文档导航](#文档导航)
 
 <p align="center">
   <img src="docs/harness-input.jpg" width="480" alt="CyberHand Harness 图文输入：指令中插入两张图片与一份文档，浮窗下沿显示附件缩略图">
