@@ -204,7 +204,7 @@ async fn native_computer_loopback() -> Result<()> {
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let profiles = json!({"providers":{"lab":{"base_url":format!("http://{}/v1",server.local_addr()?),
-        "models":[{"id":"test","input":["text","image"],"efforts":["low","high"],"default_effort":"low"}]}}});
+        "models":[{"id":"test","input":["text","image"],"efforts":["low","high"],"default_effort":"low","speeds":["standard","fast"]}]}}});
     fs::write(home.path().join("models.json"), profiles.to_string())?;
     fs::write(
         home.path().join("config.json"),
@@ -216,6 +216,7 @@ async fn native_computer_loopback() -> Result<()> {
             for i in 0..=9 {
                 let (mut socket, body) = request(&server).await?;
                 ensure!(body["reasoning_effort"] == "high", "wrong effort");
+                ensure!(body["service_tier"] == "priority", "wrong speed");
                 ensure!(
                     body["tools"][0]["function"]["name"] == "computer",
                     "missing computer tool"
@@ -305,7 +306,10 @@ async fn native_computer_loopback() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         let (result, ()) = timeout(Duration::from_secs(20), async {
-            tokio::try_join!(execute(home.path(), &["--effort", "high"]), peer)
+            tokio::try_join!(
+                execute(home.path(), &["--effort", "high", "--speed", "fast"]),
+                peer
+            )
         })
         .await??;
         assert_eq!(result["frames"], 0);
@@ -429,11 +433,11 @@ async fn run_delegates_in_the_same_session_and_preserves_delivery() -> Result<()
     let home = tempfile::tempdir()?;
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let models = json!({"providers":{"lab":{"base_url":format!("http://{}/v1",server.local_addr()?),
-        "models":[{"id":"worker","input":["text","image"],"efforts":["low","none"],"default_effort":"low"}]}}});
+        "models":[{"id":"worker","input":["text","image"],"efforts":["low","none"],"default_effort":"low","speeds":["ultrafast"]}]}}});
     fs::write(home.path().join("models.json"), models.to_string())?;
     fs::write(
         home.path().join("config.json"),
-        r#"{"exec":{"model":"lab/worker","effort":"none","vision":"on-demand"}}"#,
+        r#"{"exec":{"model":"lab/worker","effort":"none","speed":"ultrafast","vision":"on-demand"}}"#,
     )?;
     let script = r#"
         const wait = () => tools.computer_use({actions:[{type:"wait",ms:1}]})
@@ -453,6 +457,7 @@ async fn run_delegates_in_the_same_session_and_preserves_delivery() -> Result<()
         let peer = async {
             let (mut socket, first) = request(&server).await?;
             ensure!(first["model"] == "worker" && first["reasoning_effort"] == "none");
+            ensure!(first["service_tier"] == "ultrafast");
             ensure!(first["tools"][0]["function"]["name"] == "computer");
             let history = first["messages"].to_string();
             ensure!(history.contains(&task) && !history.contains("data:image"));
@@ -515,6 +520,7 @@ async fn run_delegates_in_the_same_session_and_preserves_delivery() -> Result<()
         assert_eq!(worker["transport"], "on-demand");
         assert_eq!(worker["frames"], 0);
         assert_eq!(worker["effort"], "none");
+        assert_eq!(worker["speed"], "ultrafast");
         assert_eq!(worker["actions"], 1);
     }
     Ok(())

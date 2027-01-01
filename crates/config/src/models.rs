@@ -241,6 +241,15 @@ impl Model {
         self.destination() == other.destination()
     }
 
+    /// Shared with the catalog editor. Commands reserve "default" for
+    /// clearing an override, never for a provider-specific identifier.
+    pub fn valid_speed(s: &str) -> bool {
+        s != "default"
+            && s.starts_with(|c: char| c.is_ascii_lowercase())
+            && s.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
+    }
+
     /// A provider may charge a premium for a tier. Resolve only explicit
     /// declarations, before sending input or falling back to another route.
     pub fn resolve_speed<'a>(&'a self, requested: Option<&'a str>) -> Result<Option<&'a str>> {
@@ -400,15 +409,7 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
         "speeds require an HTTP language API"
     );
     ensure!(
-        unique(&model.speeds)
-            && model.speeds.iter().all(|s| {
-                !s.is_empty()
-                    && s != "default"
-                    && s.starts_with(|c: char| c.is_ascii_lowercase())
-                    && s.bytes().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
-                    })
-            }),
+        unique(&model.speeds) && model.speeds.iter().all(|s| Model::valid_speed(s)),
         "invalid or duplicate speed (use lowercase tier names, standard for normal speed)"
     );
     ensure!(

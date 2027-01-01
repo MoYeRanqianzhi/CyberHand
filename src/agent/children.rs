@@ -589,6 +589,16 @@ impl Host {
         } else {
             None
         };
+        // A resumed child keeps its own tier, including after compaction.
+        // New children may inherit the parent's override only when using
+        // that same deployment. Cross-model work uses its own default.
+        let speed = if let Some(saved) = route.filter(|r| r["model"] == model) {
+            saved["speed"].as_str()
+        } else if model == self.profile {
+            self.speed.as_deref()
+        } else {
+            None
+        };
         // A model identifier from a tool call is untrusted. Avoid echoing
         // arbitrary argument text through the CLI's configuration errors.
         ensure!(
@@ -600,6 +610,7 @@ impl Host {
             &self.env.home,
             model,
             effort,
+            speed,
             vec![Part::Text {
                 text: task.to_owned(),
             }],
@@ -632,7 +643,7 @@ impl Host {
         // for the result of a run cancelled before its first inference.
         let context = host.admit(&client, task.to_owned(), history)?;
         let receipt = json!({"id":id,"tool":"subagent","status":"running",
-            "session":worker.session,"session_log":worker.log,"model":host.profile,"effort":host.effort});
+            "session":worker.session,"session_log":worker.log,"model":host.profile,"effort":host.effort,"speed":host.speed});
         let mut details =
             json!({"child":worker.session,"task_id":id,"call_id":call,"session_log":worker.log});
         let description = if let Some(run) = &self.script_context {

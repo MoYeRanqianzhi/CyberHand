@@ -401,6 +401,7 @@ impl Engine {
                 "model does not support live screen sharing"
             );
             let effort = profile.effort;
+            let speed = profile.speed;
             let ultrahand = profile.ultrahand;
             // Freeze both independent modes at admission. Toggling a
             // setting while a tool runs affects the next user request.
@@ -477,6 +478,7 @@ impl Engine {
                         config.cursor.smooth = smooth;
                         config.agent.model = model;
                         config.agent.effort = effort;
+                        config.agent.speed = speed;
                         config.agent.ultrahand = ultrahand;
                         config.agent.persistent = persistent;
                         let options = agent::Options {

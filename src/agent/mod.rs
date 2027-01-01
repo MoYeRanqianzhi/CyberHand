@@ -50,6 +50,7 @@ pub use voice::SpeechHistoryError;
 pub struct Options {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub session: Option<String>,
     pub resume: bool,
     pub no_shell: bool,
@@ -246,6 +247,7 @@ impl Environment {
         home: &std::path::Path,
         profile: &str,
         effort: Option<&str>,
+        speed: Option<&str>,
         parts: Vec<Part>,
     ) -> Result<(Client, bool)> {
         let m = config
@@ -264,7 +266,8 @@ impl Environment {
             m.key(home)?.as_deref(),
             parts,
             m.web_search,
-        )?;
+        )?
+        .with_speed(speed)?;
         Ok((client, images))
     }
 }
@@ -294,6 +297,7 @@ struct Host {
     // next to the active profile so same-profile children use the same
     // reasoning budget, independently of the provider's default.
     effort: Option<String>,
+    speed: Option<String>,
     // Only a lead request with its own deadline may use the long loop.
     // A child sees the same configuration but owns a regular client.
     persistent: bool,
@@ -359,6 +363,7 @@ impl Host {
             log,
             profile,
             effort: None,
+            speed: None,
             persistent: false,
             images,
             voice: false,
@@ -527,8 +532,9 @@ impl Host {
         self.pending_voice = self.voice;
         self.unconfirmed = attachments(client.input().iter().map(Arc::as_ref), self.voice);
         self.effort = client.effort().map(str::to_owned);
+        self.speed = client.speed().map(str::to_owned);
         self.persistent = client.persistent();
-        let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort});
+        let mut meta = json!({"model":self.profile,"voice":self.voice,"effort":self.effort,"speed":self.speed});
         if self.persistent {
             meta["persistent"] = json!(true);
         }
@@ -577,6 +583,7 @@ impl Host {
     fn account(&mut self, stats: &Stats) {
         self.metrics.model.clone_from(&self.profile);
         self.metrics.effort.clone_from(&self.effort);
+        self.metrics.speed.clone_from(&self.speed);
         self.metrics.usage = stats.usage;
         self.metrics.compactions = stats.compactions;
         self.metrics.retries = stats.retries;
@@ -657,6 +664,7 @@ impl Host {
         report["session"] = json!(id);
         report["model"] = json!(self.profile);
         report["effort"] = json!(self.effort);
+        report["speed"] = json!(self.speed);
         if self.persistent {
             report["persistent"] = json!(true);
         }
@@ -848,6 +856,7 @@ impl Runtime for Host {
         self.metrics = interaction::Metrics {
             model: self.profile.clone(),
             effort: self.effort.clone(),
+            speed: self.speed.clone(),
             context_tokens: p.context_tokens,
             estimated: p.estimated,
             usage: p.usage,
@@ -871,7 +880,10 @@ impl Runtime for Host {
     fn reconfigure(&mut self, current: &Client) -> Option<core::Inference> {
         let ui = self.interaction.as_ref()?;
         let (choice, deployment) = ui.take_profile(&self.profile, self.pending_voice)?;
-        if choice.model == self.profile && choice.effort == self.effort {
+        if choice.model == self.profile
+            && choice.effort == self.effort
+            && choice.speed == self.speed
+        {
             return None;
         }
         let previous = &self.env.config.models[&self.profile];
@@ -903,6 +915,7 @@ impl Runtime for Host {
                 choice.effort.as_deref().or(next.default_effort.as_deref()),
                 next.key(&self.env.home).ok()?.as_deref(),
             )
+            .and_then(|client| client.with_speed(choice.speed.as_deref()))
             .ok()?;
         // Build a candidate without changing the active host. The core
         // still needs to check the actual transcript and pending media.
@@ -927,18 +940,28 @@ impl Runtime for Host {
         let Some(ui) = &self.interaction else {
             return false;
         };
-        if !ui.activate_candidate(&self.profile, &next.profile, next.client.effort()) {
+        if !ui.activate_candidate(
+            &self.profile,
+            &next.profile,
+            next.client.effort(),
+            next.client.speed(),
+        ) {
             return false;
         }
+        let scope_changed =
+            self.profile != next.profile || self.effort.as_deref() != next.client.effort();
         if self.profile != next.profile {
             let previous = &self.env.config.models[&self.profile];
             self.billing.close(usage, previous.cost.as_ref());
             self.profile.clone_from(&next.profile);
         }
         self.effort = next.client.effort().map(str::to_owned);
-        // The live transcript retains its tools. Publishing it under the
-        // original model/effort cache key would contaminate a later resume.
-        self.prefix = None;
+        self.speed = next.client.speed().map(str::to_owned);
+        // A speed-only change leaves the system prompt, native tools and
+        // prior model outputs intact. Never discard them for a tier switch.
+        if scope_changed {
+            self.prefix = None;
+        }
         true
     }
     fn check(&self) -> Result<()> {
@@ -1171,6 +1194,7 @@ impl Runtime for Host {
         if self.branch.is_some() {
             details["model"] = json!(self.profile);
             details["effort"] = json!(self.effort);
+            details["speed"] = json!(self.speed);
         }
         // A duplex connection may compact on admission, before the
         // microphone has produced a user event carrying this activation.
@@ -1240,6 +1264,11 @@ async fn run_request(
             .then(|| config.agent.effort.take())
             .flatten()
     });
+    let speed = options.speed.or_else(|| {
+        (profile == config.agent.model)
+            .then(|| config.agent.speed.take())
+            .flatten()
+    });
     config.agent.shell &= !options.no_shell;
     let shell = shell::resolve(&config.agent)?;
     let home = std::path::absolute(home)?;
@@ -1267,13 +1296,21 @@ async fn run_request(
                 model,
                 effort.as_deref().or(model.default_effort.as_deref()),
                 model.key(&home)?.as_deref(),
-            )?,
+            )?
+            .with_speed(speed.as_deref())?,
             // The live display stream is independent of attachment input.
             // Reject screenshot requests before executing any batch action.
             false,
         )
     } else {
-        Environment::client(&config, &home, &profile, effort.as_deref(), message.content)?
+        Environment::client(
+            &config,
+            &home,
+            &profile,
+            effort.as_deref(),
+            speed.as_deref(),
+            message.content,
+        )?
     };
     // Opt in here, outside Environment::client, which is also used by
     // children. A saved preference can remain set across profile changes
@@ -1410,7 +1447,7 @@ async fn run_request(
                 if is_duplex {
                     ui.close();
                 }
-                ui.activated(&profile, client.effort());
+                ui.activated(&profile, client.effort(), client.speed());
                 let mut admission = ui.start(&env.config.models[&profile], &id)?;
                 tokio::select! {
                     biased;
@@ -1483,7 +1520,7 @@ async fn run_request(
     }
     env.mcp_retirement.drain().await;
     let mut receipt = json!({"status":"handoff","completed":false,"reason":"user_stop","session":id,
-        "model":host.profile,"effort":host.effort,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
+        "model":host.profile,"effort":host.effort,"speed":host.speed,"workspace":env.root,"files":[],"message":"Computer control stopped by the user."});
     if let Err(error) = restored {
         receipt["cleanup_errors"]["close_cursor"] = json!(format!("{error:#}"));
     }
@@ -1544,7 +1581,8 @@ async fn run_request(
             model,
             host.effort.as_deref().or(model.default_effort.as_deref()),
             model.key(&env.home)?.as_deref(),
-        )?;
+        )?
+        .with_speed(host.speed.as_deref())?;
         let history = host
             .log
             .prompt_with_limit("The user stopped the task.", 16384)

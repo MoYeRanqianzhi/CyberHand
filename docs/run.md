@@ -159,7 +159,7 @@ ch run --file examples/run/paint.js
 例如，传入已选定的窗口 ID，让模型读出订单的预计送达日期。模型完成后，脚本再读取同一窗口的控件树。若模型需要用户判断，脚本直接返回它的说明。
 
 ```js
-if (!tools.computer_exec) throw new Error("请检查 exec.model 和 exec.effort")
+if (!tools.computer_exec) throw new Error("请检查 exec.model、exec.effort 和 exec.speed")
 const window_id = args.window
 const report = await tools.computer_exec({
     task: "只读取当前订单的预计送达日期。无法确定时说明原因。",
@@ -171,7 +171,7 @@ return {date: report.message, controls: view.data[0].nodes.length}
 ```
 
 - `task` 为必填的非空文本。`input: "accessibility"` 可用 `app` 或 `window_id` 选择窗口，二选一。`input: "coordinate"` 可用 `display` 选择屏幕。省略 `input` 时，提供窗口选择器就走无障碍，否则优先使用坐标。模型只支持无障碍时自动选用无障碍。指定的目标或模式不受支持时会报错。
-- 脚本沿用 `exec.model`、`exec.effort` 和坐标模式的 `exec.vision`。CLI 的两种桌面调用共用一个前台指针和桌面会话，省略 `pointer_id`、`background`，不能在调用参数里覆盖模型设置。
+- 脚本沿用 `exec.model`、`exec.effort`、`exec.speed` 和坐标模式的 `exec.vision`。CLI 的两种桌面调用共用一个前台指针和桌面会话，省略 `pointer_id`、`background`，不能在调用参数里覆盖模型设置。
 - `report.status` 为 `done` 表示模型报告完成，`handoff` 表示交回判断。可读 `message`、`session`、`actions` 和 `frames`。外层的 `status: "ok"` 只表示脚本正常返回。桌面或模型请求失败会结束脚本。用户触发[停止快捷键](desktop-control.md#安全停止与人工接管)时，CLI 直接返回 `reason: "user_stop"`，跳过后续脚本和模型收尾请求。
 
 ## 在 Harness 里组合工具

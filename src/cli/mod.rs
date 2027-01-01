@@ -37,7 +37,7 @@ enum Cli {
     Install(crate::install::Command),
     #[command(flatten)]
     PageTools(crate::browser::tools::Command),
-    /// List configured models, input/output capabilities and effort levels offline.
+    /// List configured models, modalities, reasoning levels and speed tiers offline.
     Models,
     /// Run JavaScript with optional desktop delegation to the execution model.
     #[command(after_help = run::HELP)]
@@ -134,6 +134,9 @@ A user_stop handoff ends desktop control before any text-only closing report."#)
         /// Choose a level from cyberhand models. Use none to disable reasoning when supported.
         #[arg(long)]
         effort: Option<String>,
+        /// Select a declared service tier for this task. Premium tiers may cost more.
+        #[arg(long)]
+        speed: Option<String>,
         /// Observation frequency for coordinate input (default continuous).
         #[arg(long, value_enum)]
         vision: Option<Vision>,
@@ -216,6 +219,9 @@ struct AgentArgs {
     /// Choose a declared reasoning level. Use none to disable reasoning outside persistent mode.
     #[arg(long)]
     effort: Option<String>,
+    /// Select a declared service tier independently of reasoning effort.
+    #[arg(long)]
+    speed: Option<String>,
     /// Encourage parallel work without changing effort. Use --ultrahand=false to opt out.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     ultrahand: Option<bool>,
@@ -260,6 +266,7 @@ impl AgentArgs {
         let options = agent::Options {
             model: self.model,
             effort: self.effort,
+            speed: self.speed,
             session: self.session.or_else(|| {
                 (!self.resume)
                     .then(|| env::var("CYBERHAND_SESSION").ok())
@@ -559,6 +566,7 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             mut options,
             model,
             effort,
+            speed,
             vision,
             task,
         } => {
@@ -569,7 +577,8 @@ async fn execute(cli: Cli, out: &mut Value) -> Result<()> {
             // preference. An explicit --vision on it remains an error.
             let vision =
                 vision.or_else(|| (options.input == Input::Coordinate).then_some(cfg.exec.vision));
-            let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?;
+            let req = exec::Request::new(profile, options.input, vision, level, &home, &task)?
+                .with_speed(cfg.exec_speed(model.as_deref(), speed.as_deref()))?;
             let computer = Computer::new(home)?
                 .with_cli_badges()
                 .with_annotation_service();

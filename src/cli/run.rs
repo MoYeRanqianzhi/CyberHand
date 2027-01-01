@@ -40,7 +40,7 @@ or list-displays alone for data.at or data.displays. Screenshots return a new
 JPEG path. Ink lasts until exit. Use screenshot:true for an image annotation.
 
 With exec.model configured, delegate a step to the execution model.
-  if (!tools.computer_exec) throw Error("Check exec.model and exec.effort")
+  if (!tools.computer_exec) throw Error("Check exec.model, exec.effort and exec.speed")
   return await tools.computer_exec({task:args.task, window_id:args.window})
 Only this call sends the task and desktop observations to the configured
 execution model. Use app or window_id for accessibility, display for
@@ -308,7 +308,7 @@ impl Desktop<'_> {
             .as_ref()
             .context("configure exec.model to delegate")?;
         let call: delegation::Delegate = serde_json::from_value(args).map_err(|_| {
-            anyhow::anyhow!("Invalid computer_exec fields. Use task, input, display, app or window_id. Configure the model and effort in config.json.")
+            anyhow::anyhow!("Invalid computer_exec fields. Use task, input, display, app or window_id. Configure model, effort and speed in config.json.")
         })?;
         let mut options = call.options(modes)?;
         self.foreground(&mut options, call.pointer_id.as_deref(), call.background)?;

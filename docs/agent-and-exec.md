@@ -23,7 +23,7 @@
 | 可用工具 | 桌面动作、任务笔记与交接；支持原生工具调用的图像模式还能批注屏幕 | 文件、Shell、桌面、批注、子代理、网页搜索与抓取、MCP 和 Skill |
 | 状态保存 | `sessions/<UUID>.jsonl` 记录操作，`sessions/<UUID>.sqlite` 保存任务笔记 | 主会话在 `agent/sessions/`，子任务在 `agent/children/sessions/`，每个主会话另有持久工作目录 |
 
-两者都用 `--effort` 选择推理强度。模型声明支持 `none` 时，可用 `--effort none` 关闭思考。若主代理已开启持续模式，同时传入 `--persistent=false`。省略强度时依次取同一模型的 `exec.effort` 或 `agent.effort`，再取模型的 `default_effort`，完整规则见[选择模型与推理强度](configuration.md#选择模型与推理强度)。`agent` 与 HTTP 模式的 `exec` 复用同一套模型与工具循环，各自定义工具和上下文，也共用同一套[暂时性故障重试](#暂时性故障重试)策略。
+两者都可以用 `--speed` 选择[推理速度](configuration.md#推理速度)，用 `--effort` 选择推理强度。模型声明支持 `none` 时，可用 `--effort none` 关闭思考。若主代理已开启持续模式，同时传入 `--persistent=false`。省略强度时依次取同一模型的 `exec.effort` 或 `agent.effort`，再取模型的 `default_effort`，完整规则见[选择模型与推理强度](configuration.md#选择模型与推理强度)。`agent` 与 HTTP 模式的 `exec` 复用同一套模型与工具循环，各自定义工具和上下文，也共用同一套[暂时性故障重试](#暂时性故障重试)策略。
 
 ## 委托与交接
 
@@ -55,7 +55,7 @@ if ($result.status -eq "handoff") {
 | `handoff` | 退出码为 0。先检查 `reason`，遇到 `user_stop` 立即停止；其他交接根据 `message` 判断需要处理的事项 |
 | `error` | 失败，退出码非零。部分动作可能已经送达，先检查当前状态，再决定是否重试 |
 
-委托结果还会报告 `model`、`transport`、`actions` 和 `frames`，HTTP 委托另有 `api` 和实际指定的 `effort`。发生上下文压缩时，`compactions` 给出本次委托成功保存的摘要次数。服务返回用量时，`usage` 汇总本次委托的模型用量，包括生成摘要和停止说明的请求；其中 `input_tokens` 已包含缓存命中的 `cached_input_tokens`，无需相加。
+委托结果还会报告 `model`、`transport`、`actions` 和 `frames`，HTTP 委托另有 `api` 和实际指定的 `effort`、`speed`。发生上下文压缩时，`compactions` 给出本次委托成功保存的摘要次数。服务返回用量时，`usage` 汇总本次委托的模型用量，包括生成摘要和停止说明的请求；其中 `input_tokens` 已包含缓存命中的 `cached_input_tokens`，无需相加。
 
 需要任务的操作默认新建独立会话。跨调用操作同一任务时，优先显式传递返回的 UUID。
 

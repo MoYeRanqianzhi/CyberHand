@@ -59,7 +59,12 @@ pub struct Form {
     // silently turn into several levels when another field is edited.
     pub efforts: Vec<String>,
     initial_efforts: Vec<String>,
-    pub custom_effort: Option<String>,
+    pub speeds: Vec<String>,
+    initial_speeds: Vec<String>,
+    // A single in-place editor can be open. The destination is fixed at
+    // creation so switching focus cannot turn a tier into an effort.
+    pub custom_tier: Option<String>,
+    pub editing_speed: bool,
     data: Fields,
     initial: Fields,
 }
@@ -112,7 +117,10 @@ impl Form {
             inherited: String::new(),
             efforts: Vec::new(),
             initial_efforts: Vec::new(),
-            custom_effort: None,
+            speeds: Vec::new(),
+            initial_speeds: Vec::new(),
+            custom_tier: None,
+            editing_speed: false,
             data: Fields::new(),
             initial: Fields::new(),
         }
@@ -140,6 +148,9 @@ impl Form {
         if let Some(m) = model {
             form.efforts.clone_from(&m.efforts);
             form.initial_efforts.clone_from(&m.efforts);
+            form.speeds.clone_from(&m.speeds);
+            form.initial_speeds.clone_from(&m.speeds);
+            data.insert("default_speed", m.default_speed.clone().unwrap_or_default());
             let display = json!(m);
             let raw = catalog.definition(provider, &m.id);
             data.insert("id", m.id.clone());
@@ -187,6 +198,7 @@ impl Form {
         } else {
             let kind = family(&form.inherited);
             data.insert("default_effort", AUTO.into());
+            data.insert("default_speed", AUTO.into());
             data.insert("type", kind.into());
             data.insert("input", modes(kind).0.into());
             data.insert("output", modes(kind).1.into());
@@ -201,6 +213,7 @@ impl Form {
         // provider. An explicit key variable or URL needs fresh consent.
         self.existing = None;
         self.initial_efforts.clone_from(&self.efforts);
+        self.initial_speeds.clone_from(&self.speeds);
         for key in [
             "id",
             "name",
@@ -218,7 +231,8 @@ impl Form {
     pub fn dirty(&self) -> bool {
         self.data != self.initial
             || self.efforts != self.initial_efforts
-            || self.custom_effort.as_ref().is_some_and(|s| !s.is_empty())
+            || self.speeds != self.initial_speeds
+            || self.custom_tier.as_ref().is_some_and(|s| !s.is_empty())
             || self.clear_key
             || !self.secret.is_empty()
     }
@@ -306,36 +320,62 @@ impl Form {
         self.efforts.iter().any(|e| e == level)
     }
 
+    pub fn can_offer_speeds(&self) -> bool {
+        matches!(
+            self.effective_api(),
+            "openai-completions" | "openai-responses" | "anthropic-messages"
+        )
+    }
+
     pub fn toggle_effort(&mut self, level: &str) {
-        if let Some(i) = self.efforts.iter().position(|e| e == level) {
-            self.efforts.remove(i);
-            // An explicit default must remain a member. Do not promote a
-            // different (potentially more expensive) level on removal.
-            if self.get("default_effort") == level {
-                self.set("default_effort", AUTO.into());
+        self.toggle_tier("efforts", level);
+    }
+
+    pub fn toggle_tier(&mut self, key: &str, level: &str) {
+        let (levels, initial, default) = if key == "speeds" {
+            (&mut self.speeds, &self.initial_speeds, "default_speed")
+        } else {
+            (&mut self.efforts, &self.initial_efforts, "default_effort")
+        };
+        if let Some(i) = levels.iter().position(|e| e == level) {
+            levels.remove(i);
+            // Removal can revoke a premium default. Never select another
+            // potentially expensive level on behalf of the user.
+            if self.get(default) == level {
+                self.set(default, AUTO.into());
             }
         } else {
-            // Preserve the order chosen in models.json when re-checking
-            // an existing level. Undoing a stray click should not reorder
-            // the runtime picker or dirty an otherwise untouched file.
-            let at = self.initial_efforts.iter().position(|v| v == level).map_or(
-                self.efforts.len(),
-                |i| {
-                    self.efforts
+            // Re-checking an existing choice restores its original order.
+            // A stray click followed by its inverse is a clean form.
+            let at = initial
+                .iter()
+                .position(|v| v == level)
+                .map_or(levels.len(), |i| {
+                    levels
                         .iter()
-                        .take_while(|v| self.initial_efforts[..i].contains(v))
+                        .take_while(|v| initial[..i].contains(v))
                         .count()
-                },
-            );
-            self.efforts.insert(at, level.into());
+                });
+            levels.insert(at, level.into());
         }
     }
 
     // Adding an existing label is idempotent. The same path handles
     // clicking Add, pressing Enter and saving while this field is open.
-    pub fn add_custom_effort(&mut self, lang: Language) -> Result<()> {
-        if let Some(draft) = &self.custom_effort {
+    pub fn add_custom_tier(&mut self, lang: Language) -> Result<()> {
+        if let Some(draft) = &self.custom_tier {
             let level = draft.trim().to_owned();
+            if self.editing_speed {
+                ensure!(Model::valid_speed(&level), "{}", lang.tr(
+                    "速度名用小写字母开头，可含数字、下划线和连字符。default 用于重置",
+                    "Start with a lowercase letter. Use a-z, 0-9, _ or -. The name default is reserved."
+                ));
+                if !self.speeds.contains(&level) {
+                    self.toggle_tier("speeds", &level);
+                }
+                self.custom_tier = None;
+                return Ok(());
+            }
             ensure!(
                 self.effective_api() != "openai-responses"
                     || !level.eq_ignore_ascii_case("persistent"),
@@ -353,7 +393,7 @@ impl Form {
             if !self.has_effort(&level) {
                 self.toggle_effort(&level);
             }
-            self.custom_effort = None;
+            self.custom_tier = None;
         }
         Ok(())
     }
@@ -401,6 +441,11 @@ impl Form {
                 || (self.existing.is_none() && !self.efforts.is_empty())
             {
                 raw["efforts"] = json!(self.efforts);
+            }
+            if self.speeds != self.initial_speeds
+                || (self.existing.is_none() && !self.speeds.is_empty())
+            {
+                raw["speeds"] = json!(self.speeds);
             }
         }
         let mut cost = raw.get("cost").cloned().unwrap_or(Value::Null);
@@ -485,6 +530,11 @@ impl Form {
         }
         // Preserve the draft while experimenting with protocols, but
         // never leave a hidden, incompatible capability in the saved model.
+        if self.model && !self.can_offer_speeds() {
+            let fields = raw.as_object_mut().unwrap();
+            fields.remove("speeds");
+            fields.remove("default_speed");
+        }
         if self.model && !self.can_offer_persistent() && raw["supports_persistent"] == true {
             raw.as_object_mut().unwrap().remove("supports_persistent");
         }

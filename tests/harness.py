@@ -812,7 +812,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
     settings.write_text("// keep this comment\n" + json.dumps(profile, indent=2))
     (root / "models.json").write_text(json.dumps({"providers": {"local": {
         "base_url": f"http://127.0.0.1:{server.server_port}/v1",
-        "models": [{"id": model, "efforts": ["low", "high"]}
+        "models": [{"id": model, "efforts": ["low", "high"],
+                    **({"speeds": ["standard", "fast", "ultrafast"]} if model == "other" else {})}
                    for model in ("test", "other")]}}}))
     (root / "config.json").write_text('{"agent":{"model":"local/test","shell":false}}')
     title, card = "CyberHand Harness", "CyberHand show"
@@ -1799,12 +1800,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             assert reply["queued_messages"] == index and not reply["preparing"]
         control("send", "invalid", "--attach", str(invalid),
                 "--steer", receipt["request_id"], error="input_rejected")
-        # A current inference owns its original profile. The last two
+        # A current inference owns its original profile. The last three
         # picker edits should reach the very next request along with the
         # queued corrections, without rewriting the saved preference.
         saved_settings = settings.read_bytes()
         assert control("model", "local/other", "--temporary")["profile_pending"]
-        chosen = control("effort", "low", "--temporary")
+        control("effort", "low", "--temporary")
+        assert control("speed")["speeds"] == ["standard", "fast", "ultrafast"]
+        chosen = control("speed", "ultrafast", "--temporary")
+        assert chosen["active_speed"] is None and chosen["speed"] == "ultrafast"
         assert (chosen["active_model"], chosen["active_effort"]) == ("local/test", "high")
         assert chosen["profile_pending"] and chosen["queued_messages"] == len(updates)
         server.expected_profile = ("other", "low")
@@ -1815,6 +1819,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         active = control("status")
         assert positions == sorted(positions) and active["queued_messages"] == 0
         assert (active["active_model"], active["active_effort"]) == ("local/other", "low")
+        assert active["active_speed"] == "ultrafast" and turn.payload["service_tier"] == "ultrafast"
         assert not active["profile_pending"] and settings.read_bytes() == saved_settings
         turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
                   wait_for_reply=True)
@@ -1834,6 +1839,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         control("answer", question["id"], "--choice", "2")
         turn = next_request()
         assert not control("status")["profile_pending"]
+        assert "service_tier" not in turn.payload
         answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
                       if m["role"] == "tool")
         assert answer == {"status": "answered", "choice": 1, "answer": "second"}, answer

@@ -135,6 +135,7 @@ impl Summary {
         let metrics = self.latest.as_ref()?;
         if metrics.model != c.selected
             || metrics.effort.as_deref() != c.effective_effort()
+            || metrics.speed.as_deref() != c.effective_speed()
             || destination != c.destination_id()?
         {
             return None;
@@ -323,6 +324,12 @@ impl App {
                 c.tr("思考强度", "Effort"),
             ),
         ];
+        if let Some(speed) = m.speed.as_deref() {
+            lines.push(crate::reports::line(
+                c.describe_speed(Some(speed)),
+                c.tr("速度", "Speed"),
+            ));
+        }
         let mut add = |zh, en, value: String| {
             lines.push(crate::reports::line(c.tr(zh, en), value));
         };
@@ -517,6 +524,7 @@ impl App {
             .context("missing pin")?;
         let model = origin.model;
         let effort = origin.effort;
+        let speed = origin.speed;
         let loaded = origin.loaded;
         let policy = self.controls.app.idle_compact;
         let ultrahand = origin.ultrahand;
@@ -524,6 +532,7 @@ impl App {
         // temporary model or effort chosen for just this desktop session.
         let saved_model = self.controls.app.model.clone();
         let saved_effort = self.controls.app.efforts.get(&model).cloned();
+        let saved_speed = self.controls.app.speeds.get(&model).cloned();
         let conversation = self.engine.conversation.clone();
         let (cancel, mut rx) = watch::channel(false);
         let consent = rx.clone();
@@ -538,6 +547,7 @@ impl App {
                 let mut config = loaded.for_turn(&home, &model)?;
                 config.agent.model.clone_from(&model);
                 config.agent.effort = effort;
+                config.agent.speed = speed;
                 config.agent.ultrahand = ultrahand;
                 // An out-of-band summary has no user task or hosted clock.
                 config.agent.persistent = false;
@@ -571,7 +581,8 @@ impl App {
                         ensure!(
                             app.idle_compact == policy
                                 && app.model == saved_model
-                                && app.efforts.get(&model) == saved_effort.as_ref(),
+                                && app.efforts.get(&model) == saved_effort.as_ref()
+                                && app.speeds.get(&model) == saved_speed.as_ref(),
                             "idle compaction settings changed"
                         );
                     }

@@ -5,7 +5,7 @@ cyberhand agent --no-shell --output summary.md "Write one Markdown report" "@Mar
 cyberhand agent --no-shell --continue "Which rows need review?"
 ```
 
-Read `status`, `message`, `sources`, `workspace` and `files`. Check `model`, `effort`, `usage` and `retries` for the completed request. `--output` exports one completed file to a new path. Resume with `--session UUID` to reuse the workspace. Reattach media for another inspection.
+Read `status`, `message`, `sources`, `workspace` and `files`. Check `model`, `effort`, `speed`, `usage` and `retries` for the completed request. `--output` exports one completed file to a new path. Resume with `--session UUID` to reuse the workspace. Reattach media for another inspection.
 
 For a fresh HTTP conversation, expect one extra naming request to the same model. It can include the submitted attachments again. Read the optional `title` and separate `title_usage` fields. Use the UUID for resume. A display title can change.
 

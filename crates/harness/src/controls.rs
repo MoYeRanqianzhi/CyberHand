@@ -21,6 +21,7 @@ pub struct AppSettings {
     // Absence inherits the shared setting for this profile. An explicit
     // null requests the model default even if the CLI sets an override.
     pub efforts: BTreeMap<String, Option<String>>,
+    pub speeds: BTreeMap<String, Option<String>>,
     // An omitted override follows the CLI. A temporary choice only
     // changes this in-memory copy, never another profile's effort.
     pub ultrahand: Option<bool>,
@@ -70,6 +71,7 @@ impl Default for AppSettings {
         Self {
             model: None,
             efforts: BTreeMap::new(),
+            speeds: BTreeMap::new(),
             ultrahand: None,
             persistent: None,
             idle_compact: None,
@@ -250,6 +252,7 @@ pub enum Command {
     Models,
     Providers,
     Efforts,
+    Speeds,
     Reload,
     Stop,
     Tasks,
@@ -280,6 +283,7 @@ pub enum Command {
 pub enum TrayGroup {
     Models,
     Efforts,
+    Speeds,
     Conversations,
 }
 
@@ -348,6 +352,7 @@ pub(super) struct LoadedModels {
     models: BTreeMap<String, Arc<Model>>,
     agent_model: String,
     agent_effort: Option<String>,
+    agent_speed: Option<String>,
     ultrahand: bool,
     persistent: bool,
     exec: Exec,
@@ -371,6 +376,7 @@ impl LoadedModels {
     pub(super) fn matches_catalog(&self, config: &Config) -> bool {
         self.agent_model == config.agent.model
             && self.agent_effort == config.agent.effort
+            && self.agent_speed == config.agent.speed
             && self.ultrahand == config.agent.ultrahand
             && self.persistent == config.agent.persistent
             && self.exec == config.exec
@@ -425,12 +431,15 @@ struct Profile {
     // An explicit temporary "default" also overrides a saved level.
     // Comparing the effective strings cannot distinguish these choices.
     temporary: bool,
+    speed: Option<String>,
+    temporary_speed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectionIssue {
     Missing,
     Effort,
+    Speed,
 }
 
 /// The selected profile belongs to the picker. A microphone, a pending
@@ -440,6 +449,7 @@ pub(super) enum SelectionIssue {
 pub(super) struct InputProfile {
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub loaded: Arc<LoadedModels>,
     pub user_voice: Option<crate::user_voice::Destination>,
     pub ultrahand: bool,
@@ -464,6 +474,7 @@ impl InputProfile {
             // change. An accepted summary follows the last request.
             return Some(Self {
                 effort: active.effort.clone(),
+                speed: active.speed.clone(),
                 ..self.clone()
             });
         }
@@ -474,6 +485,7 @@ impl InputProfile {
         Some(Self {
             model: active.model.clone(),
             effort: active.effort.clone(),
+            speed: active.speed.clone(),
             user_voice: crate::user_voice::Destination::for_model(model),
             ..self.clone()
         })
@@ -514,6 +526,7 @@ impl Controls {
         InputProfile {
             model: self.selected.clone(),
             effort: self.level.clone(),
+            speed: profile.and_then(|p| p.speed.clone()),
             loaded: self.loaded.clone(),
             user_voice: self.user_voice_destination(),
             ultrahand: self.ultrahand(),
@@ -566,6 +579,15 @@ impl Controls {
         }
     }
 
+    pub(super) fn differs_from(
+        &self,
+        active: &cyberhand::agent::interaction::ActiveProfile,
+    ) -> bool {
+        active.model != self.selected
+            || active.effort.as_deref() != self.effective_effort()
+            || active.speed.as_deref() != self.effective_speed()
+    }
+
     pub(super) fn request_profile(&self, control: &cyberhand::agent::interaction::Control) {
         if self.valid()
             && let Some(model) = self.loaded.models.get(&self.selected)
@@ -574,6 +596,7 @@ impl Controls {
                 cyberhand::agent::interaction::ActiveProfile {
                     model: self.selected.clone(),
                     effort: self.effective_effort().map(str::to_owned),
+                    speed: self.effective_speed().map(str::to_owned),
                 },
                 model.clone(),
             );
@@ -638,6 +661,10 @@ impl Controls {
                 "主模型不可用，请用 /model 重新选择",
                 "Main model unavailable. Choose one with /model",
             )),
+            SelectionIssue::Speed => Some(self.tr(
+                "速度已失效，请用 /speed 选择或 /speed default 重置",
+                "Unsupported speed. Choose /speed or reset with /speed default",
+            )),
             SelectionIssue::Effort => Some(self.tr(
                 "强度已失效，请用 /effort 选择或 /effort default 重置",
                 "Unsupported level. Choose /effort or reset with /effort default",
@@ -687,6 +714,7 @@ impl Controls {
                 .collect(),
             agent_model: config.agent.model.clone(),
             agent_effort: config.agent.effort.clone(),
+            agent_speed: config.agent.speed.clone(),
             ultrahand: config.agent.ultrahand,
             persistent: config.agent.persistent,
             exec: config.exec.clone(),
@@ -731,6 +759,14 @@ impl Controls {
                         default: m.default_effort.clone(),
                         level,
                         temporary: false,
+                        speed: app.speeds.get(id).cloned().unwrap_or_else(|| {
+                            config
+                                .agent
+                                .speed
+                                .clone()
+                                .filter(|_| id == &config.agent.model)
+                        }),
+                        temporary_speed: false,
                     },
                 )
             })
@@ -773,6 +809,17 @@ impl Controls {
             {
                 profile.level.clone_from(&old.level);
                 profile.temporary = true;
+            }
+            if let Some(old) = self.profiles.get(id)
+                && old.temporary_speed
+                && (id == &self.selected
+                    || old
+                        .speed
+                        .as_ref()
+                        .is_none_or(|s| next.loaded.models[id].speeds.contains(s)))
+            {
+                profile.speed.clone_from(&old.speed);
+                profile.temporary_speed = true;
             }
         }
         if !next.selected.is_empty() {
@@ -946,7 +993,7 @@ impl Controls {
         // A native menu can outlive a reload or a switch from the keyboard.
         let id = match setting {
             Setting::Model(id) => id,
-            Setting::Effort(id, _) if self.selected == *id => id,
+            Setting::Effort(id, _) | Setting::Speed(id, _) if self.selected == *id => id,
             _ => anyhow::bail!("selection changed"),
         };
         let profile = self
@@ -972,15 +1019,34 @@ impl Controls {
         // deployment no longer offers any levels. Never accept a new
         // unsupported level or dispatch with a guessed replacement.
         ensure!(
-            !unsupported || matches!(setting, Setting::Model(_)),
+            !unsupported || !matches!(setting, Setting::Effort(..)),
             "unsupported effort"
         );
+        // Validate only the axis being edited. A removed reasoning level
+        // and a removed speed must be independently repairable in either order.
+        let speeds = &self.loaded.models[id].speeds;
+        let speed = match setting {
+            Setting::Speed(_, value) => {
+                ensure!(
+                    value
+                        .as_ref()
+                        .map_or(!speeds.is_empty() || profile.speed.is_some(), |s| speeds
+                            .contains(s)),
+                    "unsupported speed"
+                );
+                value.clone()
+            }
+            _ => profile.speed.clone(),
+        };
+        let invalid_speed = speed.as_ref().is_some_and(|s| !speeds.contains(s));
         if let Some(home) = save_to {
             self.loaded
                 .check(&Config::read(home).context(ReloadRequired)?, id)?;
             setting.save(home)?;
             if matches!(setting, Setting::Model(_)) {
                 self.app.model = Some(id.clone());
+            } else if matches!(setting, Setting::Speed(..)) {
+                self.app.speeds.insert(id.clone(), speed.clone());
             } else {
                 self.app.efforts.insert(id.clone(), level.clone());
             }
@@ -988,7 +1054,13 @@ impl Controls {
         if matches!(setting, Setting::Effort(..)) {
             profile.temporary = save_to.is_none();
         }
-        self.issue = unsupported.then_some(SelectionIssue::Effort);
+        if matches!(setting, Setting::Speed(..)) {
+            profile.temporary_speed = save_to.is_none();
+        }
+        profile.speed = speed;
+        self.issue = unsupported
+            .then_some(SelectionIssue::Effort)
+            .or(invalid_speed.then_some(SelectionIssue::Speed));
         self.selected.clone_from(id);
         profile.level.clone_from(&level);
         self.level = level;
@@ -1006,6 +1078,21 @@ impl Controls {
         {
             profile.level = level;
             profile.temporary = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_speed(&mut self, id: &str, speed: Option<String>) -> Result<()> {
+        if id == self.selected {
+            return self.select(&Setting::Speed(id.into(), speed), None);
+        }
+        if let Some(profile) = self.profiles.get_mut(id)
+            && speed
+                .as_ref()
+                .is_none_or(|s| self.loaded.models[id].speeds.contains(s))
+        {
+            profile.speed = speed;
+            profile.temporary_speed = true;
         }
         Ok(())
     }
@@ -1040,6 +1127,40 @@ impl Controls {
             return None;
         }
         self.level.as_deref().or_else(|| self.default_effort())
+    }
+
+    pub fn speed_levels(&self) -> &[String] {
+        self.loaded
+            .models
+            .get(&self.selected)
+            .map_or(&[], |m| &m.speeds)
+    }
+
+    pub fn default_speed(&self) -> Option<&str> {
+        self.loaded
+            .models
+            .get(&self.selected)?
+            .default_speed
+            .as_deref()
+    }
+
+    pub fn effective_speed(&self) -> Option<&str> {
+        if self.issue.is_some() {
+            return None;
+        }
+        self.profiles
+            .get(&self.selected)?
+            .speed
+            .as_deref()
+            .or_else(|| self.default_speed())
+    }
+
+    pub fn has_speeds(&self) -> bool {
+        !self.speed_levels().is_empty()
+            || self
+                .profiles
+                .get(&self.selected)
+                .is_some_and(|p| p.speed.is_some())
     }
 
     pub fn default_effort(&self) -> Option<&str> {
@@ -1162,6 +1283,45 @@ impl Controls {
         items
     }
 
+    pub(super) fn describe_speed<'a>(&self, tier: Option<&'a str>) -> &'a str {
+        tier.map_or(self.tr("服务商默认", "Provider default"), |s| {
+            speed_label(s, self.chinese)
+        })
+    }
+
+    pub fn speeds(&self) -> Vec<Item> {
+        let Some(profile) = self
+            .profiles
+            .get(&self.selected)
+            .filter(|_| self.has_speeds())
+        else {
+            return Vec::new();
+        };
+        let mut items = vec![Item::choice(
+            self.tr("默认", "Default").into(),
+            self.describe_speed(self.default_speed()).into(),
+            Command::Apply(Setting::Speed(self.selected.clone(), None), true),
+            profile.speed.is_none(),
+        )];
+        items.extend(self.speed_levels().iter().map(|speed| {
+            let label = self.describe_speed(Some(speed));
+            Item::choice(
+                label.into(),
+                if label == speed {
+                    String::new()
+                } else {
+                    speed.clone()
+                },
+                Command::Apply(
+                    Setting::Speed(self.selected.clone(), Some(speed.clone())),
+                    true,
+                ),
+                profile.speed.as_ref() == Some(speed),
+            )
+        }));
+        items
+    }
+
     pub fn no_effort(&self) -> &str {
         if self.selected.is_empty() {
             self.tr(
@@ -1206,6 +1366,9 @@ impl Controls {
                 Apply(Setting::Ultrahand(!self.ultrahand()), true),
             ),
         ]);
+        if self.has_speeds() {
+            items.push(("speed", self.tr("推理速度", "Inference speed"), Speeds));
+        }
         if self.supports_persistent() {
             items.push((
                 "persistent",
@@ -1529,6 +1692,18 @@ impl Controls {
                 ..Item::default()
             },
         ];
+        if self.has_speeds() {
+            items.push(Item {
+                group: Some(TrayGroup::Speeds),
+                label: format!(
+                    "{}    {}",
+                    self.tr("速度", "Speed"),
+                    self.describe_speed(self.effective_speed())
+                ),
+                children: self.speeds(),
+                ..Item::default()
+            });
+        }
         // Reading a conversation remains useful during a task. Only
         // changing the pin requires waiting for the active run to finish.
         let mut conversations = vec![
@@ -1591,6 +1766,20 @@ impl Controls {
 
 // Only the display name is localized. Keep the case-sensitive ID in the
 // action so slash completion, saved settings and IPC work in either locale.
+pub(super) fn speed_label(id: &str, chinese: bool) -> &str {
+    match (id, chinese) {
+        ("standard", true) => "标准",
+        ("standard", false) => "Standard",
+        ("fast", true) => "快速",
+        ("fast", false) => "Fast",
+        ("ultrafast", true) => "极速",
+        ("ultrafast", false) => "Ultrafast",
+        ("flex", true) => "弹性",
+        ("flex", false) => "Flex",
+        _ => id,
+    }
+}
+
 pub(super) fn effort_label(id: &str, chinese: bool) -> &str {
     match (id, chinese) {
         (EFFORT_NONE, true) => "关闭",
@@ -2206,6 +2395,65 @@ mod tests {
             assert_eq!(c.level(), label);
             c.select(&Setting::Model("lab/a".into()), None)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn speeds_are_per_deployment_and_temporary_choices_do_not_change_effort() -> Result<()> {
+        use crate::palette::Panel;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        fs::write(
+            home.join("models.json"),
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:9/v1","models":[
+            {"id":"a","efforts":["low","high"],"speeds":["standard","fast","ultrafast"],"default_speed":"standard"},
+            {"id":"b"}
+        ]}}}"#,
+        )?;
+        fs::write(
+            home.join("config.json"),
+            r#"{"agent":{"model":"p/a","effort":"high","speed":"fast"}}"#,
+        )?;
+        let path = home.join("app.jsonc");
+        fs::write(&path, "{ // keep\n \"glass_cursor\": false\n}")?;
+        let mut c = Controls::default();
+        c.load(home)?;
+        assert_eq!(c.effective_speed(), Some("fast"));
+        let turbo = Setting::Speed("p/a".into(), Some("ultrafast".into()));
+        for chinese in [false, true] {
+            c.chinese = chinese;
+            assert_eq!(
+                Panel::query(&c, Task::Running, "speed").accept(),
+                Some(Command::Speeds)
+            );
+            assert_eq!(
+                Panel::query(&c, Task::Running, "speed ultr")
+                    .completion()
+                    .as_deref(),
+                Some("/speed ultrafast")
+            );
+            assert_eq!(
+                Panel::query(&c, Task::Running, "speed ultrafast").accept(),
+                Some(Command::Apply(turbo.clone(), true))
+            );
+            assert_eq!(Panel::query(&c, Task::Running, "speed flex").accept(), None);
+        }
+        c.select(&turbo, None)?;
+        assert_eq!(c.effective_speed(), Some("ultrafast"));
+        assert_eq!(c.effective_effort(), Some("high"));
+        assert!(!fs::read_to_string(&path)?.contains("speeds"));
+        c.select(&Setting::Model("p/b".into()), None)?;
+        assert!(!c.commands(Task::Idle).any(|(key, _, _)| key == "speed"));
+        assert!(c.select(&turbo, Some(home)).is_err());
+        assert!(c.effective_speed().is_none());
+        c.select(&Setting::Model("p/a".into()), None)?;
+        assert_eq!(c.effective_speed(), Some("ultrafast"));
+        c.select(&Setting::Speed("p/a".into(), None), Some(home))?;
+        c.load(home)?;
+        assert_eq!(c.app.speeds["p/a"], None);
+        assert_eq!(c.effective_speed(), Some("standard"));
+        assert_eq!(c.effective_effort(), Some("high"));
+        assert!(fs::read_to_string(&path)?.contains("// keep"));
         Ok(())
     }
 

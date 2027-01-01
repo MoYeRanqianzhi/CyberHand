@@ -290,18 +290,28 @@ impl Ui<'_, '_> {
     /// same bounds for every selection, including on a narrow window
     /// where only the first level and a count fit. The whole row opens
     /// the picker, never a series of tiny delete targets.
-    fn efforts(&mut self, b: Rect, f: &Form) {
+    fn tiers(&mut self, b: Rect, f: &Form, key: &'static str) {
+        let speed = key == "speeds";
+        let levels = if speed { &f.speeds } else { &f.efforts };
         let tr = |z, e| self.page.lang.tr(z, e);
-        if f.custom_effort.is_some() {
+        if f.custom_tier.is_some() && f.editing_speed == speed {
             self.field(
                 r(b.x, b.y, b.w - 83., b.h),
-                "custom_effort",
-                tr("自定义等级", "Custom level"),
-                tr("等级名称", "Level ID"),
+                "custom_tier",
+                if speed {
+                    tr("自定义速度", "Custom speed")
+                } else {
+                    tr("自定义等级", "Custom level")
+                },
+                if speed {
+                    tr("速度名称", "Speed ID")
+                } else {
+                    tr("等级名称", "Level ID")
+                },
             );
             for (offset, icon, style, action) in [
-                (76., Icon::Check, Style::Primary, Action::AddEffort),
-                (36., Icon::Close, Style::Plain, Action::CancelEffort),
+                (76., Icon::Check, Style::Primary, Action::AddTier),
+                (36., Icon::Close, Style::Plain, Action::CancelTier),
             ] {
                 self.button(
                     r(b.x + b.w - offset, b.y + 1., 35., 35.),
@@ -315,14 +325,22 @@ impl Ui<'_, '_> {
         }
         self.select(
             b,
-            "efforts",
-            tr("思考强度（多选）", "Effort levels (multi-select)"),
+            key,
+            if speed {
+                tr("推理速度（多选）", "Speed tiers (multi-select)")
+            } else {
+                tr("思考强度（多选）", "Effort levels (multi-select)")
+            },
             "",
         );
-        if f.efforts.is_empty() {
+        if levels.is_empty() {
             self.p.text(
                 r(b.x + 12., b.y, b.w - 42., b.h),
-                tr("选择支持的等级", "Select supported levels"),
+                if speed {
+                    tr("选择支持的速度", "Select supported speeds")
+                } else {
+                    tr("选择支持的等级", "Select supported levels")
+                },
                 13.,
                 Ink::Hint,
             );
@@ -330,9 +348,13 @@ impl Ui<'_, '_> {
         }
         let mut left = b.x + 7.;
         let end = b.x + b.w - 33.;
-        for (i, id) in f.efforts.iter().enumerate() {
-            let label = clean(self.page.lang.effort(id));
-            let remaining = f.efforts.len() - i;
+        for (i, id) in levels.iter().enumerate() {
+            let label = clean(if speed {
+                self.page.lang.speed(id)
+            } else {
+                self.page.lang.effort(id)
+            });
+            let remaining = levels.len() - i;
             let count = format!("+{remaining}");
             let keep = if remaining > 1 {
                 self.p.width(&count, 12.) + 21.
@@ -1119,7 +1141,7 @@ impl Ui<'_, '_> {
         }
         let y = y + if wrap { 42. } else { 0. };
         self.p.rule(r(x, y + 276., w, 1.));
-        self.efforts(r(x, y + 315., half, 37.), f);
+        self.tiers(r(x, y + 315., half, 37.), f, "efforts");
         self.select(
             r(second, y + 315., half, 37.),
             "default_effort",
@@ -1130,6 +1152,23 @@ impl Ui<'_, '_> {
                 s => self.page.lang.effort(s),
             },
         );
+        // HTTP-only tiers share the effort chips and keyboard gestures.
+        // A voice or realtime deployment never reserves a blank row.
+        let y = if f.can_offer_speeds() {
+            self.tiers(r(x, y + 389., half, 37.), f, "speeds");
+            self.select(
+                r(second, y + 389., half, 37.),
+                "default_speed",
+                tr("默认速度", "Default speed"),
+                match f.get("default_speed") {
+                    "" => tr("服务商默认", "Provider default"),
+                    s => self.page.lang.speed(s),
+                },
+            );
+            y + 74.
+        } else {
+            y
+        };
         let third = (w - 32.) / 3.;
         for (i, (key, label)) in [
             ("context_window", tr("上下文窗口", "Context window")),
@@ -1389,12 +1428,14 @@ impl Ui<'_, '_> {
         self.geo.menu_start = Some(self.geo.hits.len());
         self.p.popover(b, 19.);
         let skip = menu.first;
-        let multi = menu.key == "efforts";
+        let multi = matches!(menu.key, "efforts" | "speeds");
         for (i, (val, label)) in menu.items.iter().enumerate().skip(skip).take(rows) {
             let b = r(x + 6., y + 6. + (i - skip) as f32 * pitch, w - 12., pitch);
             let (hot, _) = self.hit(b, Action::Pick(i));
             let checked = self.page.form.as_ref().is_some_and(|f| {
-                if multi {
+                if menu.key == "speeds" {
+                    f.speeds.contains(val)
+                } else if multi {
                     f.has_effort(val)
                 } else {
                     f.get(menu.key) == val

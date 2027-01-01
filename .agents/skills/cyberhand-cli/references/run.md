@@ -76,7 +76,7 @@ On an error, check the affected application before replaying any action. `execut
 Check `typeof tools.computer_exec === "function"` before delegating. This check is offline. The call sends the task, relevant session history and observations to the [configured execution model](configuration.md#select-defaults-in-configjson) and may incur charges.
 
 ```js
-if (!tools.computer_exec) throw new Error("Check exec.model and exec.effort")
+if (!tools.computer_exec) throw new Error("Check exec.model, exec.effort and exec.speed")
 const window_id = args.window
 const report = await tools.computer_exec({task: args.task, window_id})
 if (report.status !== "done") return report
@@ -85,5 +85,5 @@ return {message: report.message, controls: view.data[0].nodes.length}
 ```
 
 - Supply a nonempty `task`. An `app` or `window_id` selects accessibility. Otherwise the worker prefers coordinates when supported. Use `input: "accessibility"` or `input: "coordinate"` to require a mode. Only coordinates accept `display`.
-- Both desktop tools share one foreground pointer and session. Omit `pointer_id` and `background`. The worker uses `exec.model`, `exec.effort` and, for coordinates, `exec.vision`. Scripts cannot override them.
+- Both desktop tools share one foreground pointer and session. Omit `pointer_id` and `background`. The worker uses `exec.model`, `exec.effort`, `exec.speed` and, for coordinates, `exec.vision`. Scripts cannot override them.
 - Check the worker's `status` and `message`. A normal `handoff` returns control to the script. A user stop ends the entire script. One delegation counts as one call, and its confirmed `actions` contribute to the outer `executed` total.

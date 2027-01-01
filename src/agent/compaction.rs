@@ -287,6 +287,7 @@ pub async fn run(
         .effort
         .as_deref()
         .or(model.default_effort.as_deref());
+    let speed = model.resolve_speed(config.agent.speed.as_deref())?;
     ensure!(
         model.input.contains(&Modality::Text)
             && model.output.contains(&Modality::Text)
@@ -317,6 +318,7 @@ pub async fn run(
                 || !matches!(last.role.as_str(), "done" | "handoff")
                 || last.details["run"]["model"].as_str() != Some(profile.as_str())
                 || last.details["run"]["effort"].as_str() != effort
+                || last.details["run"]["speed"].as_str() != speed
                 || last.details["destination_id"] != model.destination_id()
                 || log.compaction.as_ref().is_some_and(|cp| cp.id > last.id)
             {
@@ -329,7 +331,7 @@ pub async fn run(
     if history.records.is_empty() {
         return Ok(false);
     }
-    let client = Client::new(model, effort, model.key(home)?.as_deref())?;
+    let client = Client::new(model, effort, model.key(home)?.as_deref())?.with_speed(speed)?;
     let mut writer = Writer {
         log: &mut log,
         conversation,

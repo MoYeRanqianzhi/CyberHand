@@ -119,13 +119,17 @@ pub fn match_rank(name: &str, needle: &str) -> Option<u8> {
 
 // Localized labels are searchable, but pasted commands must work across
 // languages. Keep "default" as a prefix shortcut for resetting the override.
-fn effort_rank(item: &Item, needle: &str) -> Option<u8> {
+fn tier_rank(item: &Item, needle: &str) -> Option<u8> {
     let label = match_rank(&item.label.to_lowercase(), needle);
     let key = match &item.command {
-        Some(Command::Apply(Setting::Effort(_, Some(id)), _)) if id != &item.label => {
+        Some(Command::Apply(Setting::Effort(_, Some(id)) | Setting::Speed(_, Some(id)), _))
+            if id != &item.label =>
+        {
             match_rank(&id.to_lowercase(), needle)
         }
-        Some(Command::Apply(Setting::Effort(_, None), _)) if "default".starts_with(needle) => {
+        Some(Command::Apply(Setting::Effort(_, None) | Setting::Speed(_, None), _))
+            if "default".starts_with(needle) =>
+        {
             Some(u8::from(needle != "default"))
         }
         _ => None,
@@ -156,6 +160,7 @@ fn folded<'a>(s: &'a str, scratch: &'a mut String) -> &'a str {
 pub(super) enum Catalog {
     Models,
     Efforts,
+    Speeds,
     Settings,
 }
 
@@ -409,6 +414,21 @@ impl Panel {
         Self::choices(title, rows)
     }
 
+    pub fn speeds(c: &Controls) -> Self {
+        let items = c.speeds();
+        let title = if items.is_empty() {
+            c.tr("此模型没有速度选项", "No speed tiers for this model")
+        } else {
+            c.tr(
+                "推理速度    Enter 保存    S 仅本次",
+                "Speed    Enter Save    S This session",
+            )
+        };
+        let mut panel = Self::choices(title, items);
+        panel.catalog = Some(Catalog::Speeds);
+        panel
+    }
+
     pub fn efforts(c: &Controls) -> Self {
         let items = c.efforts();
         let mut panel = Self::choices(
@@ -437,6 +457,7 @@ impl Panel {
         let mut next = match kind {
             Catalog::Models => Self::models(c),
             Catalog::Efforts => Self::efforts(c),
+            Catalog::Speeds => Self::speeds(c),
             Catalog::Settings => {
                 let mut root = c.settings(crate::wayland());
                 if let Some(command) = self.selected_item().and_then(|item| item.command.as_ref())
@@ -655,6 +676,7 @@ impl Panel {
         let mut panel = match name {
             "model" => Self::matching_models(c, arg),
             "effort" => Self::efforts(c),
+            "speed" if c.has_speeds() => Self::speeds(c),
             _ => {
                 let mut panel = Self::commands(c, task, query.trim_end());
                 panel.source = Some(query.into());
@@ -665,14 +687,12 @@ impl Panel {
         // the editor's picker, never as unfiltered standalone menus.
         panel.catalog = None;
         if !arg.is_empty() && !panel.rows.is_empty() {
-            if name == "effort" {
+            if matches!(name, "effort" | "speed") {
                 let lower = arg.to_lowercase();
+                panel.rows.retain(|item| tier_rank(item, &lower).is_some());
                 panel
                     .rows
-                    .retain(|item| effort_rank(item, &lower).is_some());
-                panel
-                    .rows
-                    .sort_by_cached_key(|item| effort_rank(item, &lower));
+                    .sort_by_cached_key(|item| tier_rank(item, &lower));
             }
             // A provider may also have a custom ID such as "Off". Prefer
             // the exact, case-sensitive ID over another row's display name.
@@ -682,7 +702,7 @@ impl Panel {
                 .position(|i| {
                     matches!(
                         &i.command,
-                        Some(Command::Apply(Setting::Effort(_, Some(id)), _)) if id == arg
+                        Some(Command::Apply(Setting::Effort(_, Some(id)) | Setting::Speed(_, Some(id)), _)) if id == arg
                     )
                 })
                 .or_else(|| {
@@ -768,7 +788,10 @@ impl Panel {
         (self.navigated || self.source.is_none())
             && matches!(
                 self.selected_item().and_then(|i| i.command.as_ref()),
-                Some(Command::Apply(Setting::Model(_) | Setting::Effort(..), _))
+                Some(Command::Apply(
+                    Setting::Model(_) | Setting::Effort(..) | Setting::Speed(..),
+                    _
+                ))
             )
     }
 
@@ -865,7 +888,10 @@ impl Panel {
             Command::Rename(_)
                 | Command::Pin(_)
                 | Command::New
-                | Command::Apply(Setting::Model(_) | Setting::Effort(..), _)
+                | Command::Apply(
+                    Setting::Model(_) | Setting::Effort(..) | Setting::Speed(..),
+                    _
+                )
         ) {
             return false;
         }
@@ -1240,13 +1266,19 @@ impl Panel {
         let item = self.rows.get(self.selected)?;
         let text = match item.command.as_ref()? {
             Command::Apply(Setting::Model(id), _) => format!("/model {id}"),
+            Command::Apply(Setting::Speed(_, value), _) => {
+                format!("/speed {}", value.as_deref().unwrap_or("default"))
+            }
             Command::Apply(Setting::Effort(_, value), _) => {
                 format!("/effort {}", value.as_deref().unwrap_or("default"))
             }
             _ => format!(
                 "{}{}",
                 item.label,
-                if matches!(item.command, Some(Command::Models | Command::Efforts)) {
+                if matches!(
+                    item.command,
+                    Some(Command::Models | Command::Efforts | Command::Speeds)
+                ) {
                     " "
                 } else {
                     ""
@@ -1289,11 +1321,13 @@ impl Panel {
             if arg.is_empty() && matches!(name, "ultrahand" | "persistent") {
                 return Some(command);
             }
-            if arg.is_empty() && matches!(name, "model" | "effort") {
+            if arg.is_empty() && matches!(name, "model" | "effort" | "speed") {
                 return Some(if command == Command::Providers {
                     command
                 } else if name == "model" {
                     Command::Models
+                } else if name == "speed" {
+                    Command::Speeds
                 } else {
                     Command::Efforts
                 });

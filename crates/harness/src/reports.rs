@@ -110,18 +110,25 @@ impl App {
         let bound = c.bound_input.as_ref().filter(|p| p.model != c.selected);
         let active = current
             .as_ref()
-            .map(|p| (p.model.as_str(), p.effort.as_deref()))
-            .or_else(|| bound.map(|p| (p.model.as_str(), p.effort.as_deref())));
-        let switching = active
-            .is_some_and(|(model, effort)| model != c.selected || effort != c.effective_effort());
+            .map(|p| (p.model.as_str(), p.effort.as_deref(), p.speed.as_deref()))
+            .or_else(|| bound.map(|p| (p.model.as_str(), p.effort.as_deref(), p.speed.as_deref())));
+        let switching = active.is_some_and(|(model, effort, speed)| {
+            model != c.selected || effort != c.effective_effort() || speed != c.effective_speed()
+        });
         // Leave the wider column for routing identifiers. A new selection
         // is not evidence that the worker has switched providers yet.
-        if switching && let Some((model, effort)) = active {
+        if switching && let Some((model, effort, speed)) = active {
             rows.push(line(clean(model), c.tr("当前模型", "Active model")));
             rows.push(line(
                 clean(c.describe_effort(effort)),
                 c.tr("当前强度", "Active effort"),
             ));
+            if speed.is_some() || c.has_speeds() {
+                rows.push(line(
+                    c.describe_speed(speed),
+                    c.tr("当前速度", "Active speed"),
+                ));
+            }
         }
         rows.push(line(
             clean(c.current()),
@@ -142,6 +149,16 @@ impl App {
                 c.tr("思考强度", "Effort")
             },
         ));
+        if c.has_speeds() {
+            rows.push(line(
+                c.describe_speed(c.effective_speed()),
+                if switching {
+                    c.tr("待切换速度", "Queued speed")
+                } else {
+                    c.tr("推理速度", "Inference speed")
+                },
+            ));
+        }
         for (name, enabled, running) in [
             ("Ultrahand", c.ultrahand(), run.map(|r| r.ultrahand)),
             (

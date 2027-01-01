@@ -31,6 +31,12 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     m.toggle_effort("low");
     m.toggle_effort("high");
     m.set("default_effort", "high".into());
+    m.toggle_tier("speeds", "standard");
+    m.toggle_tier("speeds", "fast");
+    m.set("default_speed", "fast".into());
+    m.editing_speed = true;
+    m.custom_tier = Some("on_demand".into());
+    m.add_custom_tier(EN)?;
     m.set("cost_input", "0.5".into());
     m.set("context_window", "40000".into());
     let (_, next) = c.save("lab", &m, false, &live, EN)?;
@@ -42,8 +48,15 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     assert_eq!(model.name, "中文名称");
     assert_eq!(model.language_api()?, LanguageApi::OpenaiResponses);
     assert!(model.supports_persistent);
+    assert_eq!(model.speeds, ["standard", "fast", "on_demand"]);
+    assert_eq!(model.default_speed.as_deref(), Some("fast"));
     let mut changed = Form::model(&Catalog::open(home)?, "lab", Some(model));
     assert!(changed.enabled("supports_persistent"));
+    changed.toggle_tier("speeds", "fast");
+    assert_eq!(changed.get("default_speed"), "");
+    assert_eq!(changed.get("default_effort"), "high");
+    changed.toggle_tier("speeds", "fast");
+    assert_eq!(changed.speeds, model.speeds);
     changed.toggle("tools", "");
     assert!(!changed.can_offer_persistent());
     let saved = changed.fields(serde_json::json!({"supports_persistent":true}), EN)?;
@@ -103,13 +116,13 @@ fn levels_keep_custom_ids_order_and_explicit_defaults_on_edit_and_copy() -> Resu
     f.toggle_effort("max");
     assert_eq!(f.get("default_effort"), AUTO);
     for draft in ["  ", "invalid\nlevel"] {
-        f.custom_effort = Some(draft.into());
-        assert!(f.add_custom_effort(EN).is_err());
+        f.custom_tier = Some(draft.into());
+        assert!(f.add_custom_tier(EN).is_err());
     }
     for draft in ["  X,1 ", "X，2", "X，2"] {
-        f.custom_effort = Some(draft.into());
-        f.add_custom_effort(EN)?;
-        assert!(f.custom_effort.is_none());
+        f.custom_tier = Some(draft.into());
+        f.add_custom_tier(EN)?;
+        assert!(f.custom_tier.is_none());
     }
     assert_eq!(f.efforts, ["X,1", "low", "X，2"]);
     live.adopt_profiles(c.save("lab", &f, false, &live, EN)?.1.unwrap());
@@ -545,13 +558,13 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         let custom = page.menu.as_ref().unwrap().items.len() - 1;
         reachable(&pick, Action::Pick(custom));
         page.choose(Action::Pick(custom), &pick);
-        assert_eq!(page.field(), Some("custom_effort"));
+        assert_eq!(page.field(), Some("custom_tier"));
         page.edit.fill_text("Other");
         page.typed();
         let edit = paint(&page);
-        reachable(&edit, Action::AddEffort);
-        reachable(&edit, Action::CancelEffort);
-        page.choose(Action::AddEffort, &edit);
+        reachable(&edit, Action::AddTier);
+        reachable(&edit, Action::CancelTier);
+        page.choose(Action::AddTier, &edit);
         page.choose(Action::Select("default_effort"), &geo);
         let menu = page.menu.as_ref().unwrap();
         assert_eq!(menu.items[2].0, "low");
@@ -567,6 +580,26 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         page.choose(Action::Pick(custom), &pick);
         assert_eq!(page.form.as_ref().unwrap().get("default_effort"), "");
         page.choose(Action::Cancel, &pick);
+        reachable(&geo, Action::Select("speeds"));
+        reachable(&geo, Action::Select("default_speed"));
+        page.choose(Action::Select("speeds"), &geo);
+        let fast = page
+            .menu
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|(v, _)| v == "fast")
+            .unwrap();
+        let speed_menu = paint(&page);
+        reachable(&speed_menu, Action::Pick(fast));
+        page.choose(Action::Pick(fast), &speed_menu);
+        assert_eq!(page.form.as_ref().unwrap().speeds, ["fast"]);
+        page.choose(Action::Cancel, &speed_menu);
+        page.choose(Action::Select("default_speed"), &geo);
+        assert_eq!(page.menu.as_ref().unwrap().items.len(), 2);
+        page.choose(Action::Pick(1), &paint(&page));
+        assert_eq!(page.form.as_ref().unwrap().get("default_speed"), "fast");
         page.choose(Action::Advanced, &geo);
         let geo = paint(&page);
         assert!(geo.scroll[1].max > 0.);

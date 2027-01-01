@@ -2021,6 +2021,7 @@ async fn a_queued_editor_checkpoint_waits_for_the_current_tool_boundary() -> Res
             agent::interaction::ActiveProfile {
                 model: "local/main".into(),
                 effort: Some("high".into()),
+                speed: None,
             },
             deployment,
         );
@@ -2052,6 +2053,9 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
     let peer = Peer::new().await?;
     let home = peer.root.path();
     let mut config = cyberhand::config::Config::read(home)?;
+    let main = config.models.get_mut("local/main").unwrap();
+    main.speeds = vec!["fast".into(), "standard".into(), "ultrafast".into()];
+    config.agent.speed = Some("standard".into());
     let mut sibling = config.models["local/main"].clone();
     sibling.id = "sibling".into();
     sibling.context_window = Some(49152);
@@ -2089,12 +2093,21 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
                 ActiveProfile {
                     model: id.into(),
                     effort: Some(effort.into()),
+                    speed: Some(
+                        if id == "local/main" {
+                            "fast"
+                        } else {
+                            "ultrafast"
+                        }
+                        .into(),
+                    ),
                 },
                 std::sync::Arc::new(profiles[id].clone()),
             );
         };
         let first = peer.request().await?;
         assert_eq!(first.body["reasoning_effort"], "low");
+        assert_eq!(first.body["service_tier"], "default");
         choose("local/main", "high");
         assert_eq!(
             control.active_profile().unwrap().effort.as_deref(),
@@ -2109,6 +2122,7 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
         })).await?;
         let second = peer.request().await?;
         assert_eq!(second.body["reasoning_effort"], "high");
+        assert_eq!(second.body["service_tier"], "priority");
         assert!(second.body.to_string().contains("Reasoning effort: high"));
         assert!(second.body.to_string().contains("opaque-original-only"));
         let file = control.prepare_guidance()?;
@@ -2121,6 +2135,7 @@ async fn interactive_selection_changes_at_request_boundaries_and_keeps_tool_resu
         file.submit(message("additional instruction"))?;
         let third = peer.request().await?;
         assert_eq!(third.body["model"], "sibling");
+        assert_eq!(third.body["service_tier"], "ultrafast");
         assert_eq!(third.body["reasoning_effort"], "high");
         assert!(third.body.to_string().contains("Context window: 49152"));
         assert!(third.body.to_string().contains("original intent"));
@@ -2197,6 +2212,7 @@ async fn recorded_input_reaches_its_model_before_a_queued_switch() -> Result<()>
                 ActiveProfile {
                     model: model.into(),
                     effort: Some("high".into()),
+                    speed: None,
                 },
                 std::sync::Arc::new(profiles[model].clone()),
             )

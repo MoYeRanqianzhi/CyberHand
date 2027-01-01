@@ -454,7 +454,7 @@ impl Editor {
         }
         if let Some(menu) = &self.page.menu {
             match k {
-                Key::Character("s" | "S") if ctrl && menu.key == "efforts" => {
+                Key::Character("s" | "S") if ctrl && matches!(menu.key, "efforts" | "speeds") => {
                     self.page.menu = None;
                     return self.choose(Action::Save);
                 }
@@ -518,11 +518,11 @@ impl Editor {
         }
         let field = self.page.field();
         match k {
-            Key::Named(NamedKey::Escape) if field == Some("custom_effort") => {
-                return self.choose(Action::CancelEffort);
+            Key::Named(NamedKey::Escape) if field == Some("custom_tier") => {
+                return self.choose(Action::CancelTier);
             }
-            Key::Named(NamedKey::Enter) if field == Some("custom_effort") => {
-                return self.choose(Action::AddEffort);
+            Key::Named(NamedKey::Enter) if field == Some("custom_tier") => {
+                return self.choose(Action::AddTier);
             }
             Key::Named(NamedKey::Escape)
                 if field == Some("search") && !self.page.filter.is_empty() =>

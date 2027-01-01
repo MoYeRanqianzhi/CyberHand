@@ -144,6 +144,13 @@ impl<'a> Request<'a> {
         })
     }
 
+    /// Apply the caller's exec-specific tier before opening the desktop.
+    /// Delegation and the standalone CLI must validate the same route.
+    pub fn with_speed(mut self, speed: Option<&str>) -> Result<Self> {
+        self.client = self.client.with_speed(speed)?;
+        Ok(self)
+    }
+
     /// A caller can share one pointer's presentation with a worker without
     /// sharing its model, conversation, progress channel or other pointers.
     pub(crate) fn with_activity(mut self, activity: crate::activity::Live) -> Self {
@@ -220,7 +227,7 @@ impl<'a> Request<'a> {
             self.task,
             json!({
                 "model":self.client.model(), "transport":self.route.name(),
-                "api":(!live).then(||self.client.api()), "effort":self.client.effort()
+                "api":(!live).then(||self.client.api()), "effort":self.client.effort(), "speed":self.client.speed()
             }),
         )?;
         out["transport"] = json!(self.route.name());
@@ -229,6 +236,9 @@ impl<'a> Request<'a> {
             out["api"] = json!(self.client.api());
             if let Some(effort) = self.client.effort() {
                 out["effort"] = json!(effort);
+            }
+            if let Some(speed) = self.client.speed() {
+                out["speed"] = json!(speed);
             }
         }
         let frames = Cell::new(0);

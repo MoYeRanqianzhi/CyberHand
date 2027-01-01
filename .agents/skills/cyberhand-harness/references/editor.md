@@ -24,7 +24,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `send --live-screen "Request"` | Share the entire primary screen for one new task. Requires a Qwen Realtime deployment with `live_video` input. Use only when requested. The editor equivalent is `/live Request`. Check `live_screen` in status. Sharing pauses for questions and ends on stop or completion |
 | `result REQUEST_ID` | Use the ID from send. While active the result is null. On completion check `result.status`, `message`, `files` and `sources`. The next accepted request, pin change or exit invalidates the ID |
 | `question`, `answer ID "Reply"` | Inspect a pending question, then deliver the user's answer. Alternatives include `--choice 2` for the second row, `-` for stdin and `--cancel` |
-| `model`, `effort` | List profiles or reasoning levels. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort none` to disable reasoning when supported, or `effort default` to restore the model default |
+| `model`, `effort`, `speed` | List profiles, reasoning levels or service tiers. Append a value to save it, optionally with `--temporary` to skip saving. Use `effort none` to disable reasoning when supported, or `effort default` to restore the model default |
 | `mic [DEVICE_ID]` | List device IDs, select one or use `mic default` to follow the system |
 | `user-voice record` | Open the [user voice recorder](voice.md#user-voice) without starting capture. Check `user_voice_recorder` and `recording` in `status` |
 | `user-voice status`, `user-voice set FILE`, `user-voice on`, `user-voice off`, `user-voice clear` | Inspect, import and enable, enable, disable or remove the local sample. These work offline. Use `set -` for Base64 on stdin |
@@ -45,7 +45,7 @@ Use `cyberhand-harness` or its installed alias `chh` under the same user, deskto
 | `continue`, `retry` | Resume a stopped request |
 | `context`, `usage`, `compact [focus]` | Inspect token usage or request a checkpoint. `outcome` distinguishes completed, interrupted and failed requests. Usage includes only reported counters |
 
-Model, effort, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply until reload or exit. Model and effort selections work during a task. Compare `model` and `effort` with `active_model` and `active_effort`. Check `profile_pending` for changes awaiting a compatible inference or the next task. A busy instance accepts `reload` once and sets `reload_pending` until it can safely refresh. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
+Model, effort, speed, mic, shortcut, appearance, continuous input and voice wake changes save by default. Add `--temporary` to apply until reload or exit. Model, effort and speed selections work during a task. Compare `model`, `effort` and `speed` with `active_model`, `active_effort` and `active_speed`. Check `profile_pending` for changes awaiting a compatible inference or the next task. A busy instance accepts `reload` once and sets `reload_pending` until it can safely refresh. Check the exit code and JSON `status`. For `not_running`, decide whether to start the app. For `busy`, wait for the task or input to finish. Correct `invalid_config` and retry `reload`. Inspect `status` after `shortcut_conflict` or a lost receipt before repeating a change.
 
 If a request fails, inspect its explicit result for a safe reason, recovery hint and optional HTTP status. Resolve credential or configuration issues before continuing. If `result.unconfirmed_attachments` is positive, reattach needed files explicitly. Continuing does not replay ordinary media or documents. Spoken instructions have their own journal records.
 
@@ -63,6 +63,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 | --- | --- |
 | `/unsent` | Restore a correction that could not load or was interrupted during loading. If this chat has no unsent input, select a chat with unsent input and run `/unsent` there. Return to the recording model for a voice take. Recovery copies exist in memory only until exit |
 | `/help`, `/status` | List commands or inspect live activity, queued changes and the pinned chat. Press Enter on the first status row to restore a pending question, including a hidden one |
+| `/speed` | List supported tiers on this model. Use `/speed fast` to select a declared tier or `/speed default` to restore its default. Enter saves and S applies temporarily |
 | `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |
 | `/new` | Create and pin a conversation |
 | `/resume`, `/pin` | Select a conversation or append its full main-session UUID. A failed switch keeps the selection. Press Esc to return to the draft |

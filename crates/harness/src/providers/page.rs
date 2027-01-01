@@ -22,8 +22,8 @@ pub enum Action {
     Field(&'static str),
     Select(&'static str),
     Pick(usize),
-    AddEffort,
-    CancelEffort,
+    AddTier,
+    CancelTier,
     Toggle(&'static str, &'static str),
     ClearKey,
     ClearSearch,
@@ -219,8 +219,8 @@ impl Page {
         if key == "secret" {
             return "•".repeat(f.secret.len());
         }
-        if key == "custom_effort" {
-            return f.custom_effort.clone().unwrap_or_default();
+        if key == "custom_tier" {
+            return f.custom_tier.clone().unwrap_or_default();
         }
         f.get(key).to_string()
     }
@@ -257,8 +257,8 @@ impl Page {
         } else if field != "secret"
             && let Some(f) = &mut self.form
         {
-            if field == "custom_effort" {
-                f.custom_effort = Some(self.edit.value().to_owned());
+            if field == "custom_tier" {
+                f.custom_tier = Some(self.edit.value().to_owned());
             } else {
                 f.set(field, self.edit.value().to_owned());
             }
@@ -367,6 +367,34 @@ impl Page {
                 items.extend(APIS.map(|v| (v.into(), v.into())));
             }
             "type" => items.extend(KINDS.map(|v| (v.into(), v.into()))),
+            "speeds" => {
+                // Suggestions document protocol spelling, not support.
+                // Loading a model never checks any of them by default.
+                let suggested: &[&str] = if f.effective_api() == "anthropic-messages" {
+                    &["standard", "fast"]
+                } else {
+                    &["standard", "fast", "ultrafast", "flex"]
+                };
+                items.extend(
+                    suggested
+                        .iter()
+                        .map(|&v| (v.into(), self.lang.speed(v).into())),
+                );
+                for id in &f.speeds {
+                    if !suggested.contains(&id.as_str()) {
+                        items.push((id.clone(), id.clone()));
+                    }
+                }
+                items.push((String::new(), tr("自定义速度", "Custom speed").into()));
+            }
+            "default_speed" => {
+                items.push((String::new(), tr("服务商默认", "Provider default").into()));
+                items.extend(
+                    f.speeds
+                        .iter()
+                        .map(|s| (s.clone(), self.lang.speed(s).into())),
+                );
+            }
             "efforts" => {
                 // Keep custom choices in this menu until it closes, even
                 // when unchecked, so a second click can undo the change.
@@ -397,7 +425,9 @@ impl Page {
         let index = items
             .iter()
             .position(|(v, _)| {
-                if k == "efforts" {
+                if k == "speeds" {
+                    f.speeds.contains(v)
+                } else if k == "efforts" {
                     f.has_effort(v)
                 } else {
                     v == f.get(k)
@@ -431,18 +461,19 @@ impl Page {
         }
         // A partially typed level must not disappear on Ctrl+S. Resolve
         // it before the normal validation and confirmation path.
-        if matches!(action, Save | AddEffort | CancelEffort)
+        if matches!(action, Save | AddTier | CancelTier)
             && let Some(f) = self.form.as_mut()
-            && let Some(draft) = &f.custom_effort
+            && let Some(draft) = &f.custom_tier
         {
-            if action == CancelEffort || (action == Save && draft.is_empty()) {
-                f.custom_effort = None;
-            } else if let Err(error) = f.add_custom_effort(self.lang) {
+            if action == CancelTier || (action == Save && draft.is_empty()) {
+                f.custom_tier = None;
+            } else if let Err(error) = f.add_custom_tier(self.lang) {
                 self.notice = Some((error.to_string(), true));
-                self.focus(Some(Field("custom_effort")), true);
+                self.focus(Some(Field("custom_tier")), true);
                 return Effect::None;
             }
-            self.focus(Some(Select("efforts")), self.keyboard);
+            let key = if f.editing_speed { "speeds" } else { "efforts" };
+            self.focus(Some(Select(key)), self.keyboard);
         }
         if !approved
             && (matches!(action, Remove | Details)
@@ -497,13 +528,18 @@ impl Page {
                     && let Some(f) = &mut self.form
                     && let Some((value, _)) = menu.items.get(i)
                 {
-                    if menu.key == "efforts" && value.is_empty() {
-                        f.custom_effort = Some(String::new());
-                        self.focus(Some(Field("custom_effort")), true);
+                    if matches!(menu.key, "efforts" | "speeds") && value.is_empty() {
+                        // Preserve a half-entered custom ID when another
+                        // picker opens. Reopening Add returns to its field.
+                        if f.custom_tier.as_ref().is_none_or(String::is_empty) {
+                            f.editing_speed = menu.key == "speeds";
+                            f.custom_tier = Some(String::new());
+                        }
+                        self.focus(Some(Field("custom_tier")), true);
                     } else {
                         let key = menu.key;
-                        if key == "efforts" {
-                            f.toggle_effort(value);
+                        if matches!(key, "efforts" | "speeds") {
+                            f.toggle_tier(key, value);
                             menu.highlight(i);
                             self.menu = Some(menu);
                         } else {

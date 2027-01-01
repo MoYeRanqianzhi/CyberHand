@@ -17,6 +17,7 @@ pub(super) mod document;
 pub enum Setting {
     Model(String),
     Effort(String, Option<String>),
+    Speed(String, Option<String>),
     Ultrahand(bool),
     // A popup may outlive a remote model change. Carry the profile
     // the user actually saw so a stale click cannot affect another one.
@@ -72,7 +73,8 @@ impl PendingReload {
     pub fn remember(&mut self, next: &Setting, saved: bool) {
         self.overrides.retain(|old| match (old, next) {
             (Setting::Shortcut(left, _), Setting::Shortcut(right, _)) => left != right,
-            (Setting::Effort(left, _), Setting::Effort(right, _)) => left != right,
+            (Setting::Effort(left, _), Setting::Effort(right, _))
+            | (Setting::Speed(left, _), Setting::Speed(right, _)) => left != right,
             _ => std::mem::discriminant(old) != std::mem::discriminant(next),
         });
         if !saved {
@@ -490,6 +492,7 @@ impl Setting {
         let (name, value) = match self {
             Self::Model(id) => ("model", serde_json::to_string(id)?),
             Self::Effort(_, level) => ("efforts", serde_json::to_string(level)?),
+            Self::Speed(_, speed) => ("speeds", serde_json::to_string(speed)?),
             Self::Session { previous, id } => {
                 // An external edit while the application was running wins.
                 // Never silently point a draft at a different conversation.
@@ -545,7 +548,7 @@ impl Setting {
             }
         };
         let child = match self {
-            Self::Effort(profile, _) => Some(profile.as_str()),
+            Self::Effort(profile, _) | Self::Speed(profile, _) => Some(profile.as_str()),
             Self::VoiceWake(_) => Some("enabled"),
             _ => None,
         };
@@ -651,7 +654,12 @@ fn edit_object(
     // original indentation of every existing key untouched.
     let nested;
     let value = if let Some(key) = child {
-        ensure!(name == "efforts", "missing service configuration");
+        // Only per-model choices can create an entire map. A switch on
+        // a service must never create a route without a destination.
+        ensure!(
+            matches!(name, "efforts" | "speeds"),
+            "missing service configuration"
+        );
         nested = format!("{{{}: {value}}}", serde_json::to_string(key)?);
         nested.as_str()
     } else {

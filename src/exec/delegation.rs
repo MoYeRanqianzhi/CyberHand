@@ -1,6 +1,6 @@
 //! Shared contract for computer_exec in the agent and standalone scripts.
 //! Hosts own pointer lifetimes and scheduling. Neither may silently pick a
-//! different model, effort or observation policy on behalf of a script.
+//! different model, effort, speed or observation policy on behalf of a script.
 use super::Request;
 use crate::config::{Config, Input};
 use anyhow::{Result, ensure};
@@ -21,7 +21,14 @@ pub(crate) fn inputs(config: &Config) -> Vec<Input> {
             let vision = (input == Input::Coordinate).then_some(config.exec.vision);
             model
                 .route(input, vision)
-                .and_then(|route| cyberhand_model_api::Client::validate_route(model, route, effort))
+                .and_then(|route| {
+                    cyberhand_model_api::Client::validate_route(model, route, effort)?;
+                    cyberhand_model_api::Client::validate_speed(
+                        model,
+                        route,
+                        config.exec.speed.as_deref(),
+                    )
+                })
                 .is_ok()
         })
         .collect()
@@ -83,6 +90,7 @@ impl<'a> Request<'a> {
     ) -> Result<Self> {
         let (model, effort) = config.select(None, None)?;
         let vision = (input == Input::Coordinate).then_some(config.exec.vision);
-        Self::new(model, input, vision, effort, home, task)
+        Self::new(model, input, vision, effort, home, task)?
+            .with_speed(config.exec.speed.as_deref())
     }
 }

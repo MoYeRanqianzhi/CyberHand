@@ -15,7 +15,7 @@ The catalog starts empty. Define the provider and deployments in `models.json`, 
 }
 ```
 
-- `agent` and `exec` each accept `effort`. Command flags override mode settings, which override model defaults. A different profile uses its own levels. The desktop app can save independent choices in `app.json`.
+- `agent` and `exec` each accept `effort` and `speed`. Command flags override mode settings, which override model defaults. A different profile uses its own levels. The desktop app can save independent choices in `app.json`.
 - An ID without a provider prefix refers to an inline `models` entry in `config.json` or `config.jsonc`. A plain `base_url` defaults to text input. Declare `input` explicitly before using images.
 - `agent.max_subagents` limits concurrent workers across all levels of one request. The default is 4, excluding the main agent. Set it to 0 to disable subagents and Harness workflows. Model delegation through `computer_exec` is independent.
 - `agent.file_access` defaults to `full` for local files. Use `workspace` to restrict file tools and deliverables to the session directory. Your journal, direct children's journals and listed skills remain readable. Control Shell separately with `agent.shell` or `--no-shell`. MCP and desktop access are independent.
@@ -51,6 +51,8 @@ Messages requests use `x-api-key`. ElevenLabs speech uses `xi-api-key`. Other mo
 
 List the levels the deployment accepts in `efforts`. Choose one with `default_effort` or set it to `null` to defer to the provider. If omitted, supported OpenAI-compatible profiles can use the Codex catalog default, such as `low` for `gpt-6.3-astra`. Check the resolved value with `cyberhand models`.
 
+Declare only supported HTTP tiers in `speeds`, for example `["standard","fast","ultrafast","flex"]`. Choose a listed `default_speed` or omit it to leave the request unmodified. Use `--speed fast` for one task. Chat and Responses send `service_tier` with `priority` for fast and `default` for standard. Messages uses `speed` and adds the fast beta header when required. Other declared tier names pass through unchanged. Faster tiers can cost more. Do not infer support or prices from the model name.
+
 Include `"none"` in `efforts` only if the deployment supports turning reasoning off. Use `--effort none` for one task or set `"default_effort":"none"` on the model. If the agent uses persistent reasoning, also pass `--persistent=false` for that task. CyberHand translates `none` for each protocol.
 
 Set `type` (default `chat`) and declare supported modalities independently in `input` and `output`. Use `text`, `image`, `audio` or `video` for messages and files. Set `context_window` and `max_tokens` to the deployment limits. The catalog can describe generators. The CLI agent requires text and tools.
@@ -59,7 +61,7 @@ Each model can override its provider's `api`. Use `openai-asr`, `deepseek-asr` o
 
 If the provider publishes a cache lifetime, set `cache_ttl_minutes` on the model for optional Harness idle compaction. This field alone schedules no requests.
 
-For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort for both realtime transports.
+For continuous video set `"supports_skydive":true`, include `video` in `input` and specify `skydive_url` on the model. For realtime JPEG set `jpeg_stream_url`. Set the model's own `api_key_env` for authenticated streams. Omit effort and speed for both realtime transports.
 
 ## Extend `agent` in `config.json`
 

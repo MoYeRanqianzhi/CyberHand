@@ -136,6 +136,13 @@ pub enum Operation {
         #[arg(long, requires = "level")]
         temporary: bool,
     },
+    /// List or set declared inference speeds. Use default to restore the model default.
+    Speed {
+        tier: Option<String>,
+        /// Apply until reload or exit without saving.
+        #[arg(long, requires = "tier")]
+        temporary: bool,
+    },
     /// List input device IDs or select a microphone. Use default to follow the system.
     #[command(visible_alias = "microphone")]
     Mic {
@@ -356,6 +363,7 @@ pub(super) fn public_result(mut report: Value) -> Value {
                     | "sources"
                     | "model"
                     | "effort"
+                    | "speed"
                     | "persistent"
                     | "usage"
             )
@@ -1152,7 +1160,7 @@ impl App {
             "live_audio":live_audio || calling, "duplex":duplex,
             "request_id":self.engine.run.as_ref().map(|run| &run.request_id),
             "retry":retry, "config_valid":c.valid(),
-            "model":(!c.selected.is_empty()).then_some(&c.selected), "effort":c.effective_effort(),
+            "model":(!c.selected.is_empty()).then_some(&c.selected),
             "pinned_session":c.app.pinned_session, "glass_cursor":c.app.glass_cursor,
             "glass_annotations":c.app.glass_annotations,
             "voice_input":voice, "input_mode":if duplex.is_some() {"duplex"}else{mode},
@@ -1165,6 +1173,8 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["effort"] = json!(c.effective_effort());
+        status["speed"] = json!(c.effective_speed());
         status["browser_controller"] = json!(self.engine.browsers.label());
         let active = self
             .engine
@@ -1173,6 +1183,7 @@ impl App {
             .and_then(|r| r.control.active_profile());
         status["active_model"] = json!(active.as_ref().map(|p| &p.model));
         status["active_effort"] = json!(active.as_ref().and_then(|p| p.effort.as_deref()));
+        status["active_speed"] = json!(active.as_ref().and_then(|p| p.speed.as_deref()));
         status["active_ultrahand"] = json!(self.engine.run.as_ref().map(|r| r.ultrahand));
         status["active_persistent"] = json!(self.engine.run.as_ref().map(|r| r.persistent));
         status["profile_pending"] = json!(
@@ -1183,7 +1194,7 @@ impl App {
                             .as_ref()
                             .is_some_and(|p| p.model != c.selected)
                     },
-                    |p| p.model != c.selected || p.effort.as_deref() != c.effective_effort(),
+                    |p| c.differs_from(p),
                 )
         );
         status["reload_pending"] = json!(self.reload_later.is_some());
@@ -1214,6 +1225,10 @@ impl App {
             use crate::controls::SelectionIssue;
             status["selection_error"] = match issue {
                 SelectionIssue::Missing => json!("model_unavailable"),
+                SelectionIssue::Speed => {
+                    status["speeds"] = json!(c.speed_levels());
+                    json!("unsupported_speed")
+                }
                 SelectionIssue::Effort => {
                     status["efforts"] = json!(c.effort_levels());
                     json!("unsupported_effort")
@@ -1597,6 +1612,12 @@ impl App {
                 reply["models"] = json!(self.controls.profile_ids());
                 return reply;
             }
+            Speed { tier: None, .. } => {
+                let mut reply = self.remote_status();
+                reply["speeds"] = json!(self.controls.speed_levels());
+                reply["default_speed"] = json!(self.controls.default_speed());
+                return reply;
+            }
             Effort { level: None, .. } => {
                 let mut reply = self.remote_status();
                 reply["efforts"] = json!(self.controls.effort_levels());
@@ -1766,6 +1787,21 @@ impl App {
                     .is_err()
                 {
                     return error("model_unavailable");
+                }
+            }
+            Speed {
+                tier: Some(tier),
+                temporary,
+            } => {
+                let setting = Setting::Speed(
+                    self.controls.selected.clone(),
+                    (tier != "default").then_some(tier),
+                );
+                if self
+                    .change_profile(Command::Apply(setting, !temporary))
+                    .is_err()
+                {
+                    return error("speed_unavailable");
                 }
             }
             Effort {

@@ -120,6 +120,7 @@ impl Registry {
 pub struct Metrics {
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub context_tokens: u64,
     pub estimated: bool,
     pub usage: cyberhand_model_api::Usage,
@@ -401,6 +402,7 @@ struct Shared {
 pub struct ActiveProfile {
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
 }
 
 #[derive(Default)]
@@ -768,10 +770,11 @@ impl Interaction {
         self.shared.activity.clone()
     }
 
-    pub(super) fn activated(&self, model: &str, effort: Option<&str>) {
+    pub(super) fn activated(&self, model: &str, effort: Option<&str>, speed: Option<&str>) {
         self.shared.selection.lock().unwrap().active = Some(ActiveProfile {
             model: model.into(),
             effort: effort.map(str::to_owned),
+            speed: speed.map(str::to_owned),
         });
         self.shared.activity.notify();
     }
@@ -796,6 +799,7 @@ impl Interaction {
         current: &str,
         model: &str,
         effort: Option<&str>,
+        speed: Option<&str>,
     ) -> bool {
         let mut selection = self.shared.selection.lock().unwrap();
         let Some(candidate) = selection.checking.take() else {
@@ -814,6 +818,7 @@ impl Interaction {
         selection.active = Some(ActiveProfile {
             model: model.into(),
             effort: effort.map(str::to_owned),
+            speed: speed.map(str::to_owned),
         });
         drop(selection);
         self.shared.activity.notify();

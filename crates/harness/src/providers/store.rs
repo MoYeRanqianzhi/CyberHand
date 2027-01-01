@@ -337,9 +337,19 @@ impl Catalog {
                 )
             );
         }
-        for (role, id, effort) in [
-            ("agent.model", &config.agent.model, &config.agent.effort),
-            ("exec.model", &config.exec.model, &config.exec.effort),
+        for (role, id, effort, speed) in [
+            (
+                "agent.model",
+                &config.agent.model,
+                &config.agent.effort,
+                &config.agent.speed,
+            ),
+            (
+                "exec.model",
+                &config.exec.model,
+                &config.exec.effort,
+                &config.exec.speed,
+            ),
         ] {
             if id.is_empty() || !self.config.models.contains_key(id) {
                 continue;
@@ -357,10 +367,32 @@ impl Catalog {
                 !Controls::main_model(old) || Controls::main_model(m),
                 "{role}  {used}"
             );
+            if let Some(tier) = speed {
+                ensure!(
+                    !old.speeds.contains(tier) || m.speeds.contains(tier),
+                    "{role}  {used}"
+                );
+            }
             if let Some(level) = effort {
                 ensure!(
                     !old.efforts.contains(level) || m.efforts.contains(level),
                     "{role}  {used}"
+                );
+            }
+        }
+        // Do not silently replace an explicitly saved speed with the
+        // provider default. Users can reset it before removing support.
+        for (id, speed) in &app.speeds {
+            if let (Some(tier), Some(model), Some(old)) =
+                (speed, config.models.get(id), self.config.models.get(id))
+            {
+                ensure!(
+                    !old.speeds.contains(tier) || model.speeds.contains(tier),
+                    "{}",
+                    lang.tr(
+                        "请先在 /speed 重置已选速度",
+                        "Reset the saved speed in /speed first."
+                    )
                 );
             }
         }
@@ -379,8 +411,8 @@ impl Catalog {
             }
         }
         let hint = lang.tr(
-            "请检查使用中的主模型、强度或语音服务",
-            "Check the selected model, effort and speech services.",
+            "请检查使用中的主模型、强度、速度或语音服务",
+            "Check the selected model, effort, speed and speech services.",
         );
         let saved = Controls::profiles_for(&self.home, config, &app).context(hint)?;
         if live.failed {
@@ -430,6 +462,7 @@ impl Catalog {
                 && self.config.exec == config.exec
                 && self.config.agent.model == config.agent.model
                 && self.config.agent.effort == config.agent.effort
+                && self.config.agent.speed == config.agent.speed
                 && self.config.agent.ultrahand == config.agent.ultrahand
                 && self.config.agent.persistent == config.agent.persistent
                 && inline(&self.config).eq(inline(&config)),

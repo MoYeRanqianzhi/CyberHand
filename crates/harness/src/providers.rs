@@ -22,6 +22,10 @@ impl Language {
         if self.0 { zh } else { en }
     }
 
+    fn speed(self, id: &str) -> &str {
+        crate::controls::speed_label(id, self.0)
+    }
+
     fn effort(self, id: &str) -> &str {
         crate::controls::effort_label(id, self.0)
     }

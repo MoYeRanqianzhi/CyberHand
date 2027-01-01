@@ -2154,7 +2154,9 @@ impl App {
             pending.remember(&setting, save);
         }
         match setting {
-            Setting::Model(_) | Setting::Effort(..) => unreachable!("catalog selection"),
+            Setting::Model(_) | Setting::Effort(..) | Setting::Speed(..) => {
+                unreachable!("catalog selection")
+            }
             Setting::Session { id, .. } => self.controls.app.pinned_session = Some(id),
             Setting::Glass(enabled) => self.controls.app.glass_cursor = enabled,
             Setting::GlassAnnotations(enabled) => self.controls.app.glass_annotations = enabled,
@@ -2307,6 +2309,7 @@ impl App {
                 | ConfirmExit
                 | Models
                 | Efforts
+                | Speeds
                 | Reload
                 | Settings
                 | Shortcuts
@@ -2346,6 +2349,7 @@ impl App {
                     | Apply(
                         Setting::Model(_)
                             | Setting::Effort(..)
+                            | Setting::Speed(..)
                             | Setting::VoiceWake(false)
                             | Setting::AutoRecordNextTurn(false),
                         _
@@ -2617,7 +2621,7 @@ impl App {
                 self.panel(events, panel)?;
             }
             Capture(which, candidate) => self.panel(events, c.shortcut_editor(which, candidate))?,
-            Apply(Setting::Model(_) | Setting::Effort(..), _) | Reload => {
+            Apply(Setting::Model(_) | Setting::Effort(..) | Setting::Speed(..), _) | Reload => {
                 self.select_profile(events, cmd, editing)?;
             }
             Apply(setting, save) => {
@@ -2679,6 +2683,7 @@ impl App {
             Status => self.open_report(events, reports::Report::Status)?,
             Models => self.panel(events, Panel::models(c))?,
             Efforts => self.panel(events, Panel::efforts(c))?,
+            Speeds => self.panel(events, Panel::speeds(c))?,
             Rename(title) => match self.rename_session(&title) {
                 Ok(name) => {
                     let message = format!("{}  {name}", c.tr("已重命名", "Renamed"));
@@ -2976,7 +2981,7 @@ impl App {
         }
         let destination = match &cmd {
             Command::Apply(Setting::Model(id), _) => id != &self.controls.selected,
-            Command::Apply(Setting::Effort(..), _) => false,
+            Command::Apply(Setting::Effort(..) | Setting::Speed(..), _) => false,
             _ => true,
         };
         self.transition_profile(destination, |app| match cmd {
@@ -3030,12 +3035,17 @@ impl App {
             .as_ref()
             .and_then(|r| r.control.active_profile())
         {
-            if current.model != c.selected || current.effort.as_deref() != c.effective_effort() {
+            if c.differs_from(&current) {
                 return Some(format!(
-                    "{} {} {}    {}",
+                    "{} {} {}{}    {}",
                     c.tr("当前", "Active"),
                     controls::clean(&current.model),
                     c.describe_effort(current.effort.as_deref()),
+                    current
+                        .speed
+                        .as_deref()
+                        .map(|s| format!(" {}", c.describe_speed(Some(s))))
+                        .unwrap_or_default(),
                     c.tr("待切换", "Change queued")
                 ));
             }
@@ -3082,6 +3092,7 @@ impl App {
             let result = match setting {
                 Setting::Model(_) => self.change_profile(Command::Apply(setting, false)).is_ok(),
                 Setting::Effort(id, level) => self.controls.restore_level(&id, level).is_ok(),
+                Setting::Speed(id, speed) => self.controls.restore_speed(&id, speed).is_ok(),
                 // The model ID guards the original menu click. The
                 // preference itself is global and already validated.
                 // Keep it even while an unsupported model hides the UI.
@@ -3745,6 +3756,15 @@ impl ApplicationHandler<Event> for App {
             // The desktop panel can already have posted this click
             // before a newer catalog replaced the menu. Reopen the
             // matching picker instead of attempting an unrelated write.
+            Event::Invoke(Command::Apply(Setting::Speed(id, speed), _))
+                if id != self.controls.selected
+                    || !self.controls.has_speeds()
+                    || speed
+                        .as_ref()
+                        .is_some_and(|v| !self.controls.speed_levels().contains(v)) =>
+            {
+                Some(Command::Speeds)
+            }
             Event::Invoke(Command::Apply(Setting::Effort(id, level), _))
                 if id != self.controls.selected
                     || level

@@ -82,6 +82,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | --- | --- | --- |
 | `model` | 空 | 主模型，写作 `服务商/模型 ID`。省略时不会借用 `exec.model` |
 | `effort` | 无 | 主模型的推理强度，只在所用模型正是 `agent.model` 时生效 |
+| `speed` | 无 | `agent.model` 的[推理速度](#推理速度)，与思考强度独立 |
 | `ultrahand` | `false` | 鼓励主代理主动把独立工作交给子代理并行处理。沿用当前思考强度和 `max_subagents` 上限。CLI 用 `--ultrahand` 或 `--ultrahand=false` 单次覆盖 |
 | `persistent` | `false` | 为声明支持的主模型开启[持续模式](agent-and-exec.md#模型工作目录与权限)。CLI 用 `--persistent` 或 `--persistent=false` 单次覆盖 |
 | `shell` | `true` | 是否提供 `shell` 工具。**开启时具有当前系统用户的全部权限。** `--no-shell` 可按次关闭 |
@@ -106,6 +107,7 @@ CLI 与 Harness 共用这份文件。下例省略的字段都取默认值。
 | --- | --- | --- |
 | `model` | 空 | 执行模型，`--model` 优先 |
 | `effort` | 无 | 推理强度，只在所用模型正是 `exec.model` 时生效 |
+| `speed` | 无 | `exec.model` 的[推理速度](#推理速度)，包括从 Agent 和脚本委托的 HTTP 任务 |
 | `vision` | `"continuous"` | 画面发送方式：`continuous`、`single` 或 `on-demand`，`--vision` 优先。见[观察方式与画面传输](agent-and-exec.md#观察方式与画面传输) |
 
 ### cursor
@@ -231,6 +233,8 @@ Harness 另有自己的流光主光标和平滑移动开关，见 [app.json](#ap
 | `input`、`output` | `["text"]` | 分别声明支持的模态：`text`、`image`、`audio`、`video`、`live_audio`、`live_video`。列表不能为空，也不能重复 |
 | `tools` | `chat`、`omni` 为 `true`，其余为 `false` | 是否支持原生工具调用 |
 | `efforts` | `[]` | 部署支持的推理强度。支持关闭思考时加入 `"none"` |
+| `speeds` | `[]` | 当前部署实际支持的[速度档位](#推理速度)，未声明时隐藏选项 |
+| `default_speed` | 无 | 必须在 `speeds` 中。省略或 `null` 时不额外指定速度 |
 | `supports_persistent` | `false` | 仅当部署支持 Responses 持续推理、托管时钟、文字输入输出和工具调用时设为 `true`。请勿将 `persistent` 写进 `efforts` |
 | `default_effort` | 见[选择模型与推理强度](#选择模型与推理强度) | 必须是 `efforts` 中的一项。设为 `null` 表示交给服务决定 |
 | `context_window` | 无 | 上下文窗口，单位 token。未声明时，压缩按 65,536 估算 |
@@ -290,6 +294,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | 字段 | 默认值 | 说明 | 详见 |
 | --- | --- | --- | --- |
 | `model` | 沿用 `agent.model` | Harness 的主模型 | [会话与指令](harness.md#会话与指令) |
+| `speeds` | `{}` | 各模型的速度，如 `{"example/main":"fast"}`。`null` 恢复模型默认值 | [推理速度](#推理速度) |
 | `efforts` | `{}` | 各模型的思考强度，例如 `{"example/main": "high"}`。写 `null` 表示使用模型的默认强度 | [会话与指令](harness.md#会话与指令) |
 | `ultrahand` | 继承 `agent.ultrahand` | 是否鼓励主代理并行协作 | [模型与思考强度](harness.md#模型与思考强度) |
 | `persistent` | 继承 `agent.persistent` | 在支持的主模型上启用持续模式。切换到其他模型时保留偏好 | [模型与思考强度](harness.md#模型与思考强度) |
@@ -333,6 +338,30 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | `TMPDIR` | Linux 和 macOS 截图临时目录的起点，未设置时使用 `/tmp` |
 
 测试脚本另用 `CYBERHAND_TEST_URL`、`CYBERHAND_TEST_KEY` 等变量，见[自动化与实机测试](benchmarks.md#自动化与实机测试)。
+
+## 推理速度
+
+在 `models.json` 的单个模型里声明部署实际支持的档位。下面的示例让服务默认走标准档，只有用户选择时才使用其他档位。
+
+```json
+{
+  "id": "example-model",
+  "api": "openai-responses",
+  "speeds": ["standard", "fast", "ultrafast", "flex"],
+  "default_speed": "standard"
+}
+```
+
+| 协议 | 发给服务的参数 |
+| --- | --- |
+| `openai-completions`、`openai-responses` | `service_tier`。标准档 `standard` 发送 `default`，快速档 `fast` 发送 `priority`，`ultrafast` 和 `flex` 按原名发送 |
+| `anthropic-messages` | `speed`。按部署支持情况选择 `standard` 或 `fast`。使用 `fast` 时附加 `anthropic-beta: fast-mode-2026-02-01` |
+
+兼容网关的其他档位原样发送。档位名以小写字母开头，可含小写字母、数字、下划线和连字符。`default` 保留给重置指令。不同服务和账户支持的档位、价格和限额可能不同，指定的档位只表示请求偏好。用量估算沿用模型的 `cost`，不另算加速溢价。WebSocket 实时语音、Skydive、实时 JPEG 和独立语音服务不使用这项设置。
+
+单次执行可用 `cyberhand agent --speed fast "检查报告"` 或 `cyberhand exec --vision single --speed standard "读取窗口标题"`。未指定时，依次采用同一模型的 `agent.speed` 或 `exec.speed`、模型的 `default_speed`。都没设置就省略速度字段。速度与 `effort`、持续模式和 Ultrahand 独立。新子代理使用相同模型时继承当前速度，换模型后使用对应模型的默认值。
+
+Harness 先看 `app.json` 中对应模型的 `speeds` 条目。没有条目时才继承同一模型的 `agent.speed`。用 `/speed default` 写入 `null` 可跳过 CLI 设置并恢复 `default_speed`。运行中切换的生效时机见[会话与指令](harness.md#会话与指令)。
 
 ## 选择模型与推理强度
 

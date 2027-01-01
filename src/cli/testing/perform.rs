@@ -157,7 +157,13 @@ fn client(options: &Options) -> Result<Client> {
         None
     };
     let (model, effort) = config.select(Some(name), effort)?;
-    Client::new(model, effort, model.key(&options.home)?.as_deref())
+    Client::new(model, effort, model.key(&options.home)?.as_deref())?.with_speed(
+        config
+            .agent
+            .speed
+            .as_deref()
+            .filter(|_| name == config.agent.model),
+    )
 }
 
 struct Generation {
