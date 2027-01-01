@@ -163,7 +163,7 @@ pub(super) fn start(
     // Tool receipts render the outer error. Include the OS detail there
     // to distinguish a missing executable, a policy denial and a job error
     // without echoing a potentially private command line.
-    let mut child = command.spawn().map_err(|e| {
+    let child = command.spawn().map_err(|e| {
         let code = e
             .raw_os_error()
             .map(|n| format!(", OS code {n}"))
@@ -180,28 +180,10 @@ pub(super) fn start(
         )
     })?;
     Ok(async move {
-        // Leave the leader unreaped while its pipes are open. Its process
-        // group number then cannot be reused by an unrelated Unix process.
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        // Keep retained output outside the deadline future. Dropping the
-        // child and its process guard must still happen at the deadline,
-        // even if a descendant never closes either pipe.
         let mut out = Captured::default();
         let mut err = Captured::default();
-        let run = async {
-            tokio::try_join!(out.collect(stdout), err.collect(stderr)).context(
-                "Shell output was interrupted. Check for partial effects before retrying.",
-            )?;
-            let status = child.wait().await.context(
-                "Shell exit status unavailable. Check for partial effects before retrying.",
-            )?;
-            group.finished();
-            Ok::<_, anyhow::Error>(status)
-        };
-        let mut data = match timeout_at(deadline, run).await {
-            Ok(status) => {
-                let status = status?;
+        let mut data = match capture(child, group, deadline, &mut out, &mut err).await? {
+            Some(status) => {
                 let mut data = json!({"status":"done","exit_code":status.code()});
                 if !status.success() {
                     data["status"] = json!("failed");
@@ -209,7 +191,7 @@ pub(super) fn start(
                 }
                 data
             }
-            Err(_) => json!({
+            None => json!({
                 "status":"timeout","timeout_s":seconds,
                 "error":"Shell timed out. Check partial output and effects before using a larger timeout_s."
             }),
@@ -223,6 +205,44 @@ pub(super) fn start(
         data["stderr"] = Value::String(err.text());
         Ok(Output::data(data))
     })
+}
+
+/// Stop the process tree at the original deadline. A timeout is still a
+/// timeout if the OS delivers the last output bytes during cleanup.
+async fn capture(
+    mut child: tokio::process::Child,
+    group: platform::Group,
+    deadline: Instant,
+    out: &mut Captured,
+    err: &mut Captured,
+) -> Result<Option<std::process::ExitStatus>> {
+    // Keep the leader unreaped while its pipes are open so an unrelated
+    // Unix process cannot reuse its process group number.
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let pipes = async { tokio::try_join!(out.collect(stdout), err.collect(stderr)) };
+    tokio::pin!(pipes);
+    let Ok(result) = timeout_at(deadline, &mut pipes).await else {
+        // On Windows Tokio may have a blocking read queued for either pipe
+        // even after the child has written both. Retain those same readers
+        // across termination. Never give the command extra execution time
+        // or wait indefinitely for an inherited handle to close.
+        drop(group);
+        drop(child);
+        let _ = tokio::time::timeout(Duration::from_millis(250), pipes).await;
+        return Ok(None);
+    };
+    result.context("Shell output was interrupted. Check for partial effects before retrying.")?;
+    // A command can close both streams early and keep running. Waiting for
+    // its exit spends only the time remaining from the original budget.
+    let Ok(status) = timeout_at(deadline, child.wait()).await else {
+        drop(group);
+        return Ok(None);
+    };
+    let status = status
+        .context("Shell exit status unavailable. Check for partial effects before retrying.")?;
+    group.finished();
+    Ok(Some(status))
 }
 
 // A build log often starts with the selected target and ends with the
@@ -284,6 +304,47 @@ impl Captured {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_keeps_both_pipes_when_windows_reads_are_still_queued() -> Result<()> {
+        // Tokio schedules Windows pipe reads on its blocking pool. Occupy
+        // the sole reader until the deadline, so even a fast machine sees
+        // the race between a timeout and delivery of already written bytes.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let shell = platform::find(&ShellProgram::Cmd).context("missing cmd")?;
+            // Let the two short writes complete before starting the clock.
+            // This isolates delivery from interpreter startup on busy hosts.
+            let mut child = command(&shell, "echo early&echo warning 1>&2")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let group = platform::Group::attach(&child)?;
+            assert!(child.wait().await?.success());
+            let (release, hold) = std::sync::mpsc::channel();
+            let reader = tokio::task::spawn_blocking(move || {
+                let _ = hold.recv_timeout(Duration::from_secs(5));
+            });
+            let mut out = Captured::default();
+            let mut err = Captured::default();
+            let work = capture(child, group, Instant::now(), &mut out, &mut err);
+            let unblock = async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = release.send(());
+            };
+            let (result, ()) = tokio::join!(work, unblock);
+            reader.await?;
+            assert!(result?.is_none(), "expected a timeout");
+            assert_eq!(out.text().trim(), "early");
+            assert_eq!(err.text().trim(), "warning");
+            Ok(())
+        })
+    }
 
     #[test]
     fn output_keeps_short_unicode_intact_and_long_diagnostics_at_both_ends() {
