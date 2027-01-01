@@ -135,11 +135,16 @@ fn editor_scissor_preserves_visible_rows_attachments_and_live_coverage() -> Resu
         };
         for attached in [false, true] {
             if attached {
-                draft.attach("note.txt".into());
-                draft.attach("frame.png".into());
+                // Local commands reject file drops. Switch from the bare
+                // command to a message so the second pass really exercises
+                // the lifted cards below the editor's usual clipping area.
+                draft.fill_text("Compare ");
+                assert!(draft.attach("note.txt".into()));
+                assert!(draft.attach("frame.png".into()));
             }
             line.layout(&draft, &mut frame);
             if attached {
+                assert_eq!(frame.cards.len(), 2);
                 frame.hovered = Some(frame.cards[0].id);
                 frame.cards[0].lift = 0.42;
             }
