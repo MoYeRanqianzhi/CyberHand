@@ -3498,6 +3498,10 @@ async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
     };
     let peer = Peer::new().await?;
     peer.configure(json!({"model":"local/response"}))?;
+    // Guidance is submitted before the Show reply below. Preserve the
+    // user's order across the initial request, overflow retry and replay,
+    // even though the reply completes the tool that opened the question.
+    let submitted = ["BAUG", "AQID"];
     let home = peer.root.path();
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let (control, ui) = Interaction::new(false, move |event| {
@@ -3540,14 +3544,14 @@ async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
         })?;
         assert!(display.reply.send(Ok(Answer::Voice(vec![1, 2, 3]))).is_ok());
         let original = peer.request().await?;
-        assert_eq!(original.audio(), ["AQID", "BAUG"]);
+        assert_eq!(original.audio(), submitted);
         original.overflow().await?;
         let summary = peer.request().await?;
         assert!(summary.audio().is_empty() && !summary.has("show"));
         assert!(!summary.body.to_string().contains("Name?"));
         summary.say("already listed").await?;
         let retry = peer.request().await?;
-        assert_eq!(retry.audio(), ["AQID", "BAUG"]);
+        assert_eq!(retry.audio(), submitted);
         assert_eq!(retry.body.to_string().matches("Name?").count(), 1);
         retry.handoff("one answer").await
     };
@@ -3562,7 +3566,7 @@ async fn retry_preserves_unseen_speech_and_does_not_ask_twice() -> Result<()> {
         .start(&["--session", session, "follow up"], None)
         .await?;
     let resumed = peer.request().await?;
-    assert_eq!(resumed.audio(), ["AQID", "BAUG"]);
+    assert_eq!(resumed.audio(), submitted);
     resumed.handoff("ok").await?;
     end(proc, true).await?;
     Ok(())
@@ -3595,10 +3599,15 @@ async fn live_prefix_is_bound_to_one_unchanged_journal_and_model_route() -> Resu
         if step == "key" {
             peer.write("auth.json", json!({"local":{"api_key":"loopback-account"}}))?;
         }
-        let mut config = Config::read(home)?;
-        if !matches!(step, "first" | "same" | "key") {
-            config.models.get_mut("local/main").unwrap().base_url = format!("{}/route", peer.url());
+        if step == "route" {
+            // The provider editor persists the address before reloading.
+            // Mutating only the in-memory snapshot would exercise the
+            // stale credential guard instead of a legitimate route change.
+            let mut catalog: Value = serde_json::from_slice(&fs::read(home.join("models.json"))?)?;
+            catalog["providers"]["local"]["base_url"] = json!(format!("{}/route", peer.url()));
+            peer.write("models.json", catalog)?;
         }
+        let config = Config::read(home)?;
         if step == "external" {
             let external = peer
                 .start(
@@ -3639,6 +3648,14 @@ async fn live_prefix_is_bound_to_one_unchanged_journal_and_model_route() -> Resu
         );
         let model = async {
             let request = peer.request().await?;
+            if step == "route" {
+                assert_eq!(request.path, "/v1/route/chat/completions");
+                assert!(
+                    request
+                        .headers
+                        .contains("authorization: bearer loopback-account")
+                );
+            }
             if matches!(step, "same" | "compact") {
                 request.extends(&prefix);
                 assert!(request.body.to_string().contains("volatile-value-"));
