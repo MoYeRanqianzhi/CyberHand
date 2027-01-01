@@ -8,6 +8,7 @@ mod realtime;
 mod request;
 mod retry;
 pub mod speech;
+mod speed;
 mod stream;
 
 use anyhow::{Context, Result, ensure};
@@ -309,6 +310,10 @@ pub struct Client {
     live_audio_output: bool,
     screen_request: Option<realtime::ScreenRequest>,
     effort: Option<String>,
+    // Keep tiers out of the immutable authentication headers. A running
+    // conversation can change speed without changing its destination.
+    speeds: Vec<String>,
+    speed: Option<String>,
     supports_persistent: bool,
     persistent: Option<Arc<persistent::Budget>>,
     max_tokens: Option<u32>,
@@ -432,6 +437,7 @@ impl ResolvedRoute {
             effort.is_none_or(|level| model.efforts.iter().any(|e| e == level)),
             "unsupported model effort"
         );
+        Client::validate_speed(model, route, None)?;
         let session_header = model
             .session_header
             .as_deref()
@@ -529,6 +535,12 @@ impl Client {
             live_audio_output: model.output.contains(&Modality::LiveAudio),
             screen_request: None,
             effort: effort.map(str::to_owned),
+            speeds: if live || api == Api::QwenRealtime {
+                Vec::new()
+            } else {
+                model.speeds.clone()
+            },
+            speed: model.default_speed.clone(),
             supports_persistent: model.supports_persistent && api == Api::OpenaiResponses,
             persistent: None,
             max_tokens: model.max_tokens,
@@ -651,6 +663,7 @@ impl Client {
     /// always the application's own task ID, never an outer agent session.
     pub fn headers(&self, session: &str) -> Result<HeaderMap> {
         let mut headers = self.headers.clone();
+        self.speed_headers(&mut headers);
         if let Some(name) = &self.session_header {
             headers.insert(name, HeaderValue::from_str(session)?);
         }

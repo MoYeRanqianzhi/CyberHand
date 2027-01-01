@@ -57,6 +57,7 @@ impl Route {
 pub struct Exec {
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     pub vision: Vision,
 }
 
@@ -135,6 +136,7 @@ impl TryFrom<String> for ShellProgram {
 pub struct Agent {
     pub model: String,
     pub effort: Option<String>,
+    pub speed: Option<String>,
     /// Encourage parallel work in the main agent. This affects its
     /// instructions only, never model selection, cost settings or limits.
     pub ultrahand: bool,
@@ -163,6 +165,7 @@ impl Default for Agent {
         Self {
             model: String::new(),
             effort: None,
+            speed: None,
             ultrahand: false,
             persistent: false,
             shell: true,
@@ -302,6 +305,17 @@ impl Config {
             cursor,
             stop,
             models: models::catalog(catalog, models)?,
+        })
+    }
+
+    /// Never transfer an exec speed override to another provider selected
+    /// with --model. A shared tier name need not have the same price.
+    pub fn exec_speed<'a>(&'a self, name: Option<&str>, speed: Option<&'a str>) -> Option<&'a str> {
+        speed.or_else(|| {
+            self.exec
+                .speed
+                .as_deref()
+                .filter(|_| name.is_none_or(|id| id == self.exec.model))
         })
     }
 

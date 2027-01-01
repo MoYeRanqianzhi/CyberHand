@@ -7,6 +7,42 @@ use std::fs;
 use tempfile::tempdir;
 
 #[test]
+fn speed_requires_a_declared_http_tier_and_does_not_follow_model_overrides() -> Result<()> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"agent":{"model":"p/a","speed":"standard"},"exec":{"model":"p/b","speed":"fast"}}"#,
+    )?;
+    let catalog = |model| serde_json::json!({"providers":{"p":{"models":[model,{"id":"b","speeds":["fast"]}]}}});
+    let model = serde_json::json!({"id":"a","speeds":["standard","fast","ultrafast","on_demand"],"default_speed":"standard"});
+    let cfg = Config::with_catalog(dir.path(), catalog(model.clone()))?;
+    let a = &cfg.models["p/a"];
+    assert_eq!(cfg.agent.speed.as_deref(), Some("standard"));
+    assert_eq!(cfg.exec_speed(None, None), Some("fast"));
+    assert_eq!(
+        cfg.exec_speed(Some("p/b"), Some("standard")),
+        Some("standard")
+    );
+    assert_eq!(cfg.exec_speed(Some("p/a"), None), None);
+    assert_eq!(a.resolve_speed(None)?, Some("standard"));
+    assert_eq!(a.resolve_speed(Some("ultrafast"))?, Some("ultrafast"));
+    assert!(a.resolve_speed(Some("flex")).is_err());
+    assert_eq!(cfg.models["p/b"].resolve_speed(None)?, None);
+    for (key, value) in [
+        ("speeds", serde_json::json!(["standard", "standard"])),
+        ("speeds", serde_json::json!(["standard", "fast speed"])),
+        ("speeds", serde_json::json!(["standard", "default"])),
+        ("default_speed", serde_json::json!("flex")),
+        ("api", serde_json::json!("qwen-realtime")),
+    ] {
+        let mut bad = model.clone();
+        bad[key] = value;
+        assert!(Config::with_catalog(dir.path(), catalog(bad)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn persistent_capability_is_explicit_and_independent_of_effort() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path();

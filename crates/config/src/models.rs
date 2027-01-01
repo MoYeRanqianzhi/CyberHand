@@ -135,6 +135,12 @@ pub struct Model {
     /// decision to the service, even for models with a known recommendation.
     #[serde(default)]
     pub default_effort: Option<String>,
+    /// Inference service tiers are billed independently of reasoning.
+    /// Never opt a deployment into one based on its name or effort list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed: Option<String>,
     #[serde(default)]
     pub context_window: Option<u64>,
     /// The operator's cache retention estimate for this deployment.
@@ -233,6 +239,26 @@ impl Model {
     /// This does not validate input modalities or grant access to a key.
     pub fn same_destination(&self, other: &Self) -> bool {
         self.destination() == other.destination()
+    }
+
+    /// A provider may charge a premium for a tier. Resolve only explicit
+    /// declarations, before sending input or falling back to another route.
+    pub fn resolve_speed<'a>(&'a self, requested: Option<&'a str>) -> Result<Option<&'a str>> {
+        let Some(speed) = requested.or(self.default_speed.as_deref()) else {
+            return Ok(None);
+        };
+        ensure!(
+            !self.speeds.is_empty(),
+            "unsupported speed for {} (no speeds declared)",
+            self.id
+        );
+        ensure!(
+            self.speeds.iter().any(|s| s == speed),
+            "unsupported speed for {} (available: {})",
+            self.id,
+            self.speeds.join(", ")
+        );
+        Ok(Some(speed))
     }
 
     /// Narrow the protocol once at the boundary so language request and
@@ -358,6 +384,40 @@ fn resolve(provider: &str, mut fields: Fields, legacy: bool) -> Result<Model> {
             "qwen-realtime does not support hosted search or effort"
         );
     }
+    // Keep the allowlist open to gateway-specific service tiers. "default"
+    // is the reset action in the picker. "standard" explicitly requests
+    // standard processing even if the provider's project default is faster.
+    ensure!(
+        model.speeds.is_empty()
+            || matches!(
+                model.api,
+                Api::Language(
+                    LanguageApi::OpenaiCompletions
+                        | LanguageApi::OpenaiResponses
+                        | LanguageApi::AnthropicMessages
+                )
+            ),
+        "speeds require an HTTP language API"
+    );
+    ensure!(
+        unique(&model.speeds)
+            && model.speeds.iter().all(|s| {
+                !s.is_empty()
+                    && s != "default"
+                    && s.starts_with(|c: char| c.is_ascii_lowercase())
+                    && s.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_')
+                    })
+            }),
+        "invalid or duplicate speed (use lowercase tier names, standard for normal speed)"
+    );
+    ensure!(
+        model
+            .default_speed
+            .as_ref()
+            .is_none_or(|s| model.speeds.contains(s)),
+        "default_speed must be listed in speeds"
+    );
     // Recognition and synthesis are opt-in. In particular, inheriting a
     // conversational API must never silently route a microphone upload.
     match (model.kind.as_str(), model.api) {

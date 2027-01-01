@@ -28,6 +28,7 @@ struct Encoder<'a> {
     parts: &'a [Arc<Part>],
     audio_output: bool,
     effort: Option<&'a str>,
+    speed: Option<&'a str>,
     persistent: Option<&'a super::persistent::Budget>,
     search: bool,
     official_deepseek: bool,
@@ -41,6 +42,7 @@ impl Client {
             parts: &self.parts,
             audio_output: self.audio_output,
             effort: self.effort(),
+            speed: self.speed(),
             persistent: self.persistent.as_deref(),
             search: self.search,
             official_deepseek: self.endpoint.host_str() == Some("api.deepseek.com"),
@@ -65,6 +67,9 @@ impl Client {
         let audio_output = self.audio_output;
         let limit = self.max_tokens().unwrap_or(256).min(256);
         let effort = self.title_effort_off.then_some(EFFORT_NONE);
+        // A change of service tier can invalidate the provider's cache.
+        // Keep the same tier as the prefix the naming turn is reusing.
+        let speed = self.speed.clone();
         let instructions = prompt.instructions.to_owned();
         let user = prompt.user.to_owned();
         let history = prompt.history.to_vec();
@@ -87,6 +92,7 @@ impl Client {
                 parts: &parts,
                 audio_output,
                 effort,
+                speed: speed.as_deref(),
                 persistent: None,
                 search: false,
                 official_deepseek: false,
@@ -333,6 +339,9 @@ impl Encoder<'_> {
                     None => {}
                 }
             }
+        }
+        if let Some(speed) = self.speed {
+            super::speed::apply(self.api, speed, &mut body);
         }
         if !title && self.search && !p.tools.is_empty() {
             // Provider-hosted calls are executed during inference. They have
