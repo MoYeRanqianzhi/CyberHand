@@ -460,7 +460,12 @@ impl InputProfile {
         active: &cyberhand::agent::interaction::ActiveProfile,
     ) -> Option<Self> {
         if active.model == self.model {
-            return Some(self.clone());
+            // A same-model effort change is still a real inference
+            // change. An accepted summary follows the last request.
+            return Some(Self {
+                effort: active.effort.clone(),
+                ..self.clone()
+            });
         }
         let model = self.loaded.models.get(&active.model)?;
         if self.live_audio.is_some() || model.supports_input(Modality::LiveAudio) {

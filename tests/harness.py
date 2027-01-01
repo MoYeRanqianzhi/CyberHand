@@ -1741,6 +1741,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         waiting = control("compact", "preserve-final")
         assert waiting["compacting"] and waiting["compaction_state"] == "queued"
         control("compact", "duplicate", error="busy")
+        # A newer selection is for future inferences. If handoff wins,
+        # the queued summary must still use the old request's model and
+        # effort. The peer checks both fields before exposing a request.
+        assert control("model", "local/other", "--temporary")["profile_pending"]
         final.finish("completed-before-summary")
         checkpoint = next_request()
         assert "preserve-final" in checkpoint.text and "completed-before-summary" in checkpoint.text
@@ -1752,6 +1756,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         assert not receipt["visible"] and restored()
         assert json.loads(journal.read_bytes().splitlines()[-1])["text"] == "after-handoff"
         assert server.pending.empty()
+        assert control("status")["model"] == "local/other"
+        assert control("model", "local/test", "--temporary")["effort"] == "high"
         # Submitting a command from a separate process neither consumes a
         # human draft nor treats slash-prefixed text as editor commands.
         control("question", error="no_question")

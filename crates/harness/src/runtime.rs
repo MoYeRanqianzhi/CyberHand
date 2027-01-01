@@ -1216,7 +1216,16 @@ impl App {
                         report["status"] == "done" && report["completed"] == true
                     });
                 let state = run.control.compaction_state();
-                let compact = run.control.pending_compaction();
+                let compact = run.control.pending_compaction().map(|request| {
+                    // Read the active route before retiring the worker.
+                    // Duplex has one fixed route and no HTTP selection.
+                    let origin = if duplex {
+                        Some(run.input.clone())
+                    } else {
+                        run.guidance_input()
+                    };
+                    (request, origin)
+                });
                 let result = result.map(|report| {
                     let stopped = report["reason"] == "user_stop";
                     if admitted {
@@ -1294,14 +1303,22 @@ impl App {
                     }
                 } else if let Some(command) = self.engine.resume_after_stop.take() {
                     return self.execute(events, command);
-                } else if let Some(request) = compact
+                } else if let Some((request, origin)) = compact
                     && matches!(result, Ok(false))
                 {
                     // The final response can beat the next tool boundary.
                     // Complete the accepted request without stealing focus
                     // from another app or overwriting an open picker.
-                    if self
-                        .start_compaction(compaction::Request::Manual(request.focus), None, false)
+                    if origin
+                        .context("missing compaction origin")
+                        .and_then(|profile| {
+                            self.start_compaction_for(
+                                compaction::Request::Manual(request.focus),
+                                None,
+                                false,
+                                profile,
+                            )
+                        })
                         .is_err()
                     {
                         self.context.last = Some(CompactionState::Failed);

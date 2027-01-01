@@ -495,6 +495,19 @@ impl App {
         notify: bool,
     ) -> Result<()> {
         ensure!(self.controls.valid(), "check /model and /effort first");
+        self.start_compaction_for(request, expires, notify, self.controls.chosen_input())
+    }
+
+    // A fresh request uses the picker. A queued request released by
+    // handoff instead inherits the worker that accepted it. Picking
+    // another provider must never redirect a pending summary to it.
+    pub(super) fn start_compaction_for(
+        &mut self,
+        request: compaction::Request,
+        expires: Option<u64>,
+        notify: bool,
+        origin: crate::controls::InputProfile,
+    ) -> Result<()> {
         let proxy = self.engine.proxy.clone().context("missing event loop")?;
         let pin = self
             .controls
@@ -502,11 +515,11 @@ impl App {
             .pinned_session
             .clone()
             .context("missing pin")?;
-        let model = self.controls.selected.clone();
-        let effort = self.controls.level.clone();
-        let loaded = self.controls.loaded.clone();
+        let model = origin.model;
+        let effort = origin.effort;
+        let loaded = origin.loaded;
         let policy = self.controls.app.idle_compact;
-        let ultrahand = self.controls.ultrahand();
+        let ultrahand = origin.ultrahand;
         // Compare saved choices with the saved snapshot, never with a
         // temporary model or effort chosen for just this desktop session.
         let saved_model = self.controls.app.model.clone();
