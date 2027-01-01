@@ -1822,6 +1822,119 @@ async fn ultrahand_only_guides_the_lead_when_delegation_is_available() -> Result
 }
 
 #[tokio::test]
+async fn cli_speed_selection_reaches_each_protocol_and_its_title_request() -> Result<()> {
+    let peer = Peer::listen(false).await?;
+    peer.write("models.json", json!({"providers":{"local":{
+        "base_url":peer.url(),
+        "models":[
+            {"id":"chat","api":"openai-completions","speeds":["standard","fast","flex"],"default_speed":"standard"},
+            {"id":"response","api":"openai-responses","speeds":["fast","ultrafast","burst_v2"],"default_speed":"ultrafast"},
+            {"id":"messages","api":"anthropic-messages","speeds":["standard","fast"]},
+            {"id":"plain","api":"openai-responses"}
+        ]
+    }}}))?;
+    peer.configure(json!({"model":"local/chat","speed":"fast"}))?;
+    for (args, path, speed, wire) in [
+        (
+            vec!["configured"],
+            "/v1/chat/completions",
+            "fast",
+            "priority",
+        ),
+        (
+            vec!["--speed", "flex", "explicit"],
+            "/v1/chat/completions",
+            "flex",
+            "flex",
+        ),
+        (
+            vec!["--model", "local/response", "own default"],
+            "/v1/responses",
+            "ultrafast",
+            "ultrafast",
+        ),
+        (
+            vec!["--model", "local/response", "--speed", "burst_v2", "custom"],
+            "/v1/responses",
+            "burst_v2",
+            "burst_v2",
+        ),
+        (
+            vec!["--model", "local/messages", "--speed", "fast", "fast"],
+            "/v1/messages",
+            "fast",
+            "fast",
+        ),
+        (
+            vec![
+                "--model",
+                "local/messages",
+                "--speed",
+                "standard",
+                "regular",
+            ],
+            "/v1/messages",
+            "standard",
+            "standard",
+        ),
+    ] {
+        let proc = peer.start(&args, None).await?;
+        let check = |request: &Request| {
+            assert_eq!(request.path, path);
+            let messages = path == "/v1/messages";
+            let (field, other) = if messages {
+                ("speed", "service_tier")
+            } else {
+                ("service_tier", "speed")
+            };
+            assert_eq!(request.body[field], wire);
+            assert!(request.body.get(other).is_none());
+            assert_eq!(
+                request
+                    .headers
+                    .contains("anthropic-beta: fast-mode-2026-02-01"),
+                messages && speed == "fast"
+            );
+        };
+        let primary = peer.request().await?;
+        check(&primary);
+        primary.handoff("done").await?;
+        let title = peer.request().await?;
+        assert!(title.naming());
+        check(&title);
+        title.say("Example").await?;
+        let result = end(proc, true).await?;
+        assert_eq!(result["speed"], speed);
+        assert!(result.get("reported_tier").is_none());
+    }
+    // A paid override belongs to exactly one deployment. An unsupported
+    // explicit request must fail locally before opening a model connection.
+    let proc = peer
+        .start(
+            &["--model", "local/plain", "--speed", "fast", "invalid"],
+            None,
+        )
+        .await?;
+    let failure = end(proc, false).await?;
+    assert!(failure.to_string().contains("speed"), "{failure}");
+    let proc = peer
+        .start(&["--model", "local/plain", "plain"], None)
+        .await?;
+    for title in [false, true] {
+        let request = peer.request().await?;
+        assert_eq!(request.naming(), title);
+        assert!(request.body.get("service_tier").is_none() && request.body.get("speed").is_none());
+        if title {
+            request.say("Plain").await?;
+        } else {
+            request.handoff("done").await?;
+        }
+    }
+    assert!(end(proc, true).await?["speed"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
 async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Result<()> {
     let peer = Peer::new().await?;
     peer.configure(json!({"model":"local/response","effort":"high"}))?;
