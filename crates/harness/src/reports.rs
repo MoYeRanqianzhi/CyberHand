@@ -105,6 +105,12 @@ impl App {
             rows.push(line(c.tr("正在共享主屏", "Sharing primary screen"), ""));
         }
         let current = run.and_then(|r| r.control.active_profile());
+        if self.channel_pending(current.as_ref()) {
+            rows.push(line(
+                c.tr("下次任务使用新渠道", "New provider route next task"),
+                "",
+            ));
+        }
         // Until admission, only the input destination is bound. An
         // unset per-input effort can still inherit the model default.
         let bound = c.bound_input.as_ref().filter(|p| p.model != c.selected);

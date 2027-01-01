@@ -537,6 +537,41 @@ impl Controls {
         }
     }
 
+    /// Keep the recorder's media destination, but read the most recent
+    /// inference choices for that deployment. Switching A -> B -> A must
+    /// not resurrect the effort or premium tier in use when capture began.
+    pub(super) fn submission_profile(&self, voice: bool) -> InputProfile {
+        let Some(bound) = self.bound_input.as_ref().filter(|_| voice) else {
+            return self.chosen_input();
+        };
+        let mut input = bound.clone();
+        if let Some(profile) = self.profiles.get(&bound.model)
+            && bound.loaded.models.get(&bound.model) == self.loaded.models.get(&bound.model)
+        {
+            input.effort.clone_from(&profile.level);
+            input.speed.clone_from(&profile.speed);
+            if bound.model == self.selected && bound.live_audio.is_none() {
+                // An already connected live microphone owns its original
+                // instructions. HTTP modes only become fixed on admission.
+                input.ultrahand = self.ultrahand();
+                input.persistent = self.persistent();
+            }
+        }
+        input
+    }
+
+    /// Names can stay identical across a channel edit. Never put the
+    /// address or the credential source in an IPC receipt or menu label.
+    pub(super) fn replaced_channel(&self, origin: &InputProfile, id: &str) -> bool {
+        id == self.selected
+            && origin
+                .loaded
+                .models
+                .get(id)
+                .zip(self.loaded.models.get(id))
+                .is_some_and(|(old, new)| !old.same_destination(new))
+    }
+
     // Comparing a display ID alone could redirect an old voice recording
     // to a replacement deployment after a reload or provider edit.
     pub(super) fn same_recording_destination(&self, previous: &InputProfile) -> bool {

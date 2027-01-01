@@ -1186,8 +1186,11 @@ impl App {
         status["active_speed"] = json!(active.as_ref().and_then(|p| p.speed.as_deref()));
         status["active_ultrahand"] = json!(self.engine.run.as_ref().map(|r| r.ultrahand));
         status["active_persistent"] = json!(self.engine.run.as_ref().map(|r| r.persistent));
+        let channel_pending = self.channel_pending(active.as_ref());
+        status["channel_pending"] = json!(channel_pending);
         status["profile_pending"] = json!(
-            self.modes_pending()
+            channel_pending
+                || self.modes_pending()
                 || active.as_ref().map_or_else(
                     || {
                         c.bound_input

@@ -3029,17 +3029,39 @@ impl App {
         })
     }
 
+    fn channel_pending(
+        &self,
+        active: Option<&cyberhand::agent::interaction::ActiveProfile>,
+    ) -> bool {
+        let origin = self
+            .engine
+            .run
+            .as_ref()
+            .map(|run| &run.input)
+            .or(self.controls.bound_input.as_ref());
+        origin.is_some_and(|p| {
+            self.controls
+                .replaced_channel(p, active.map_or(&p.model, |a| &a.model))
+        })
+    }
+
     fn pending_profile_label(&self) -> Option<String> {
         let c = &self.controls;
         if self.reload_later.is_some() {
             return Some(c.tr("空闲后重载", "Reload when idle").into());
         }
-        if let Some(current) = self
+        let active = self
             .engine
             .run
             .as_ref()
-            .and_then(|r| r.control.active_profile())
-        {
+            .and_then(|r| r.control.active_profile());
+        if self.channel_pending(active.as_ref()) {
+            return Some(
+                c.tr("下次任务使用新渠道", "New provider route next task")
+                    .into(),
+            );
+        }
+        if let Some(current) = active {
             if c.differs_from(&current) {
                 return Some(format!(
                     "{} {} {}{}    {}",

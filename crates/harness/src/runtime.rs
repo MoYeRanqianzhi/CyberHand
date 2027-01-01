@@ -229,7 +229,7 @@ pub struct Run {
     pub id: u64,
     // The picker can change during file admission. Never infer the route
     // that received the request from the selected model at reply time.
-    input: InputProfile,
+    pub(super) input: InputProfile,
     // These switches determine the task deadline and prompt. Unlike the
     // ordinary effort, changing them halfway through one run would reset
     // its budget or silently change instructions for existing children.
@@ -388,12 +388,7 @@ impl Engine {
             // An existing recording was started under a particular media
             // destination. Sending it must never redirect its bytes because
             // a tray or IPC selection happened halfway through the take.
-            let profile = if voice {
-                controls.bound_input.clone()
-            } else {
-                None
-            }
-            .unwrap_or_else(|| controls.chosen_input());
+            let profile = controls.submission_profile(voice);
             let input = profile.clone();
             let model = profile.model;
             let loaded = profile.loaded;
@@ -428,6 +423,12 @@ impl Engine {
                     .send_event(Event::Agent(id, Signal::Interaction(message)))
                     .map_err(|_| anyhow!("desktop event loop closed"))
             });
+            // A selection made during capture predates this worker.
+            // Queue it just like a picker change during inference. The
+            // agent holds the microphone route through its first answer.
+            if voice && model != controls.selected {
+                controls.request_profile(&control);
+            }
             let activity = proxy.clone();
             let titles = proxy.clone();
             let posted = Arc::new(AtomicBool::new(false));
@@ -1356,6 +1357,74 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recording_keeps_its_channel_but_tracks_its_own_latest_settings() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let configure = |port| {
+            let catalog = serde_json::json!({"providers":{"p":{
+                "api":"openai-responses","base_url":format!("http://127.0.0.1:{port}/v1"),
+                "models":[
+                    {"id":"a","input":["text","audio"],"efforts":["low","high"],"speeds":["fast","standard"],"supports_persistent":true},
+                    {"id":"b","input":["text","audio"],"efforts":["max"],"speeds":["ultrafast"]}
+                ]
+            }}});
+            std::fs::write(home.path().join("models.json"), catalog.to_string())
+        };
+        configure(11111)?;
+        std::fs::write(
+            home.path().join("app.json"),
+            r#"{"model":"p/a","efforts":{"p/a":"high"},"speeds":{"p/a":"fast"}}"#,
+        )?;
+        let mut app = App::default();
+        app.controls.load(home.path())?;
+        app.input_mut().set_voice(crate::input::Voice::Native);
+        assert!(app.input_mut().begin_speech());
+        app.input_mut().pause_recording();
+        let select = |id: &str| Command::Apply(Setting::Model(id.into()), false);
+        app.change_profile(select("p/b"))?;
+        app.change_profile(Command::Apply(
+            Setting::Speed("p/b".into(), Some("ultrafast".into())),
+            false,
+        ))?;
+        let original = app.controls.submission_profile(true);
+        assert_eq!(original.model, "p/a");
+        assert_eq!(original.effort.as_deref(), Some("high"));
+        assert_eq!(original.speed.as_deref(), Some("fast"));
+        assert_eq!(app.controls.submission_profile(false).model, "p/b");
+        app.change_profile(select("p/a"))?;
+        app.change_profile(Command::Apply(
+            Setting::Effort("p/a".into(), Some("low".into())),
+            false,
+        ))?;
+        app.change_profile(Command::Apply(
+            Setting::Speed("p/a".into(), Some("standard".into())),
+            false,
+        ))?;
+        app.controls.app.ultrahand = Some(true);
+        app.controls.app.persistent = Some(true);
+        let active = app.controls.submission_profile(true);
+        assert_eq!(active.effort.as_deref(), Some("low"));
+        assert_eq!(active.speed.as_deref(), Some("standard"));
+        assert!(active.ultrahand && active.persistent);
+        assert!(!app.channel_pending(None));
+        configure(22222)?;
+        let next = app
+            .controls
+            .refreshed(home.path(), &cyberhand_config::Config::read(home.path())?)?;
+        app.controls.adopt_profiles(next);
+        assert!(app.channel_pending(None));
+        assert!(
+            app.controls
+                .submission_profile(true)
+                .loaded
+                .for_turn(home.path(), "p/a")
+                .is_err()
+        );
+        let notice = app.pending_profile_label().unwrap();
+        assert!(!notice.contains("127.0.0.1"));
+        Ok(())
+    }
 
     #[test]
     fn queued_text_or_continue_releases_a_retired_live_microphone_route() -> Result<()> {
