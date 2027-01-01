@@ -54,9 +54,32 @@ struct Decoded {
     tile: Option<Vec<u8>>,
 }
 
-/// Use the same bounded, orientation-aware decoder as a dropped picture.
-pub fn picture(path: &Path) -> Option<image::RgbaImage> {
-    inspect(path, Kind::Photo)?.info.picture
+/// Show owns a verified file handle. The name is for local-drive policy
+/// only. Never reopen it, even if another process has since replaced it.
+pub fn picture(
+    path: &Path,
+    file: File,
+) -> anyhow::Result<cyberhand::agent::interaction::ImagePreview> {
+    use anyhow::Context;
+    let load = || {
+        #[cfg(windows)]
+        if !local_drive(path) {
+            return None;
+        }
+        #[cfg(not(windows))]
+        let _ = path;
+        let meta = file.metadata().ok()?;
+        let mut info = Info::default();
+        thumbnail(&meta, &mut info, || Some(file))?;
+        info.picture
+    };
+    let picture =
+        load().context("Image preview failed. Use a supported image or attach it in files.")?;
+    Ok(cyberhand::agent::interaction::ImagePreview {
+        width: picture.width(),
+        height: picture.height(),
+        rgba: picture.into_raw(),
+    })
 }
 
 fn inspect(path: &Path, kind: Kind) -> Option<Decoded> {
@@ -70,13 +93,20 @@ fn inspect(path: &Path, kind: Kind) -> Option<Decoded> {
     }
     let mut result = Decoded::default();
     result.info.bytes = Some(meta.len());
-    if kind == Kind::Photo && meta.len() <= MAX_BYTES {
-        result.tile = thumbnail(path, &meta, &mut result.info);
+    if kind == Kind::Photo {
+        result.tile = thumbnail(&meta, &mut result.info, || File::open(path).ok());
     }
     Some(result)
 }
 
-fn thumbnail(path: &Path, meta: &fs::Metadata, info: &mut Info) -> Option<Vec<u8>> {
+fn thumbnail(
+    meta: &fs::Metadata,
+    info: &mut Info,
+    open: impl FnOnce() -> Option<File>,
+) -> Option<Vec<u8>> {
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -95,11 +125,7 @@ fn thumbnail(path: &Path, meta: &fs::Metadata, info: &mut Info) -> Option<Vec<u8
         }
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)
-        .ok()?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    open()?.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     decode(bytes, info)
 }
 
@@ -292,6 +318,20 @@ mod tests {
     use crate::input::Input;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn show_uses_the_previously_checked_handle_after_a_path_replacement() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("shown.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([37, 55, 111, 255])).save(&path)?;
+        let allowed = File::open(&path)?;
+        fs::rename(&path, temp.path().join("original.png"))?;
+        fs::write(&path, b"unrelated")?;
+        let preview = picture(&path, allowed)?;
+        assert_eq!(&preview.rgba[..4], &[37, 55, 111, 255]);
+        assert!(picture(&path, File::open(&path)?).is_err());
+        Ok(())
+    }
+
     #[cfg(windows)]
     #[test]
     fn offline_images_show_metadata_without_decoding_their_contents() -> anyhow::Result<()> {
@@ -306,7 +346,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("offline.png");
         image::RgbaImage::new(2, 2).save(&path)?;
-        assert!(picture(&path).is_some());
+        assert!(picture(&path, File::open(&path)?).is_ok());
         let wide = path
             .as_os_str()
             .encode_wide()

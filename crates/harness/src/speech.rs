@@ -246,6 +246,7 @@ impl App {
             self.present_with_id(
                 events,
                 Presentation {
+                    preview: None,
                     card: Some(Card {
                         text,
                         ..Default::default()

@@ -948,10 +948,21 @@ pub(super) fn write(root: &Path, access: FileAccess, name: &str, args: &Value) -
 
 /// A handoff can publish files by name without listing unrelated work files.
 pub(super) fn deliverable(root: &Path, access: FileAccess, input: &str) -> Result<PathBuf> {
+    open_deliverable(root, access, input).map(|(path, _)| path)
+}
+
+/// Image previews consume the exact handle that passed the workspace,
+/// hard-link and reparse-point checks. Its display name alone cannot
+/// authorize a second open after a rename or directory replacement.
+pub(super) fn open_deliverable(
+    root: &Path,
+    access: FileAccess,
+    input: &str,
+) -> Result<(PathBuf, fs::File)> {
     let canonical = workspace(root)?;
     let path = resolve(&canonical, access, &[], input, false)?;
-    open_regular(&path, access)?;
-    Ok(reported(root, &canonical, path))
+    let file = open_regular(&path, access)?;
+    Ok((reported(root, &canonical, path), file))
 }
 
 /// Fail early on an unusable caller-selected destination. This check is

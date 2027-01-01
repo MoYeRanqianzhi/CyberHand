@@ -114,6 +114,8 @@ With `agent.max_subagents` set to zero the model can still combine foreground to
 
 ## Attach and answer
 
+For a Show preview, use a local PNG, JPEG, WebP, GIF or BMP up to 24 MiB, 8192 pixels per side and 20 megapixels. File checks and decoding run off the window thread. If the 60-second read times out, retry or present the text first. Use `files` to share a path without decoding the image.
+
 Tab and Shift+Tab cycle and preview attachments when no menu is open. Use Alt+Left or Alt+Right to reorder the selection. Ctrl+C and Ctrl+X copy or cut plain text selections. Page Up and Page Down scroll a result. Press Ctrl+Shift+C repeatedly to copy successive file paths.
 
 Use Up and Down in an empty editor to reuse text from this conversation. Type `@` to pick files or paste with Ctrl+V. Wayland accepts UTF-8 text, PNG and local file URI lists. On Windows, macOS and X11 you can also drop files or press Alt+Shift+X to attach selected files from the foreground file manager. Each attachment occupies one character at the caret. Hover to preview, drag cards to reorder, remove with Delete or undo with Ctrl+Z. Attachments can be sent alone.

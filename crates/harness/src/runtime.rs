@@ -473,6 +473,7 @@ impl Engine {
             let titles = proxy.clone();
             let posted = Arc::new(AtomicBool::new(false));
             let ui = ui
+                .with_image_decoder(crate::thumbnail::picture)
                 .with_chinese_activity(controls.chinese)
                 .with_title_listener(move |session, title| {
                     let _ = titles.send_event(Event::TitleSaved(session, title));

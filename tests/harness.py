@@ -819,9 +819,21 @@ def cancel_slow_input(path, desk, send, control, gesture, settled):
     try:
         for with_mouse in (False, True):
             with path.open("r+b") as file:
+                # A cancelled reader can briefly hold its newly released
+                # file while closing it. Retry that race, but don't require
+                # lease support from the filesystem used by the test host.
+                def acquire():
+                    try:
+                        fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                    except BlockingIOError:
+                        return False
+                    return True
+
                 try:
-                    fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+                    until(acquire, "previous reader did not release the attachment", timeout=3)
                 except OSError as exc:
+                    if isinstance(exc, TimeoutError):
+                        raise
                     log(file_lease_unavailable=exc.errno)
                     return
                 try:
@@ -2216,6 +2228,45 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         catalog["providers"]["local"]["models"][0]["input"] = ["text", "image"]
         (root / "models.json").write_text(json.dumps(catalog))
         control("reload")
+        # The displayed pixels, archived snapshot and later quotation
+        # must agree even if the source changes while the app is open.
+        control("new")
+        control("send", "open a local picture")
+        shown = root / "shown.png"
+        shown.write_bytes(b"not an image")
+        next_request().call("show", image=str(shown))
+        retry = next_request()
+        assert "Image preview failed" in retry.text and not control("status")["show_count"]
+        color = (27, 180, 84)
+        Image.new("RGB", (420, 280), color).save(shown)
+        retry.call("show", image=str(shown), title="Original", files=[str(left)])
+        received = next_request()
+        assert "delivered" in received.text
+        stack(1, 1)
+        received.finish("shown")
+        settled()
+        control("dismiss")
+        Image.new("RGB", (20, 20), (213, 23, 68)).save(shown)
+        entry, = control("messages")["messages"]
+        snapshot = control("messages", entry["id"])["message"]
+        assert snapshot["image"] and snapshot["files"] == 1
+        control("messages", entry["id"], "--open")
+        until(lambda: focused(card), "archived picture did not open")
+        click_card(394, 23)
+        until(lambda: control("status")["attachments"] == 1 and focused(), "picture not quoted")
+        gesture("press", "enter")
+        quote = next_request()
+        assert "image_preview_attached" in quote.text
+        parts = [part for m in quote.payload["messages"] if isinstance(m.get("content"), list)
+                 for part in m["content"] if part["type"] == "image_url"]
+        assert len(parts) == 1, len(parts)
+        data = base64.b64decode(parts[0]["image_url"]["url"].split(",")[1], validate=True)
+        with Image.open(io.BytesIO(data)) as preview:
+            assert preview.width <= 352 and preview.height <= 208
+            assert preview.convert("RGB").getpixel((10, 10)) == color
+        quote.finish("quoted")
+        settled()
+        log(show_image="invalid file retry, displayed, replaced, reopened and quoted original pixels")
         control("new")
         picker = "CyberHand snip"
 

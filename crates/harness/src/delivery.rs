@@ -11,7 +11,6 @@ use crate::{
     },
     render::{Canvas, Frame, Graphics},
     show::{ROW_STEP, SUBMIT_X, WIDTH},
-    thumbnail,
     tooltip::Popup,
 };
 use anyhow::{Context, Result, anyhow};
@@ -1937,6 +1936,7 @@ impl App {
     ) -> Result<()> {
         let Presentation {
             mut card,
+            preview,
             speech,
             wait_for_reply,
             reply,
@@ -2009,13 +2009,17 @@ impl App {
                 self.delivery = None;
             }
         }
+        // The request worker already decoded the exact authorized file.
+        // Moving these bounded pixels onto the GPU must not consult the
+        // filesystem, even when a cloud mount has stopped responding.
         let photo = card
             .image
-            .as_deref()
-            .map(|path| {
-                thumbnail::picture(path)
+            .as_ref()
+            .map(|_| {
+                preview
+                    .and_then(|p| image::RgbaImage::from_raw(p.width, p.height, p.rgba))
                     .map(Arc::new)
-                    .context("Image preview failed. Use a supported image or attach it in files.")
+                    .context("Image preview unavailable. Retry or attach it in files.")
             })
             .transpose();
         match photo.and_then(|photo| {
@@ -2326,6 +2330,7 @@ mod tests {
                 events,
                 Presentation {
                     card: Some(card),
+                    preview: None,
                     speech: None,
                     wait_for_reply: true,
                     reply: reply.into(),
@@ -2777,6 +2782,7 @@ mod tests {
                     events,
                     Presentation {
                         card: paired.then(|| report(0, 0)),
+                        preview: None,
                         speech: Some("Result".into()),
                         wait_for_reply: false,
                         reply: reply.into(),

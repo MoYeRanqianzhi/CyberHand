@@ -1858,6 +1858,89 @@ async fn responses_effort_on_every_round_and_no_cross_profile_override() -> Resu
 
 #[tokio::test]
 #[ignore = "requires a desktop session for the passive stop listener"]
+async fn slow_show_keeps_one_read_through_workflows_and_discards_late_pixels() -> Result<()> {
+    use cyberhand::agent::interaction::{Answer, Event, ImagePreview, Interaction};
+    use std::io::Read;
+    let peer = Peer::new().await?;
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (control, ui) = Interaction::new(false, move |event| {
+        match event {
+            Event::Ready { accept, .. } => accept.send(Ok(())).unwrap(),
+            other => tx.send(other).unwrap(),
+        }
+        Ok(())
+    });
+    // A host decoder is a synchronous boundary. Park it only after a
+    // real file was opened, without relying on disk latency or a sleep.
+    let (reads, mut progress) = tokio::sync::mpsc::unbounded_channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(hold);
+    let ui = ui.with_image_decoder(move |_, mut file| {
+        let mut rgba = vec![0; 4];
+        file.read_exact(&mut rgba)?;
+        reads.send("reading")?;
+        hold.lock().unwrap().recv_timeout(Duration::from_secs(12))?;
+        reads.send("decoded")?;
+        Ok(ImagePreview {
+            width: 1,
+            height: 1,
+            rgba,
+        })
+    });
+    let run = peer.harness_request(ui)?;
+    let model = async {
+        let first = peer.request().await?;
+        fs::create_dir_all(first.workspace())?;
+        fs::write(first.workspace().join("pixel"), [10, 20, 30, 255])?;
+        let code = r#"
+            const worker = workflow(async w => {
+                const one = await w.agent({task:"first"})
+                return await w.agent({task:one.message})
+            })
+            const result = await tools.show({image:"pixel"})
+            await worker.wait()
+            return result.status
+        "#;
+        first.calls(&[("run", json!({"code":code}))]).await?;
+        let child = peer.request().await?;
+        assert_eq!(progress.recv().await, Some("reading"));
+        child.handoff("second").await?;
+        // Starting a sibling interrupts the script's foreground poll.
+        // It must not reopen the image or prevent the child launch.
+        let sibling = peer.request().await?;
+        assert!(!sibling.is_main());
+        sibling.handoff("ok").await?;
+        release.send(())?;
+        assert_eq!(progress.recv().await, Some("decoded"));
+        let Some(Event::Present(shown)) = events.recv().await else {
+            anyhow::bail!("missing image")
+        };
+        assert_eq!(shown.preview.unwrap().rgba, [10, 20, 30, 255]);
+        assert!(shown.reply.send(Ok(Answer::Delivered)).is_ok());
+        let more = peer.request().await?;
+        assert_eq!(more.last()?["result"], "delivered");
+        more.calls(&[("show", json!({"image":"pixel","wait_for_reply":true}))])
+            .await?;
+        assert_eq!(progress.recv().await, Some("reading"));
+        control.force_stop();
+        Ok::<_, anyhow::Error>(())
+    };
+    let (receipt, ()) = timeout(Duration::from_secs(10), async {
+        tokio::try_join!(run, model)
+    })
+    .await??;
+    // The second reader can finish only after the host has returned.
+    assert_eq!(receipt["forced"], true);
+    release.send(())?;
+    assert_eq!(progress.recv().await, Some("decoded"));
+    while let Some(event) = events.recv().await {
+        assert!(matches!(event, Event::Stopped));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a desktop session for the passive stop listener"]
 async fn force_stop_cancels_inference_including_an_in_flight_stop_report() -> Result<()> {
     use cyberhand::{
         agent::{

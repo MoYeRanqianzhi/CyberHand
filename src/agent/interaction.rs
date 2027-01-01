@@ -200,10 +200,23 @@ impl From<oneshot::Sender<Result<Answer>>> for PresentationReply {
     }
 }
 
+/// An optional, already decoded Show image. The desktop host supplies
+/// its own bounded decoder, so CLI-only builds need no UI image library.
+/// These pixels are never an input field on the model's card.
+pub struct ImagePreview {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+type ImageDecoder =
+    Arc<dyn Fn(&std::path::Path, std::fs::File) -> Result<ImagePreview> + Send + Sync>;
+
 /// A one-shot reply is also the delivery acknowledgement for a notification.
 /// A question may be answered by voice regardless of how it was presented.
 pub struct Presentation {
     pub card: Option<Card>,
+    pub preview: Option<ImagePreview>,
     pub speech: Option<String>,
     pub wait_for_reply: bool,
     pub reply: PresentationReply,
@@ -437,10 +450,22 @@ struct Question {
     // Sibling launch/stop calls can drop that future while the same
     // question is still being answered.
     _foreground: super::desktop::Handover,
-    _activity: crate::activity::QuestionStatus,
+    activity: crate::activity::QuestionStatus,
     cutoff: Arc<AtomicU64>,
     ids: Vec<String>,
     options: Vec<String>,
+}
+
+// Script control events can interrupt a poll before the UI even sees
+// the card. Keep one read, deadline and handover across such yields.
+// The desktop queue belongs to the local host, not the Send UI bridge.
+pub(super) type Preparing = futures_util::future::LocalBoxFuture<'static, Result<Prepared>>;
+
+pub(super) struct Prepared {
+    card: Option<Card>,
+    preview: Option<ImagePreview>,
+    speech: Option<String>,
+    question: Option<Question>,
 }
 
 // Cancellation drops the tool future immediately. Keep both receivers
@@ -729,6 +754,7 @@ pub struct Interaction {
     shared: Arc<Shared>,
     pub(super) title_runtime: Option<tokio::runtime::Handle>,
     presentation: Option<PendingPresentation>,
+    image_decoder: Option<ImageDecoder>,
     pub(super) conversation: Option<Conversation>,
     pub(super) user_voice: Option<voice::UserVoice>,
     pub(super) speech: bool,
@@ -765,6 +791,7 @@ impl Interaction {
                 shared,
                 title_runtime: None,
                 presentation: None,
+                image_decoder: None,
                 conversation: None,
                 user_voice: None,
                 speech,
@@ -837,6 +864,17 @@ impl Interaction {
         drop(selection);
         self.shared.activity.notify();
         true
+    }
+
+    /// Decode a validated local image before posting a presentation.
+    /// The callback runs on a bounded reader thread, never on the desktop
+    /// event loop. Hosts without a preview surface receive the path only.
+    pub fn with_image_decoder(
+        mut self,
+        decode: impl Fn(&std::path::Path, std::fs::File) -> Result<ImagePreview> + Send + Sync + 'static,
+    ) -> Self {
+        self.image_decoder = Some(Arc::new(decode));
+        self
     }
 
     /// Applications with a resident reactor can keep an independent
@@ -1148,21 +1186,73 @@ impl Card {
         Ok(())
     }
 
-    fn check(&mut self, root: &std::path::Path, access: FileAccess) -> Result<()> {
-        self.validate_contents()?;
+    // Only the reader thread touches the validated handles. A cancellation
+    // that arrives during an open also suppresses any later decode.
+    fn load_files(
+        &mut self,
+        root: &std::path::Path,
+        access: FileAccess,
+        decoder: Option<ImageDecoder>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<ImagePreview>> {
+        let mut preview = None;
         let count = self.files.len();
         for (index, path) in self.files.iter_mut().chain(&mut self.image).enumerate() {
-            *path = files::deliverable(root, access, path.to_str().context("invalid file path")?)
-                .map_err(|e| {
-                let field = if index == count {
-                    "image".into()
-                } else {
-                    format!("files[{index}]")
-                };
-                anyhow::anyhow!("Invalid show {field}. {}", super::tools::problem(&e))
-            })?;
+            ensure!(!cancelled(), "Presentation cancelled.");
+            let (name, file) =
+                files::open_deliverable(root, access, path.to_str().context("invalid file path")?)
+                    .map_err(|e| {
+                        let field = if index == count {
+                            "image".into()
+                        } else {
+                            format!("files[{index}]")
+                        };
+                        anyhow::anyhow!("Invalid show {field}. {}", super::tools::problem(&e))
+                    })?;
+            if index == count
+                && let Some(decode) = &decoder
+            {
+                ensure!(!cancelled(), "Presentation cancelled.");
+                preview = Some(decode(&name, file)?);
+            }
+            *path = name;
         }
-        Ok(())
+        Ok(preview)
+    }
+
+    async fn prepare(
+        mut self,
+        root: &std::path::Path,
+        access: FileAccess,
+        decoder: Option<ImageDecoder>,
+    ) -> Result<(Self, Option<ImagePreview>)> {
+        self.validate_contents()?;
+        if self.files.is_empty() && self.image.is_none() {
+            return Ok((self, None));
+        }
+        // File opens themselves may wait for hydration. Do not block
+        // the single-threaded agent runtime or make its shutdown join
+        // a stalled read. A cancelled worker keeps its slot until it
+        // actually returns, so repeated retries cannot grow unbounded.
+        static READERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let root = root.to_owned();
+        let read = async move {
+            let permit = READERS.acquire().await?;
+            let (tx, rx) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("show-files".into())
+                .spawn(move || {
+                    let _permit = permit;
+                    let result = self
+                        .load_files(&root, access, decoder, || tx.is_closed())
+                        .map(|preview| (self, preview));
+                    let _ = tx.send(result);
+                })?;
+            rx.await.context("Show file reader closed.")?
+        };
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .context("Show file read timed out. Retry or omit the file.")?
     }
 }
 
@@ -1216,6 +1306,8 @@ impl Host {
     /// Closing the receiver rejects late answers. Read a delivered one
     /// without waiting for the microphone or resuming model inference.
     pub(super) fn interrupted_presentation(&mut self) -> Result<()> {
+        // A cancelled reader has no window to dismiss or answer to log.
+        self.preparing_presentation = None;
         if let Some(mut pending) = self
             .interaction
             .as_mut()
@@ -1409,10 +1501,10 @@ impl Host {
             && self.interaction.as_ref().is_some_and(|ui| ui.speech)
     }
 
-    async fn post_presentation(&mut self, calls: &[ToolCall]) -> Result<()> {
+    fn prepare_presentation(&self, calls: &[ToolCall]) -> Result<Preparing> {
         let ui = self
             .interaction
-            .as_mut()
+            .as_ref()
             .context("interactive tools unavailable")?;
         let mut card = None;
         let mut speech = None;
@@ -1420,11 +1512,10 @@ impl Host {
         for call in calls {
             match call.name.as_str() {
                 "show" => {
-                    let mut display: Card = super::tools::decode(
+                    let display: Card = super::tools::decode(
                         call,
                         "Invalid show fields. Use strings for title, text and image, arrays for files, options and table, and a boolean for wait_for_reply.",
                     )?;
-                    display.check(&self.env.root, self.env.config.agent.file_access)?;
                     wait |= display.wait_for_reply;
                     card = Some(display);
                 }
@@ -1443,13 +1534,60 @@ impl Host {
                 _ => bail!("Speech is unavailable. Use show to display the message."),
             }
         }
-        let options = card.as_ref().map(|c| c.options.clone()).unwrap_or_default();
-        // A question explicitly hands interaction to the user. Ordinary
-        // notifications and model inference leave the agent pointer up.
-        let question = if wait {
-            let activity = self.naming.live.yielding_desktop();
-            let foreground = self.env.desktop_queue.hand_to_user().await;
-            ensure!(!self.env.user_stopped(), "user_stop");
+        let env = self.env.clone();
+        let live = self.naming.live.clone();
+        let decoder = ui.image_decoder.clone();
+        let ids = calls.iter().map(|call| call.id.clone()).collect();
+        Ok(Box::pin(async move {
+            let (card, preview) = match card {
+                Some(card) => {
+                    let (ready, preview) = card
+                        .prepare(&env.root, env.config.agent.file_access, decoder)
+                        .await?;
+                    (Some(ready), preview)
+                }
+                None => (None, None),
+            };
+            // Leave the desktop available while reading. Only an actual
+            // question takes the writer slot, once it is ready for display.
+            let question = if wait {
+                let activity = live.yielding_desktop();
+                let foreground = env.desktop_queue.hand_to_user().await;
+                Some(Question {
+                    _foreground: foreground,
+                    activity,
+                    cutoff: Arc::default(),
+                    ids,
+                    options: card.as_ref().map(|c| c.options.clone()).unwrap_or_default(),
+                })
+            } else {
+                None
+            };
+            Ok(Prepared {
+                card,
+                preview,
+                speech,
+                question,
+            })
+        }))
+    }
+
+    async fn post_presentation(&mut self, calls: &[ToolCall]) -> Result<()> {
+        if self.preparing_presentation.is_none() {
+            self.preparing_presentation = Some(self.prepare_presentation(calls)?);
+        }
+        let result = self.preparing_presentation.as_mut().unwrap().await;
+        self.preparing_presentation = None;
+        let Prepared {
+            card,
+            preview,
+            speech,
+            question,
+        } = result?;
+        ensure!(!self.env.user_stopped(), "user_stop");
+        let ui = self.interaction.as_mut().expect("interactive presentation");
+        let wait = question.is_some();
+        if let Some(question) = &question {
             self.env.computer.release_pointer()?;
             // Handing the desktop back also discards the uncommitted
             // screen buffer. A reply starts with a fresh observation.
@@ -1459,17 +1597,8 @@ impl Host {
             if let Some(observation) = &self.live_observation {
                 observation.clear();
             }
-            activity.visible();
-            Some(Question {
-                _foreground: foreground,
-                _activity: activity,
-                cutoff: Arc::default(),
-                ids: calls.iter().map(|call| call.id.clone()).collect(),
-                options,
-            })
-        } else {
-            None
-        };
+            question.activity.visible();
+        }
         let (sender, rx) = oneshot::channel();
         let reply = PresentationReply {
             sender,
@@ -1482,6 +1611,7 @@ impl Host {
         let (history, receipts) = mpsc::channel(3);
         if let Err(error) = (ui.post)(Event::Present(Box::new(Presentation {
             card,
+            preview,
             speech,
             wait_for_reply: wait,
             reply,
