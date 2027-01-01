@@ -27,89 +27,118 @@ pub(super) use outbox::Outbox;
 
 pub const CONTINUE: &str = "Continue the stopped task. Verify any partial effects before resuming.";
 
-// The same short explanation belongs in the notice and the explicit IPC
-// result. Never copy endpoint bodies, command output, error chains or URLs
-// into a desktop surface. Only typed transport facts influence the advice.
-fn failure_report(c: &Controls, error: &anyhow::Error) -> serde_json::Value {
-    use cyberhand::model_api::{
-        ContextOverflow, OutputLimit, Transient, request_diagnostic, request_http_status,
-    };
-    let status = request_http_status(error);
-    let (reason, detail) = match status {
-        Some(401 | 403) => (
-            "model_access",
-            c.tr(
+// The ordinary result may include model-authored text, paths and even a
+// field called "reason". Only our own typed errors can populate status.
+// Store both under one request so admission and pin changes retire them
+// together, even when a later file fails before admission.
+pub(super) struct TurnResult {
+    pub request_id: String,
+    pub report: serde_json::Value,
+    pub failure: Option<RequestFailure>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Cause {
+    ModelAccess,
+    ModelNotFound,
+    ModelRateLimit,
+    ContextLimit,
+    OutputLimit,
+    ModelUnavailable,
+    ModelRejected,
+    RequestFailed,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct RequestFailure {
+    reason: Cause,
+    pub http_status: Option<u16>,
+    pub unconfirmed_attachments: Option<usize>,
+}
+
+impl RequestFailure {
+    fn classify(error: &anyhow::Error) -> Self {
+        use cyberhand::model_api::{
+            ContextOverflow, OutputLimit, Transient, request_diagnostic, request_http_status,
+        };
+        let http_status = request_http_status(error);
+        let reason = match http_status {
+            Some(401 | 403) => Cause::ModelAccess,
+            Some(404) => Cause::ModelNotFound,
+            Some(429) => Cause::ModelRateLimit,
+            _ if error.is::<ContextOverflow>() => Cause::ContextLimit,
+            _ if error.is::<OutputLimit>() => Cause::OutputLimit,
+            _ if error.is::<Transient>() => Cause::ModelUnavailable,
+            _ if request_diagnostic(error).is_some() => Cause::ModelRejected,
+            _ => Cause::RequestFailed,
+        };
+        Self {
+            reason,
+            http_status,
+            unconfirmed_attachments: error
+                .downcast_ref::<agent::UnconfirmedAttachments>()
+                .map(|a| a.0),
+        }
+    }
+
+    // A later change of language can refresh a visible panel without
+    // retaining the original error chain or ever parsing a server message.
+    pub fn advice(self, c: &Controls) -> &'static str {
+        match self.reason {
+            Cause::ModelAccess => c.tr(
                 "请检查模型密钥及访问权限，或用 /model 切换",
                 "Check the model key and access, or switch with /model",
             ),
-        ),
-        Some(404) => (
-            "model_not_found",
-            c.tr(
+            Cause::ModelNotFound => c.tr(
                 "请检查模型名称和接口地址，或用 /model 切换",
                 "Check the model ID and endpoint, or switch with /model",
             ),
-        ),
-        Some(429) => (
-            "model_rate_limit",
-            c.tr(
+            Cause::ModelRateLimit => c.tr(
                 "请检查额度或稍后使用 /retry 继续",
                 "Check quota or continue later with /retry",
             ),
-        ),
-        _ if error.is::<ContextOverflow>() => (
-            "context_limit",
-            c.tr(
+            Cause::ContextLimit => c.tr(
                 "上下文过长，可用 /compact 压缩后继续",
                 "Context limit reached. Try /compact before continuing",
             ),
-        ),
-        _ if error.is::<OutputLimit>() => (
-            "output_limit",
-            c.tr(
+            Cause::OutputLimit => c.tr(
                 "模型输出已达上限，可用 /retry 继续",
                 "Output limit reached. Continue with /retry",
             ),
-        ),
-        _ if error.is::<Transient>() => (
-            "model_unavailable",
-            c.tr(
+            Cause::ModelUnavailable => c.tr(
                 "模型连接中断或服务繁忙，稍后用 /retry 继续",
                 "Model connection interrupted or busy. Try /retry later",
             ),
-        ),
-        _ if request_diagnostic(error).is_some() => (
-            "model_rejected",
-            c.tr(
+            Cause::ModelRejected => c.tr(
                 "模型拒绝请求，请检查协议、输入和模型设置",
                 "Model rejected request. Check protocol, inputs and model settings",
             ),
-        ),
-        _ => (
-            "request_failed",
-            c.tr(
+            Cause::RequestFailed => c.tr(
                 "请求未完成，请检查模型、配置和输入",
                 "Request failed. Check model, settings and input",
             ),
-        ),
-    };
-    let mut message = status.map_or_else(
-        || detail.to_owned(),
-        |code| format!("HTTP {code}   {detail}"),
-    );
-    let media = error.downcast_ref::<agent::UnconfirmedAttachments>();
-    if media.is_some() {
-        message.push_str(c.tr("   请按需重新添加附件", "   Reattach files if needed"));
+        }
     }
-    let mut result =
-        serde_json::json!({"status":"error","completed":false,"reason":reason,"message":message});
-    if let Some(media) = media {
-        result["unconfirmed_attachments"] = media.0.into();
+
+    fn report(self, c: &Controls) -> serde_json::Value {
+        let detail = self.advice(c);
+        let mut message = self.http_status.map_or_else(
+            || detail.to_owned(),
+            |code| format!("HTTP {code}   {detail}"),
+        );
+        if self.unconfirmed_attachments.is_some() {
+            message.push_str(c.tr("   请按需重新添加附件", "   Reattach files if needed"));
+        }
+        let mut result = serde_json::json!({"status":"error","completed":false,"reason":self.reason,"message":message});
+        if let Some(count) = self.unconfirmed_attachments {
+            result["unconfirmed_attachments"] = count.into();
+        }
+        if let Some(code) = self.http_status {
+            result["http_status"] = code.into();
+        }
+        result
     }
-    if let Some(code) = status {
-        result["http_status"] = code.into();
-    }
-    result
 }
 
 pub enum Fragment {
@@ -320,7 +349,7 @@ pub struct Engine {
     // A request ID is valid for one admitted turn. Keep just its final
     // report so a command-line caller can poll after the worker exits.
     // A rejected attachment must not evict the preceding result.
-    pub(super) last_result: Option<(String, serde_json::Value)>,
+    pub(super) last_result: Option<TurnResult>,
     pub dictation: Option<Dictation>,
     pub playback: Option<crate::speech::Playback>,
     pub(crate) sequence: u64,
@@ -919,7 +948,7 @@ impl App {
         } else if cyberhand::model_api::request_diagnostic(&error).is_some()
             || error.is::<agent::UnconfirmedAttachments>()
         {
-            failure_report(c, &error)["message"]
+            RequestFailure::classify(&error).report(c)["message"]
                 .as_str()
                 .unwrap()
                 .to_owned()
@@ -1244,15 +1273,21 @@ impl App {
                 let result = result.map(|report| {
                     let stopped = report["reason"] == "user_stop";
                     if admitted {
-                        self.engine.last_result = Some((run.request_id.clone(), report));
+                        self.engine.last_result = Some(TurnResult {
+                            request_id: run.request_id.clone(),
+                            report,
+                            failure: None,
+                        });
                     }
                     stopped
                 });
                 if admitted && let Err(error) = &result {
-                    self.engine.last_result = Some((
-                        run.request_id.clone(),
-                        failure_report(&self.controls, error),
-                    ));
+                    let failure = RequestFailure::classify(error);
+                    self.engine.last_result = Some(TurnResult {
+                        request_id: run.request_id.clone(),
+                        report: failure.report(&self.controls),
+                        failure: Some(failure),
+                    });
                 }
                 let recording_grant = can_record
                     .then(|| (self.controls.app.pinned_session.clone(), run.input.clone()));
@@ -1300,8 +1335,8 @@ impl App {
                         self.delivery = None;
                     }
                     self.input_mut().reattach = stopped
-                        && self.engine.last_result.as_ref().is_some_and(|(_, report)| {
-                            report["unconfirmed_attachments"]
+                        && self.engine.last_result.as_ref().is_some_and(|turn| {
+                            turn.report["unconfirmed_attachments"]
                                 .as_u64()
                                 .is_some_and(|n| n > 0)
                         });
@@ -1469,15 +1504,27 @@ mod tests {
     fn result_hints_use_typed_facts_without_exposing_the_prompt_or_url() {
         let c = Controls::default();
         let private = "401 https://private.invalid/secret";
-        let unknown = failure_report(&c, &anyhow!(private));
+        let unknown = RequestFailure::classify(&anyhow!(private)).report(&c);
         assert_eq!(unknown["reason"], "request_failed");
         assert!(unknown.get("http_status").is_none());
         assert!(!unknown.to_string().contains(private));
         let limit = anyhow::Error::new(cyberhand::model_api::ContextOverflow).context(private);
-        let report = crate::remote::public_result(failure_report(&c, &limit));
+        let failure = RequestFailure::classify(&limit);
+        let report = crate::remote::public_result(failure.report(&c));
         assert_eq!(report["reason"], "context_limit");
         assert!(report["message"].as_str().unwrap().contains("/compact"));
         assert!(!report.to_string().contains(private));
+        let mut app = App::default();
+        app.engine.last_result = Some(TurnResult {
+            request_id: "failed".into(),
+            report,
+            failure: Some(failure),
+        });
+        let status = app.last_failure().unwrap();
+        assert!(status.advice(&app.controls).contains("/compact"));
+        assert!(!serde_json::to_string(&status).unwrap().contains(private));
+        app.switched_pin(Some("previous".to_owned()), true);
+        assert!(app.last_failure().is_none());
     }
 
     #[test]

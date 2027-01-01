@@ -1173,6 +1173,7 @@ impl App {
             "compacting":compaction.is_some_and(|state| state.active()),
             "compaction_state":compaction
         });
+        status["last_failure"] = json!(self.last_failure());
         status["effort"] = json!(c.effective_effort());
         status["speed"] = json!(c.effective_speed());
         status["browser_controller"] = json!(self.engine.browsers.label());
@@ -1558,10 +1559,10 @@ impl App {
                 {
                     return json!({"status":"ok","request_id":id,"active":true,"result":null});
                 }
-                if let Some((expected, report)) = &self.engine.last_result
-                    && expected == &id
+                if let Some(turn) = &self.engine.last_result
+                    && turn.request_id == id
                 {
-                    return json!({"status":"ok","request_id":id,"active":false,"result":report});
+                    return json!({"status":"ok","request_id":id,"active":false,"result":turn.report});
                 }
                 return error("stale_request");
             }
@@ -2234,7 +2235,12 @@ mod tests {
             report,
             json!({"status":"handoff","reason":"user_stop","message":"stopped"})
         );
-        app.engine.last_result = Some(("current".into(), report));
+        app.engine.last_result = Some(crate::runtime::TurnResult {
+            request_id: "current".into(),
+            report,
+            failure: None,
+        });
+        assert!(app.remote_status()["last_failure"].is_null());
         assert!(!app.remote_status().to_string().contains("user_stop"));
         assert_eq!(
             app.control_state(Operation::Result { id: "old".into() })["error"],

@@ -23,6 +23,10 @@ impl Panel {
 }
 
 impl App {
+    pub(super) fn last_failure(&self) -> Option<crate::runtime::RequestFailure> {
+        self.engine.last_result.as_ref()?.failure
+    }
+
     fn report_panel(&mut self, kind: Report) -> Panel {
         let mut panel = match kind {
             Report::Status => self.status_panel(),
@@ -84,6 +88,21 @@ impl App {
         } else {
             c.task(self.input().task)
         };
+        if let Some(failure) = self.last_failure() {
+            rows.push(line(
+                failure.advice(c),
+                failure.http_status.map_or_else(
+                    || c.tr("上次失败", "Last error").to_owned(),
+                    |status| format!("HTTP {status}"),
+                ),
+            ));
+            if let Some(count) = failure.unconfirmed_attachments {
+                rows.push(line(
+                    c.tr("请按需重新添加附件", "Reattach files if needed"),
+                    count.to_string(),
+                ));
+            }
+        }
         if let Some(summary) = self.activity_summary() {
             rows.push(line(summary, c.tr("当前操作", "Activity")));
         }
