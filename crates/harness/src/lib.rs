@@ -1502,6 +1502,9 @@ impl App {
         self.controls.app.auto_record_next_turn = enabled;
         // Enabling never starts the device by itself. Disabling takes
         // effect immediately, including while a reply is still pending.
+        if !enabled {
+            self.engine.suppress_next_take();
+        }
         if !enabled
             && self.input_mut().disarm_next_take()
             && let Some(view) = &mut self.preview
@@ -2457,13 +2460,15 @@ impl App {
                 }
             }
             Hide | Key(Shortcut::HideAll) if c.available => {
+                // The automatic hide in admitted() happens after preparation.
+                // Only a user dismissal while waiting cancels a future take.
+                if self.engine.preparing {
+                    self.engine.suppress_next_take();
+                }
                 if matches!(cmd, Key(Shortcut::HideAll)) {
                     if let Some(editor) = &mut self.providers {
                         editor.hide();
                     }
-                    // A submission can be reading attachments while the
-                    // user hides everything. Do not rearm on admission.
-                    self.engine.submitting_voice = false;
                     self.cancel_spoken_turn();
                     self.hide_shows()?;
                     if let Some(view) = self.delivery.as_mut().filter(|v| v.reviewing()) {

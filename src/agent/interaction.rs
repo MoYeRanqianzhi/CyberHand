@@ -164,14 +164,24 @@ impl PresentationReply {
         self.sender.is_closed()
     }
 
-    pub fn send(self, answer: Result<Answer>) -> Result<(), Result<Answer>> {
-        if let Some((owner, boundary)) = self.boundary
+    /// Reserve this answer's place on the UI thread, before exporting
+    /// audio. Later corrections belong after the user's gesture even if
+    /// their text is available long before the WAV encoder finishes.
+    #[must_use]
+    pub fn submitted(mut self) -> Self {
+        if let Some((owner, boundary)) = self.boundary.take()
             && let Some(shared) = owner.upgrade()
         {
             let inbox = shared.inbox.lock().unwrap();
             boundary.store(inbox.serial, Ordering::Release);
         }
-        self.sender.send(answer)
+        self
+    }
+
+    pub fn send(self, answer: Result<Answer>) -> Result<(), Result<Answer>> {
+        // Synchronous callers need no separate reservation. A previously
+        // reserved reply has no remaining boundary to overwrite.
+        self.submitted().sender.send(answer)
     }
 }
 

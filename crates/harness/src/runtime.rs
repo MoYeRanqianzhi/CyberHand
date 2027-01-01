@@ -312,7 +312,10 @@ pub struct Engine {
     pub(super) preserve_draft: bool,
     // A hidden editor may still be in voice mode while an independent
     // text request arrives over IPC. Track the actual submitted medium.
-    pub(super) submitting_voice: bool,
+    // The admission receipt still consumes the submitted audio after
+    // Alt+H. Hiding only revokes permission to arm the next take.
+    submitted_voice: bool,
+    allow_next_take: bool,
     pub(super) remote_submission: Option<crate::remote::Receipt>,
     // A request ID is valid for one admitted turn. Keep just its final
     // report so a command-line caller can poll after the worker exits.
@@ -354,6 +357,15 @@ impl Engine {
         self.proxy.clone().context("missing desktop event loop")
     }
 
+    pub(super) fn submitted_medium(&mut self, voice: bool) {
+        self.submitted_voice = voice;
+        self.allow_next_take = voice;
+    }
+
+    pub(super) fn suppress_next_take(&mut self) {
+        self.allow_next_take = false;
+    }
+
     pub fn submit(&mut self, controls: &Controls, draft: Draft, mode: Submission) -> Result<()> {
         ensure!(!self.preparing, "submission already pending");
         ensure!(self.duplex().is_none(), "voice call active");
@@ -366,7 +378,7 @@ impl Engine {
             // must first own a recoverable snapshot on the event thread.
             ensure!(!draft.requires_reader(), "missing guidance snapshot");
             run.control.prepare_guidance()?.submit(draft.load()?)?;
-            self.submitting_voice = false;
+            self.submitted_medium(false);
             return Ok(());
         } else {
             let proxy = self.proxy()?;
@@ -539,7 +551,7 @@ impl Engine {
                 worker: Some(worker),
             });
         }
-        self.submitting_voice = voice;
+        self.submitted_medium(voice);
         self.preparing = true;
         Ok(())
     }
@@ -992,7 +1004,7 @@ impl App {
         let keep_open = self.engine.duplex().is_some()
             || self.controls.app.keep_open_after_send
             || (self.engine.remote_submission.is_some() && self.engine.preserve_draft);
-        if self.engine.preserve_draft && self.engine.submitting_voice {
+        if self.engine.preserve_draft && self.engine.submitted_voice {
             // Only an automatic instruction owns a recording without
             // owning the editor. Keep it paused until Ready, so closing
             // the model or losing a pin leaves a retryable take. Consume
@@ -1012,7 +1024,7 @@ impl App {
         }
         // Arm after automatic dismissal. A later explicit hide, mode
         // switch, stop or new take must permanently cancel this return.
-        if self.engine.submitting_voice && self.controls.app.auto_record_next_turn {
+        if self.engine.allow_next_take && self.controls.app.auto_record_next_turn {
             self.input_mut().arm_next_take();
         }
         self.input_mut().reattach = false;

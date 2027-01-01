@@ -281,7 +281,7 @@ impl App {
             recorder.configure(&self.controls, self.engine.sharing_desktop());
             (Box::new(take), profile)
         });
-        self.engine.submitting_voice = voice.is_some();
+        self.engine.submitted_medium(voice.is_some());
         self.engine.preserve_draft = false;
         let backup = Backup {
             editor,

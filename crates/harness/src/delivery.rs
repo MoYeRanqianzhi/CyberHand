@@ -2216,10 +2216,16 @@ impl App {
                 view.end_recording();
                 view.restore_focus();
                 if let Some(reply) = view.reply.take() {
+                    let reply = reply.submitted();
+                    // Recorder::drop joins the device worker. Give the
+                    // answer worker that responsibility so the next key
+                    // press never waits for WAV export or device shutdown.
+                    let recorder = std::mem::take(&mut view.recorder);
                     std::thread::Builder::new()
                         .name("spoken-answer".into())
                         .spawn(move || {
                             let _ = reply.send(take.answer());
+                            drop(recorder);
                         })?;
                 }
             }

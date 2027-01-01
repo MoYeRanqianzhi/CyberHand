@@ -2776,13 +2776,11 @@ async fn guidance_and_replies_follow_submit_order_on_every_protocol() -> Result<
             // so a receive-time snapshot would put it on the wrong side.
             let delayed = control.prepare_guidance()?;
             control.steer(plain("second-note-308"))?;
-            assert!(
-                display
-                    .reply
-                    .send(Ok(Answer::Text("answer-716".into())))
-                    .is_ok()
-            );
+            // A voice answer can still be exporting when the next
+            // correction is submitted. Resolve in the opposite order.
+            let answer = display.reply.submitted();
             control.steer(plain("third-note-536"))?;
+            assert!(answer.send(Ok(Answer::Text("answer-716".into()))).is_ok());
             tokio::time::sleep(Duration::from_millis(30)).await;
             let mut message = plain("first-note-703");
             message.content.push(Part::Document {

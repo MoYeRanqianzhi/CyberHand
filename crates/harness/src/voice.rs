@@ -1053,7 +1053,24 @@ pub(super) fn check_keyword_admission(app: &mut App, events: &ActiveEventLoop) -
         if accepted {
             assert_eq!(view.input.device_state(), audio::State::Paused);
             assert_eq!(view.recorder.export()?.blocking_recv()?, wav);
-            app.finish_keyword_take();
+            // Now exercise the successful receipt after the user parks
+            // this exact take. Hiding must cancel only the next recording,
+            // never leave the delivered utterance available to send twice.
+            let auto = app.controls.app.auto_record_next_turn;
+            app.controls.app.auto_record_next_turn = true;
+            app.engine.submitted_medium(true);
+            app.engine.preserve_draft = true;
+            app.engine.preparing = true;
+            app.execute(events, crate::Command::Key(crate::Shortcut::HideAll))?;
+            assert!(app.preview.is_none());
+            assert_eq!(app.input().device_state(), audio::State::Paused);
+            app.admitted(events)?;
+            assert!(!app.input().next_take_pending());
+            assert!(!app.resources.as_ref().unwrap().recorder.snapshot().ready);
+            app.input_mut().task = crate::input::Task::Idle;
+            app.controls.app.auto_record_next_turn = auto;
+            app.engine.preserve_draft = false;
+            app.show(events)?;
         }
         assert_eq!(app.input().device_state(), audio::State::Off);
     }
