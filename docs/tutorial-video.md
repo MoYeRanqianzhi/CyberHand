@@ -2,9 +2,9 @@
 
 [English](tutorial-video.en.md) · [安装文档](install.md) · [模型配置](configuration.md) · [桌面浮窗](harness.md)
 
-第一课从安装讲到收到第一张回复卡片。中文约 19 分 49 秒，英文约 19 分 29 秒，各有 28 章。拿到 `CyberHand-01-offline.zip` 后先完整解压，打开 `index.html` 或 `index-en.html`。视频、字幕、讲稿和讲义都在包内。查看服务商网站、下载安装包和连接云端模型时才需要联网。
+[第一课](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01) · [中文 MP4 1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4) · [中文 MP4 4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-2160p.mp4)
 
-在视频平台上跟课，可以只下载 `CyberHand-01-guides.zip`。解压后打开同名入口，用章节搜索找到自己的平台，复制命令和配置值。讲义包包含两种语言的逐句稿和字幕，适合放在另一块屏幕上对照。
+第一课从安装讲到收到第一张回复卡片。中文约 19 分 49 秒，英文约 19 分 29 秒。两版视频都带字幕和 28 个章节标记，下面的时间表列出了每个平台在两版中的位置。
 
 ## 跟着做
 
@@ -48,6 +48,10 @@
 | 发送第一条消息 | 18:19 | 18:05 |
 | 遇到报错怎么办 | 18:59 | 18:42 |
 
+## 本地交互播放器
+
+按下节步骤构建后，打开 `tutorial/release/index.html` 即可使用交互功能。单独观看 MP4 无需构建。
+
 播放器中搜索平台、模型或步骤即可跳转。字幕在画面里，暂停也能看清。展开逐句讲稿可以点选一句重听。切换语言会保留当前步骤和语速。讲到 `ch`、`chh` 时，两种语言按字母同步。演示图片、音频和视频输入时，切换语言会对齐到同一个勾选动作。每个平台都附带可展开复制的 `models.json`。从平台章节点击「配置文件写法」，讲义会同时切换该平台的模型、凭据和默认模型示例。也可以在配置文件章节直接选择平台。视频和静态讲义都以 DeepSeek 为例。视频获得焦点时，空格用来暂停或播放，左右方向键前后跳五秒，`M` 静音，`F` 切换全屏。也可在入口文件名后加 `#npm`、`#auto`、`#scripts`、`#cargo`、`#tray`、`#go`、`#local`、`#files` 或 `#first`，直接进入相应章节。
 
 ## 在自己的检出目录里构建
@@ -64,6 +68,13 @@ uv run --project tutorial --frozen python tutorial/build.py
 
 ```sh
 uv run --project tutorial --frozen --extra gpu python tutorial/build.py --gpu --with-4k
+```
+
+GitHub 上的 4K 单文件版从同一套画面直接渲染，使用 OpenGL 绘制、libx264 编码。以下命令分别生成中英文版。已有两份 1080p 正片时，再用下表的 `--package-only` 更新播放器和校验值。
+
+```sh
+uv run --project tutorial --frozen --extra gpu python tutorial/film.py --lang zh --width 3840 --gpu --encoder libx264
+uv run --project tutorial --frozen --extra gpu python tutorial/film.py --lang en --width 3840 --gpu --encoder libx264
 ```
 
 | 用途 | 命令 |

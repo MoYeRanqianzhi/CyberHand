@@ -1,12 +1,27 @@
-# CyberHand
+# CyberHand 视频教程
+
+**简体中文**　[English](README.en.md)　[返回项目首页](https://github.com/MoYeRanqianzhi/CyberHand)
+
+## [第一课 · 安装与配置](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01)
+
+<a href="https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4"><img src="docs/tutorial-01-zh.jpg" width="480" alt="CyberHand 第一课《安装与配置》中文 1080p MP4"></a>
+
+从安装到收到第一条回复，约 20 分钟。先选一种安装方式，再从 28 章里找到你的模型平台，跟着画面完成配置。
+
+| 语言 | 时长 | MP4 直链 |
+| --- | --- | --- |
+| 中国话 | 19:49 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-2160p.mp4) |
+| English | 19:29 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-2160p.mp4) |
+
+视频自带字幕和章节。可以把 MP4 链接粘贴到播放器的「打开网络串流」中直接观看。[章节时间表和制作指南](docs/tutorial-video.md)
+
+## CyberHand
 
 [![npm 版本](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
 [![crates.io 版本](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 [![Rust 1.99.1+](https://img.shields.io/badge/Rust-1.99.1%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
 [![MIT 许可证](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
-
-**简体中文**　[English](README.en.md)
 
 > 君子生非异也，善假于物也。
 > ——荀子《劝学》
@@ -72,7 +87,7 @@ cyberhand use --continue annotate clear
 
 ## 安装与试用
 
-第一次用 CyberHand，可以跟着[双语视频第一课《安装与配置》](docs/tutorial-video.md)操作。选一种安装方式，跳到你用的模型平台，跟着发出第一条消息。讲义里的命令和配置项可以直接复制。
+第一次使用，可以跟着[第一课《安装与配置》](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01)操作，或按[章节时间表](docs/tutorial-video.md)跳到你用的模型平台。
 
 ### 让 Agent 代为安装
 

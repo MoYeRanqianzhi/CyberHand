@@ -1,12 +1,27 @@
-# CyberHand
+# CyberHand video tutorials
+
+[简体中文](README.md)&emsp;**English**&emsp;[Back to CyberHand](https://github.com/MoYeRanqianzhi/CyberHand/blob/main/README.en.md)
+
+## [Lesson 01 · Install and connect](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01)
+
+<a href="https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4"><img src="docs/tutorial-01-en.jpg" width="480" alt="CyberHand Lesson 01, Install and connect, English 1080p MP4"></a>
+
+In this 20-minute lesson, install CyberHand, connect a model and get your first reply. Choose an installation method, then jump to your provider using the 28 chapter markers.
+
+| Language | Duration | Direct MP4 links |
+| --- | --- | --- |
+| English | 19:29 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-2160p.mp4) |
+| 中国话 | 19:49 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-2160p.mp4) |
+
+Each video includes captions and chapter markers. To stream it, paste the MP4 link into your player's “Open Network Stream” dialog. [Chapter times and build instructions](docs/tutorial-video.en.md)
+
+## CyberHand
 
 [![npm version](https://img.shields.io/npm/v/cyberhand?logo=npm&logoColor=white&color=cb3837)](https://www.npmjs.com/package/cyberhand)
 [![crates.io](https://img.shields.io/crates/v/cyberhand?logo=rust&logoColor=white&color=b4532a)](https://crates.io/crates/cyberhand)
 [![CI](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/MoYeRanqianzhi/CyberHand/actions/workflows/ci.yml)
 [![Rust 1.99.1+](https://img.shields.io/badge/Rust-1.99.1%2B-b4532a?logo=rust&logoColor=white)](docs/install.md#从源码构建)
 [![MIT license](https://img.shields.io/badge/license-MIT-16846c)](LICENSE)
-
-[简体中文](README.md)&emsp;**English**
 
 > The hand is the tool of tools.
 > — Aristotle, *De Anima*
@@ -72,7 +87,7 @@ cyberhand use --continue annotate clear
 
 ## Install and try it
 
-Follow [Lesson 01 · Installation and setup](docs/tutorial-video.en.md) in English or Chinese. Choose an installation method, jump to your model provider and copy the settings from the guide to get your first reply.
+Follow [Lesson 01 · Install and connect](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01) from the beginning or use the [chapter times](docs/tutorial-video.en.md) to skip to your provider.
 
 ### Let an agent install it
 

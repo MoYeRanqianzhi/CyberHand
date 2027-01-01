@@ -2,9 +2,9 @@
 
 [中国话](tutorial-video.md) · [Installation](install.md) · [Configuration](configuration.md) · [Floating window](harness.md)
 
-The English edition runs about 19 minutes 29 seconds. The Chinese edition runs about 19 minutes 49 seconds. Each has 28 chapters. Extract `CyberHand-01-offline.zip` before opening `index-en.html` or `index.html`. The movies, transcript, subtitles and setup guide work from disk. Provider websites, installer downloads and remote models need an internet connection.
+[Lesson 01](https://github.com/MoYeRanqianzhi/CyberHand/releases/tag/tutorial-01) · [English MP4 1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4) · [English MP4 4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-2160p.mp4)
 
-Watching on a streaming site? Download `CyberHand-01-guides.zip` and open the same entry page after extraction. You can search the chapters on a second screen and copy commands and provider settings. The compact download also includes both transcripts and subtitle tracks.
+The English edition runs about 19 minutes 29 seconds. The Chinese edition runs about 19 minutes 49 seconds. Both videos include captions and 28 chapter markers. The table below lists the start time of each provider walkthrough in both editions.
 
 ## Follow along
 
@@ -48,6 +48,10 @@ For Cargo, install Rust and the build tools first. Copy the release version, dro
 | Send your first message | 18:05 | 18:19 |
 | Fix a connection problem | 18:42 | 18:59 |
 
+## Optional local player
+
+After building the lesson below, open `tutorial/release/index-en.html` for the interactive controls. The MP4 files also play on their own.
+
 Search for a provider, model or step. Expand the transcript to replay a sentence. Switching languages preserves the step and playback speed. The two recordings of `ch` and `chh` also align letter by letter. The input checkboxes follow matching actions across both cuts. Expand the JSON example in any provider chapter to copy its `models.json`. Choose “See file setup” from a provider chapter to load matching sample files for that provider, or select one in the file chapter. The film and the printable guide use DeepSeek. With the movie focused, use Space to pause, the arrow keys to move five seconds, `M` to mute and `F` for full screen. Append `#npm`, `#auto`, `#scripts`, `#cargo`, `#tray`, `#go`, `#local`, `#files` or `#first` to the player filename to open a specific chapter.
 
 ## Build in a fresh checkout
@@ -64,6 +68,13 @@ For a machine with NVIDIA NVENC and a working desktop OpenGL driver, the followi
 
 ```sh
 uv run --project tutorial --frozen --extra gpu python tutorial/build.py --gpu --with-4k
+```
+
+The single-file 4K downloads on GitHub use OpenGL to draw each frame from the original artwork and libx264 to encode it. Run these commands for Chinese and English. Once both HD movies are in place, use `--package-only` below to refresh the player and checksums.
+
+```sh
+uv run --project tutorial --frozen --extra gpu python tutorial/film.py --lang zh --width 3840 --gpu --encoder libx264
+uv run --project tutorial --frozen --extra gpu python tutorial/film.py --lang en --width 3840 --gpu --encoder libx264
 ```
 
 | Goal | Command |
