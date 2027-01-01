@@ -519,8 +519,12 @@ class Question(BaseHTTPRequestHandler):
             call = dict(type="function_call", call_id=uuid.uuid4().hex, name="handoff",
                         arguments=json.dumps(dict(completed=True, text="effort checked")))
             return self.respond(dict(status="completed", output=[call]))
-        assert self.path == "/v1/chat/completions" and payload["model"] == "test"
-        assert payload.get("reasoning_effort") == "high"
+        # Only the in-flight switch test changes this pair. Keep checking
+        # both fields at the HTTP boundary, even for the request after a
+        # switch back to the saved selection.
+        model, effort = getattr(self.server, "expected_profile", ("test", "high"))
+        assert self.path == "/v1/chat/completions" and payload["model"] == model
+        assert payload.get("reasoning_effort") == effort
         if hasattr(self.server, "pending"):
             return Exchange(payload).serve(self)
         tools = {entry["function"]["name"] for entry in payload["tools"]}
@@ -808,7 +812,8 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
     settings.write_text("// keep this comment\n" + json.dumps(profile, indent=2))
     (root / "models.json").write_text(json.dumps({"providers": {"local": {
         "base_url": f"http://127.0.0.1:{server.server_port}/v1",
-        "models": [{"id": "test", "efforts": ["low", "high"]}, {"id": "other"}]}}}))
+        "models": [{"id": model, "efforts": ["low", "high"]}
+                   for model in ("test", "other")]}}}))
     (root / "config.json").write_text('{"agent":{"model":"local/test","shell":false}}')
     title, card = "CyberHand Harness", "CyberHand show"
 
@@ -1294,10 +1299,13 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         # not use an elapsed sleep as evidence that a query was handled.
         editor = desk.foreground()
 
+        # /n now fills the viewport with /rename and /unsent present,
+        # so a geometry-only probe would time an unchanged window. In
+        # this catalog /p, /pi and /pin have six, two and one match.
         def filter_cycle():
             changed, edits = 0, []
-            for token, height in [("/", 432), ("n", 330), ("e", 160), ("w", 92),
-                                  ("backspace", 160), ("w", 92)]:
+            for token, height in [("/", 432), ("p", 262), ("i", 126), ("n", 92),
+                                  ("backspace", 126), ("n", 92)]:
                 start = time.perf_counter_ns()
                 gesture("press", token)
                 hwnd = until(lambda: desk.commands(proc.pid, height),
@@ -1312,7 +1320,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
                 assert desk.foreground() == editor
                 time.sleep(.06)
             gesture("press", "esc")
-            until(lambda: not desk.commands(proc.pid, 92), "Esc left /new visible")
+            until(lambda: not desk.commands(proc.pid, 92), "Esc left /pin visible")
             if expect_reuse:
                 assert not changed, "filtering recreated the picker"
             return open_ms, edits, changed
@@ -1369,15 +1377,15 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
                     return desk.command_pixels(send, hwnd, height - 48, 34)
 
             reference = {}
-            for text, height in [("/ne", 160), ("w", 92)]:
+            for text, height in [("/ne", 228), ("w", 92)]:
                 gesture("text", text)
                 until(lambda: desk.commands(proc.pid, height), "missing reference menu")
                 time.sleep(.1)
                 reference[height] = bottom_row(height)
-            assert all(reference.values()) and reference[160] != reference[92]
+            assert all(reference.values()) and reference[228] != reference[92]
             times = []
             for _ in range(samples):
-                for key, height in [("backspace", 160), ("w", 92)]:
+                for key, height in [("backspace", 228), ("w", 92)]:
                     start = time.perf_counter_ns()
                     gesture("press", key)
                     until(lambda: bottom_row(height) == reference[height],
@@ -1397,10 +1405,10 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             assert bottom_row(92) == reference[92]
             gesture("press", "enter")
             gesture("press", "backspace")
-            until(lambda: bottom_row(160) == reference[160], "stale action after case edit")
+            until(lambda: bottom_row(228) == reference[228], "stale action after case edit")
             assert pin() == first and focused()
             gesture("press", "esc")
-            until(lambda: not desk.commands(proc.pid, 160), "pixel test picker stayed open")
+            until(lambda: not desk.commands(proc.pid, 228), "pixel test picker stayed open")
 
             # Both models have the local/ prefix. Filtering from "l" to
             # "lo" must reset a selected second row. Further edits need
@@ -1457,7 +1465,7 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         # stationary pointer and click once. The new label must own the
         # click even when no MotionNotify follows the resize.
         gesture("text", "/ne")
-        until(lambda: desk.commands(proc.pid, 160), "expected three /ne choices")
+        until(lambda: desk.commands(proc.pid, 228), "expected five /ne choices")
         left, top, width, scale = desk.editor()
         point = str(left + width // 2), str(top - round(4 * scale))
         assert send("--no-cursor", "move", *point)["status"] == "ok"
@@ -1785,22 +1793,41 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             assert reply["queued_messages"] == index and not reply["preparing"]
         control("send", "invalid", "--attach", str(invalid),
                 "--steer", receipt["request_id"], error="input_rejected")
+        # A current inference owns its original profile. The last two
+        # picker edits should reach the very next request along with the
+        # queued corrections, without rewriting the saved preference.
+        saved_settings = settings.read_bytes()
+        assert control("model", "local/other", "--temporary")["profile_pending"]
+        chosen = control("effort", "low", "--temporary")
+        assert (chosen["active_model"], chosen["active_effort"]) == ("local/test", "high")
+        assert chosen["profile_pending"] and chosen["queued_messages"] == len(updates)
+        server.expected_profile = ("other", "low")
         turn.call("shell", command="echo ready")
         turn = next_request()
         assert all(turn.text.count(text) == 1 for text in updates)
         positions = [turn.text.index(text) for text in [*updates[:2], "local-only-1732", updates[2]]]
-        assert positions == sorted(positions) and control("status")["queued_messages"] == 0
+        active = control("status")
+        assert positions == sorted(positions) and active["queued_messages"] == 0
+        assert (active["active_model"], active["active_effort"]) == ("local/other", "low")
+        assert not active["profile_pending"] and settings.read_bytes() == saved_settings
         turn.call("show", title="Delivery", text="Pick one", options=["first", "second"],
                   wait_for_reply=True)
         until(lambda: control("status")["waiting_for_reply"], "no remote question")
         question = control("question")
         assert question["options"] == ["first", "second"] and question["text"] == "Pick one"
+        # Editing during a question must keep its reply addressable. The
+        # original model should recover its own saved effort automatically.
+        restored_profile = control("model", "local/test", "--temporary")
+        assert restored_profile["profile_pending"] and restored_profile["effort"] == "high"
+        assert restored_profile["waiting_for_reply"] and settings.read_bytes() == saved_settings
+        del server.expected_profile
         control("attach", "--focus", "--", str(draft), error="busy")
         assert control("question")["id"] == question["id"]
         assert "Pick one" not in str(control("status"))
         control("answer", question["id"], "--choice", "3", error="invalid_answer")
         control("answer", question["id"], "--choice", "2")
         turn = next_request()
+        assert not control("status")["profile_pending"]
         answer = next(json.loads(m["content"]) for m in reversed(turn.payload["messages"])
                       if m["role"] == "tool")
         assert answer == {"status": "answered", "choice": 1, "answer": "second"}, answer
