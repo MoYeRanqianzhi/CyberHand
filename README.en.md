@@ -19,7 +19,7 @@ For a UI bug, the built-in agent can reproduce the user's steps in the app or br
 
 You can also give Codex, Claude Code and other agents access to CyberHand through the CLI or MCP, or embed the same Rust desktop engine in Rust, C and Python programs.
 
-[Install](#install-and-try-it)&emsp;[Highlights](#why-cyberhand)&emsp;[In action](#in-action)&emsp;[Four ways to use it](#one-core-four-ways)&emsp;[Performance](#performance-at-a-glance)&emsp;[Documentation](#documentation)
+[Install](#install-and-try-it)&emsp;[Video tutorials](https://github.com/MoYeRanqianzhi/CyberHand/blob/tutorial-video/README.en.md)&emsp;[Highlights](#why-cyberhand)&emsp;[In action](#in-action)&emsp;[Four ways to use it](#one-core-four-ways)&emsp;[Performance](#performance-at-a-glance)&emsp;[Documentation](#documentation)
 
 <p align="center">
   <img src="docs/harness-input.jpg" width="480" alt="CyberHand Harness text input: a prompt with two images and a document attached, thumbnails along the bottom edge of the overlay">
