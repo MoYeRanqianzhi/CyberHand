@@ -13,7 +13,7 @@ In this 20-minute lesson, install CyberHand, connect a model and get your first 
 | English | 19:29 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-2160p.mp4) |
 | 中国话 | 19:49 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-2160p.mp4) |
 
-Each video includes captions and chapter markers. To stream it, paste the MP4 link into your player's “Open Network Stream” dialog. [Chapter times and build instructions](docs/tutorial-video.en.md)
+Each video includes captions and chapter markers. To stream it, paste the MP4 link into your player's “Open Network Stream” dialog.
 
 ## CyberHand
 

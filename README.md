@@ -13,7 +13,7 @@
 | 中国话 | 19:49 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-zh-2160p.mp4) |
 | English | 19:29 | [1080p](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-1080p.mp4) · [4K](https://github.com/MoYeRanqianzhi/CyberHand/releases/download/tutorial-01/CyberHand-01-en-2160p.mp4) |
 
-视频自带字幕和章节。可以把 MP4 链接粘贴到播放器的「打开网络串流」中直接观看。[章节时间表和制作指南](docs/tutorial-video.md)
+视频自带字幕和章节。可以把 MP4 链接粘贴到播放器的「打开网络串流」中直接观看。
 
 ## CyberHand
 
