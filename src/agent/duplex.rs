@@ -864,7 +864,8 @@ impl Call<'_> {
                             host.log.record_event(
                                 "done",
                                 &transcript,
-                                json!({"run":host.metrics}),
+                                json!({"run":host.metrics,
+                                    "destination_id":host.env.config.models[&host.profile].destination_id()}),
                             )?;
                             if self.needs_compaction(host, route) {
                                 return Ok(Restart::Compact(None));

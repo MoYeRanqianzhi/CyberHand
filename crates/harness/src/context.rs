@@ -90,7 +90,7 @@ pub struct Summary {
     pub outcome: Option<&'static str>,
     // Only a final handoff at the actual end of the journal is eligible.
     // Even a checkpoint that keeps this handoff in context invalidates it.
-    eligible: Option<(u64, u64)>,
+    eligible: Option<(u64, u64, String)>,
     pub compacted: bool,
 }
 
@@ -113,7 +113,12 @@ impl Summary {
                         "failed" => "failed",
                         "interrupted" => "interrupted",
                         _ => {
-                            summary.eligible = Some((event.id, event.timestamp_ms));
+                            // A model name can be reused at another URL.
+                            // Receipts without an origin remain readable,
+                            // but cannot authorize unattended transmission.
+                            summary.eligible = event.details["destination_id"]
+                                .as_str()
+                                .map(|id| (event.id, event.timestamp_ms, id.to_owned()));
                             "completed"
                         }
                     });
@@ -126,18 +131,21 @@ impl Summary {
     }
 
     fn window(&self, c: &Controls, now: u64) -> Option<(u64, u64, u64)> {
-        let (id, last) = self.eligible?;
+        let (id, last, destination) = self.eligible.as_ref()?;
         let metrics = self.latest.as_ref()?;
-        if metrics.model != c.selected || metrics.effort.as_deref() != c.effective_effort() {
+        if metrics.model != c.selected
+            || metrics.effort.as_deref() != c.effective_effort()
+            || destination != c.destination_id()?
+        {
             return None;
         }
         let (start, expires) = c.app.idle_compact?.window(
             c.cache_ttl_minutes()?,
             metrics.context_tokens,
-            last,
+            *last,
             now,
         )?;
-        Some((id, start, expires))
+        Some((*id, start, expires))
     }
 }
 
@@ -801,8 +809,16 @@ mod tests {
             ..Default::default()
         };
         log.record("user", "goal")?;
-        let done = log.next_id();
         log.record_event("done", "finished", serde_json::json!({"run":metrics}))?;
+        assert!(Summary::read(root, &log.id)?.window(&c, 0).is_none());
+        let done = log.next_id();
+        log.record_event(
+            "done",
+            "finished",
+            serde_json::json!({
+                "run":metrics, "destination_id":c.destination_id()
+            }),
+        )?;
         let summary = Summary::read(root, &log.id)?;
         let time = log.history.last().unwrap().timestamp_ms;
         assert_eq!(
@@ -812,6 +828,14 @@ mod tests {
         c.level = Some("changed".into());
         assert!(summary.window(&c, time).is_none());
         c.level = None;
+        // A provider edit can keep the name and effort unchanged. Even
+        // a newly loaded catalog must not revive the old cache timer.
+        std::fs::write(
+            root.join("models.json"),
+            r#"{"providers":{"p":{"base_url":"http://127.0.0.1:8/v1","models":[{"id":"m","cache_ttl_minutes":30}]}}}"#,
+        )?;
+        c.load(root)?;
+        assert!(summary.window(&c, time).is_none());
         log.record_event(
             "compaction",
             "summary",

@@ -317,6 +317,7 @@ pub async fn run(
                 || !matches!(last.role.as_str(), "done" | "handoff")
                 || last.details["run"]["model"].as_str() != Some(profile.as_str())
                 || last.details["run"]["effort"].as_str() != effort
+                || last.details["destination_id"] != model.destination_id()
                 || log.compaction.as_ref().is_some_and(|cp| cp.id > last.id)
             {
                 return Ok(false);

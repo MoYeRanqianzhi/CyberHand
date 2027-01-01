@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// A provider owns an address and credentials. Its deployments can speak
@@ -182,22 +183,56 @@ struct Provider {
     models: Vec<Fields>,
 }
 
+// The live microphone guard and the persisted idle-compaction guard
+// must agree on what constitutes a different deployment. Keep the
+// identity private: serializing a public Model must never expose URLs.
+#[derive(PartialEq, Serialize)]
+struct Destination<'a> {
+    provider: &'a str,
+    id: &'a str,
+    kind: &'a str,
+    api: Api,
+    base_url: &'a str,
+    image_url: &'a str,
+    skydive_url: &'a str,
+    jpeg_stream_url: &'a str,
+    api_key_env: Option<&'a str>,
+    separate_auth: bool,
+    session_header: Option<&'a str>,
+}
+
 impl Model {
+    fn destination(&self) -> Destination<'_> {
+        Destination {
+            provider: &self.provider,
+            id: &self.id,
+            kind: &self.kind,
+            api: self.api,
+            base_url: &self.base_url,
+            image_url: &self.image_url,
+            skydive_url: &self.skydive_url,
+            jpeg_stream_url: &self.jpeg_stream_url,
+            api_key_env: self.api_key_env.as_deref(),
+            separate_auth: self.separate_auth,
+            session_header: self.session_header.as_deref(),
+        }
+    }
+
+    /// Record only a comparison token in a completed turn. An unattended
+    /// summary after a restart needs to recognize a changed endpoint even
+    /// when its display ID was reused. Never resolve or hash credentials.
+    pub fn destination_id(&self) -> String {
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &self.destination())
+            .expect("writing strings and flags to a digest cannot fail");
+        format!("{:x}", hash.finalize())
+    }
+
     /// Compare the wire destination for a draft that remains in memory
     /// across a catalog reload. Display metadata and pricing may change.
     /// This does not validate input modalities or grant access to a key.
     pub fn same_destination(&self, other: &Self) -> bool {
-        self.provider == other.provider
-            && self.id == other.id
-            && self.kind == other.kind
-            && self.api == other.api
-            && self.base_url == other.base_url
-            && self.image_url == other.image_url
-            && self.skydive_url == other.skydive_url
-            && self.jpeg_stream_url == other.jpeg_stream_url
-            && self.api_key_env == other.api_key_env
-            && self.separate_auth == other.separate_auth
-            && self.session_header == other.session_header
+        self.destination() == other.destination()
     }
 
     /// Narrow the protocol once at the boundary so language request and

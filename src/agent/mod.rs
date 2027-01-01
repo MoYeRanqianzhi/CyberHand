@@ -772,7 +772,8 @@ impl Host {
         self.log.record_event(
             status,
             &finish.text,
-            json!({"files":paths,"run":self.metrics}),
+            json!({"files":paths,"run":self.metrics,
+                "destination_id":self.env.config.models[&self.profile].destination_id()}),
         )?;
         Ok(Step::Finish(
             json!({"status":status,"completed":finish.completed,"message":finish.text,"files":paths}),

@@ -409,6 +409,9 @@ impl LoadedModels {
 }
 
 struct Profile {
+    // Cache once per catalog load. Idle scheduling can run after every
+    // desktop event and should never serialize deployment settings there.
+    destination_id: String,
     audio: bool,
     user_voice_destination: Option<crate::user_voice::Destination>,
     duplex: bool,
@@ -698,6 +701,7 @@ impl Controls {
                 (
                     id.clone(),
                     Profile {
+                        destination_id: m.destination_id(),
                         audio: m.supports_input(Modality::Audio),
                         user_voice_destination: crate::user_voice::Destination::for_model(m),
                         duplex: m.supports_input(Modality::LiveAudio)
@@ -1048,6 +1052,10 @@ impl Controls {
 
     pub fn cache_ttl_minutes(&self) -> Option<u32> {
         self.profiles.get(&self.selected)?.ttl
+    }
+
+    pub(super) fn destination_id(&self) -> Option<&str> {
+        Some(&self.profiles.get(&self.selected)?.destination_id)
     }
 
     pub fn context_window(&self) -> Option<u64> {
