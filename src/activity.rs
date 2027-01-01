@@ -125,274 +125,6 @@ impl Phase {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn title_priority_survives_out_of_order_startup_and_completion() {
-        let live = Live::default();
-        live.suggestion("First turn".into());
-        live.set_title(Some("Fallback".into()), TitleSource::Local);
-        assert_eq!(live.snapshot().title.as_deref(), Some("First turn"));
-        live.set_title(Some("On disk".into()), TitleSource::Saved);
-        live.suggestion("Late suggestion".into());
-        assert_eq!(live.snapshot().title.as_deref(), Some("On disk"));
-        live.rename("Edited".into());
-        live.set_title(Some("Old snapshot".into()), TitleSource::Saved);
-        live.suggestion("Another event".into());
-        assert_eq!(live.snapshot().title.as_deref(), Some("Edited"));
-    }
-
-    #[test]
-    fn a_question_restores_the_script_phase_even_after_cancellation() {
-        let live = Live::default();
-        live.tool("run");
-        let prompt = live.yielding_desktop();
-        assert_eq!(live.snapshot().summary, "Releasing desktop");
-        prompt.visible();
-        assert_eq!(live.snapshot().summary, "Awaiting reply");
-        drop(prompt);
-        assert_eq!(live.snapshot().summary, "Running script");
-        let prompt = live.yielding_desktop();
-        live.phase(Phase::Finishing);
-        drop(prompt);
-        assert_eq!(live.snapshot().summary, "Finishing");
-    }
-    use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn pointer_names_and_overrides_are_scoped_and_cancel_safe() {
-        let live = Live::default();
-        live.language(true);
-        live.phase(Phase::Thinking);
-        let main = live.step("main", None, None);
-        let sheet = live.step("sheet", Some("财务"), Some("核对总数"));
-        let notes = live.step("notes", None, None);
-        let worker = sheet.worker();
-        let step = worker.step("main", Some("Other"), Some("Change name"));
-        live.rename("季度报告".into());
-        live.suggestion("Late automatic result".into());
-        live.tool("shell");
-        assert_eq!(
-            live.snapshot(),
-            Activity {
-                title: Some("季度报告".into()),
-                summary: "正在执行命令".into()
-            }
-        );
-        {
-            let view = worker.0.display.lock().unwrap();
-            let badge = &view.pointers["main"];
-            assert!(badge.fixed_summary && badge.fixed_name);
-            assert_eq!(badge.name.as_deref(), Some("财务"));
-        }
-        drop((step, worker, sheet, notes));
-        {
-            let view = live.0.display.lock().unwrap();
-            assert!(view.pointers["main"].active && view.pointers["main"].name.is_none());
-            assert_eq!(view.pointers["notes"].name.as_deref(), Some("notes"));
-            assert!(!view.pointers["sheet"].active);
-            assert_eq!(view.pointers["sheet"].name.as_deref(), Some("财务"));
-        }
-        let _step = live.step("sheet", Some("password: private"), Some("bad\nline"));
-        assert_eq!(
-            live.0.display.lock().unwrap().pointers["sheet"]
-                .name
-                .as_deref(),
-            Some("财务")
-        );
-        drop(main);
-        live.phase(Phase::Thinking);
-        assert_eq!(live.snapshot().summary, "正在思考");
-    }
-
-    #[test]
-    fn an_unopened_display_cannot_rename_a_retained_pointer() {
-        let live = Live::default();
-        drop(live.open("main", Some("Canvas"), None).activate(true));
-        let invalid = live.open("main", Some("Other screen"), None);
-        drop(invalid);
-        assert_eq!(
-            live.0.display.lock().unwrap().pointers["main"]
-                .name
-                .as_deref(),
-            Some("Canvas")
-        );
-        let badge = live.open("main", None, Some("Open menu")).activate(false);
-        assert!(
-            live.0.display.lock().unwrap().pointers["main"]
-                .resting
-                .is_some()
-        );
-        drop(badge);
-        assert!(
-            live.0.display.lock().unwrap().pointers["main"]
-                .resting
-                .is_none()
-        );
-        for id in [
-            "123456",
-            "case_12345678",
-            "sk-private",
-            "PIN5831",
-            "otp_5831",
-        ] {
-            drop(live.open(id, None, None).activate(false));
-            let display = live.0.display.lock().unwrap();
-            assert!(
-                display.pointers[id]
-                    .name
-                    .as_ref()
-                    .unwrap()
-                    .starts_with("Pointer ")
-            );
-        }
-    }
-
-    #[test]
-    fn an_unlabeled_parent_never_revives_a_delegated_subject() {
-        let root = Live::default();
-        let child = root.child();
-        child.rename("Checking email".into());
-        drop(child.open("main", Some("Inbox"), None).activate(true));
-        drop(child);
-        drop(
-            root.open("main", Some("Editor"), Some("Check spelling"))
-                .activate(false),
-        );
-        {
-            let view = root.0.display.lock().unwrap();
-            assert!(matches!(view.loan, Some(Loan::Returned(_))));
-            assert_eq!(view.returned_title(), "Desktop task");
-            assert_eq!(view.pointers["main"].name.as_deref(), Some("Editor"));
-        }
-        root.language(true);
-        assert_eq!(root.0.display.lock().unwrap().returned_title(), "桌面任务");
-        root.rename("Notes".into());
-        assert_eq!(root.0.display.lock().unwrap().returned_title(), "Notes");
-        assert_eq!(pointer_name("main", 1, true), None);
-        assert_eq!(pointer_name("otp_4276", 2, true).as_deref(), Some("指针 2"));
-        assert_eq!(pointer_name("notes", 3, false).as_deref(), Some("notes"));
-    }
-
-    #[test]
-    fn only_the_last_physical_child_can_return_the_pointer() {
-        let root = Live::default();
-        root.language(true);
-        root.rename("Root".into());
-        root.tool("wait");
-        let old = root.child();
-        let nested = old.child();
-        nested.tool("shell");
-        assert_eq!(nested.snapshot().summary, "正在执行命令");
-        drop(old.open("main", None, None).activate(true));
-        drop(nested.open("main", None, None).activate(true));
-        // Dropping an ancestor must not take the mouse from its child.
-        drop(old);
-        assert!(matches!(
-            root.0.display.lock().unwrap().loan,
-            Some(Loan::Child(..))
-        ));
-        let pending = nested.open("main", None, None).activate(false);
-        drop(nested);
-        // A cancelled worker may still be releasing its last action.
-        assert!(matches!(
-            root.0.display.lock().unwrap().loan,
-            Some(Loan::Child(..))
-        ));
-        drop(pending);
-        assert!(matches!(
-            root.0.display.lock().unwrap().loan,
-            Some(Loan::Returned(_))
-        ));
-        root.rename("Updated".into());
-        root.tool("shell");
-        let late = root.child();
-        drop(late.open("main", None, None).activate(true));
-        drop(root.open("main", None, None).activate(true));
-        drop(late);
-        assert!(root.0.display.lock().unwrap().loan.is_none());
-    }
-
-    #[test]
-    fn parallel_steps_restore_the_actual_survivor_and_ignore_late_worker_updates() {
-        let live = Live::default();
-        live.tool("run");
-        let direct = live.working("computer_use");
-        let delegated = live.working("computer_exec");
-        let worker = Live::default();
-        delegated.follow(&worker);
-        worker.phase(Phase::Observing);
-        assert_eq!(live.snapshot().summary, "Working in parallel");
-        drop(direct);
-        assert_eq!(live.snapshot().summary, "Observing desktop");
-        let question = live.yielding_desktop();
-        worker.phase(Phase::Retrying);
-        assert_eq!(live.snapshot().summary, "Releasing desktop");
-        drop(question);
-        assert_eq!(live.snapshot().summary, "Retrying request");
-        let file = live.working("read");
-        drop(delegated);
-        worker.phase(Phase::Finishing);
-        assert_eq!(live.snapshot().summary, "Reading files");
-        drop(file);
-        assert_eq!(live.snapshot().summary, "Running script");
-    }
-
-    #[tokio::test]
-    async fn a_blocked_desktop_call_has_a_cancel_safe_status_without_counting_as_parallel() {
-        let live = Live::default();
-        live.phase(Phase::Thinking);
-        let command = live.working("shell");
-        let (release, wait) = tokio::sync::oneshot::channel();
-        let mut queued = Box::pin(live.desktop_work("computer_use", async { wait.await.unwrap() }));
-        assert!(futures_util::poll!(&mut queued).is_pending());
-        assert_eq!(live.snapshot().summary, "Running command");
-        drop(command);
-        assert_eq!(live.snapshot().summary, "Waiting for desktop");
-        let mut cancelled = Box::pin(live.desktop_work("computer_exec", std::future::pending()));
-        assert!(futures_util::poll!(&mut cancelled).is_pending());
-        assert_eq!(live.snapshot().summary, "Waiting for desktop");
-        release.send(()).unwrap();
-        let desktop = queued.await;
-        assert_eq!(live.snapshot().summary, "Using desktop");
-        drop(desktop);
-        assert_eq!(live.snapshot().summary, "Waiting for desktop");
-        drop(cancelled);
-        assert_eq!(live.snapshot().summary, "Thinking");
-
-        let delegation = live
-            .desktop_work("computer_exec", std::future::ready(()))
-            .await;
-        let worker = Live::default();
-        delegation.follow(&worker);
-        worker.phase(Phase::Thinking);
-        let read = worker.working("read");
-        let gesture = worker.working("computer");
-        assert_eq!(live.snapshot().summary, "Working in parallel");
-        drop(read);
-        assert_eq!(live.snapshot().summary, "Using desktop");
-        drop(gesture);
-        assert_eq!(live.snapshot().summary, "Thinking");
-    }
-
-    #[test]
-    fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
-        let live = Live::default();
-        let count = Arc::new(AtomicUsize::new(0));
-        let notified = count.clone();
-        live.listen(move || {
-            notified.fetch_add(1, Ordering::Relaxed);
-        });
-        live.tool("private-mcp-tool");
-        live.tool("another-private-tool");
-        assert_eq!(live.snapshot().summary, "Using tools");
-        assert_eq!(count.load(Ordering::Relaxed), 1);
-        assert!(live.0.display.lock().unwrap().pointers.is_empty());
-    }
-}
-
 #[derive(Default)]
 struct Pointer {
     labels: Labels,
@@ -1038,5 +770,273 @@ impl Drop for Naming {
             self.live.0.cancelled.store(true, Ordering::Release);
             job.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_priority_survives_out_of_order_startup_and_completion() {
+        let live = Live::default();
+        live.suggestion("First turn".into());
+        live.set_title(Some("Fallback".into()), TitleSource::Local);
+        assert_eq!(live.snapshot().title.as_deref(), Some("First turn"));
+        live.set_title(Some("On disk".into()), TitleSource::Saved);
+        live.suggestion("Late suggestion".into());
+        assert_eq!(live.snapshot().title.as_deref(), Some("On disk"));
+        live.rename("Edited".into());
+        live.set_title(Some("Old snapshot".into()), TitleSource::Saved);
+        live.suggestion("Another event".into());
+        assert_eq!(live.snapshot().title.as_deref(), Some("Edited"));
+    }
+
+    #[test]
+    fn a_question_restores_the_script_phase_even_after_cancellation() {
+        let live = Live::default();
+        live.tool("run");
+        let prompt = live.yielding_desktop();
+        assert_eq!(live.snapshot().summary, "Releasing desktop");
+        prompt.visible();
+        assert_eq!(live.snapshot().summary, "Awaiting reply");
+        drop(prompt);
+        assert_eq!(live.snapshot().summary, "Running script");
+        let prompt = live.yielding_desktop();
+        live.phase(Phase::Finishing);
+        drop(prompt);
+        assert_eq!(live.snapshot().summary, "Finishing");
+    }
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn pointer_names_and_overrides_are_scoped_and_cancel_safe() {
+        let live = Live::default();
+        live.language(true);
+        live.phase(Phase::Thinking);
+        let main = live.step("main", None, None);
+        let sheet = live.step("sheet", Some("财务"), Some("核对总数"));
+        let notes = live.step("notes", None, None);
+        let worker = sheet.worker();
+        let step = worker.step("main", Some("Other"), Some("Change name"));
+        live.rename("季度报告".into());
+        live.suggestion("Late automatic result".into());
+        live.tool("shell");
+        assert_eq!(
+            live.snapshot(),
+            Activity {
+                title: Some("季度报告".into()),
+                summary: "正在执行命令".into()
+            }
+        );
+        {
+            let view = worker.0.display.lock().unwrap();
+            let badge = &view.pointers["main"];
+            assert!(badge.fixed_summary && badge.fixed_name);
+            assert_eq!(badge.name.as_deref(), Some("财务"));
+        }
+        drop((step, worker, sheet, notes));
+        {
+            let view = live.0.display.lock().unwrap();
+            assert!(view.pointers["main"].active && view.pointers["main"].name.is_none());
+            assert_eq!(view.pointers["notes"].name.as_deref(), Some("notes"));
+            assert!(!view.pointers["sheet"].active);
+            assert_eq!(view.pointers["sheet"].name.as_deref(), Some("财务"));
+        }
+        let _step = live.step("sheet", Some("password: private"), Some("bad\nline"));
+        assert_eq!(
+            live.0.display.lock().unwrap().pointers["sheet"]
+                .name
+                .as_deref(),
+            Some("财务")
+        );
+        drop(main);
+        live.phase(Phase::Thinking);
+        assert_eq!(live.snapshot().summary, "正在思考");
+    }
+
+    #[test]
+    fn an_unopened_display_cannot_rename_a_retained_pointer() {
+        let live = Live::default();
+        drop(live.open("main", Some("Canvas"), None).activate(true));
+        let invalid = live.open("main", Some("Other screen"), None);
+        drop(invalid);
+        assert_eq!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .name
+                .as_deref(),
+            Some("Canvas")
+        );
+        let badge = live.open("main", None, Some("Open menu")).activate(false);
+        assert!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .resting
+                .is_some()
+        );
+        drop(badge);
+        assert!(
+            live.0.display.lock().unwrap().pointers["main"]
+                .resting
+                .is_none()
+        );
+        for id in [
+            "123456",
+            "case_12345678",
+            "sk-private",
+            "PIN5831",
+            "otp_5831",
+        ] {
+            drop(live.open(id, None, None).activate(false));
+            let display = live.0.display.lock().unwrap();
+            assert!(
+                display.pointers[id]
+                    .name
+                    .as_ref()
+                    .unwrap()
+                    .starts_with("Pointer ")
+            );
+        }
+    }
+
+    #[test]
+    fn an_unlabeled_parent_never_revives_a_delegated_subject() {
+        let root = Live::default();
+        let child = root.child();
+        child.rename("Checking email".into());
+        drop(child.open("main", Some("Inbox"), None).activate(true));
+        drop(child);
+        drop(
+            root.open("main", Some("Editor"), Some("Check spelling"))
+                .activate(false),
+        );
+        {
+            let view = root.0.display.lock().unwrap();
+            assert!(matches!(view.loan, Some(Loan::Returned(_))));
+            assert_eq!(view.returned_title(), "Desktop task");
+            assert_eq!(view.pointers["main"].name.as_deref(), Some("Editor"));
+        }
+        root.language(true);
+        assert_eq!(root.0.display.lock().unwrap().returned_title(), "桌面任务");
+        root.rename("Notes".into());
+        assert_eq!(root.0.display.lock().unwrap().returned_title(), "Notes");
+        assert_eq!(pointer_name("main", 1, true), None);
+        assert_eq!(pointer_name("otp_4276", 2, true).as_deref(), Some("指针 2"));
+        assert_eq!(pointer_name("notes", 3, false).as_deref(), Some("notes"));
+    }
+
+    #[test]
+    fn only_the_last_physical_child_can_return_the_pointer() {
+        let root = Live::default();
+        root.language(true);
+        root.rename("Root".into());
+        root.tool("wait");
+        let old = root.child();
+        let nested = old.child();
+        nested.tool("shell");
+        assert_eq!(nested.snapshot().summary, "正在执行命令");
+        drop(old.open("main", None, None).activate(true));
+        drop(nested.open("main", None, None).activate(true));
+        // Dropping an ancestor must not take the mouse from its child.
+        drop(old);
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Child(..))
+        ));
+        let pending = nested.open("main", None, None).activate(false);
+        drop(nested);
+        // A cancelled worker may still be releasing its last action.
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Child(..))
+        ));
+        drop(pending);
+        assert!(matches!(
+            root.0.display.lock().unwrap().loan,
+            Some(Loan::Returned(_))
+        ));
+        root.rename("Updated".into());
+        root.tool("shell");
+        let late = root.child();
+        drop(late.open("main", None, None).activate(true));
+        drop(root.open("main", None, None).activate(true));
+        drop(late);
+        assert!(root.0.display.lock().unwrap().loan.is_none());
+    }
+
+    #[test]
+    fn parallel_steps_restore_the_actual_survivor_and_ignore_late_worker_updates() {
+        let live = Live::default();
+        live.tool("run");
+        let direct = live.working("computer_use");
+        let delegated = live.working("computer_exec");
+        let worker = Live::default();
+        delegated.follow(&worker);
+        worker.phase(Phase::Observing);
+        assert_eq!(live.snapshot().summary, "Working in parallel");
+        drop(direct);
+        assert_eq!(live.snapshot().summary, "Observing desktop");
+        let question = live.yielding_desktop();
+        worker.phase(Phase::Retrying);
+        assert_eq!(live.snapshot().summary, "Releasing desktop");
+        drop(question);
+        assert_eq!(live.snapshot().summary, "Retrying request");
+        let file = live.working("read");
+        drop(delegated);
+        worker.phase(Phase::Finishing);
+        assert_eq!(live.snapshot().summary, "Reading files");
+        drop(file);
+        assert_eq!(live.snapshot().summary, "Running script");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_desktop_call_has_a_cancel_safe_status_without_counting_as_parallel() {
+        let live = Live::default();
+        live.phase(Phase::Thinking);
+        let command = live.working("shell");
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut queued = Box::pin(live.desktop_work("computer_use", async { wait.await.unwrap() }));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        assert_eq!(live.snapshot().summary, "Running command");
+        drop(command);
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        let mut cancelled = Box::pin(live.desktop_work("computer_exec", std::future::pending()));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        release.send(()).unwrap();
+        let desktop = queued.await;
+        assert_eq!(live.snapshot().summary, "Using desktop");
+        drop(desktop);
+        assert_eq!(live.snapshot().summary, "Waiting for desktop");
+        drop(cancelled);
+        assert_eq!(live.snapshot().summary, "Thinking");
+
+        let delegation = live
+            .desktop_work("computer_exec", std::future::ready(()))
+            .await;
+        let worker = Live::default();
+        delegation.follow(&worker);
+        worker.phase(Phase::Thinking);
+        let read = worker.working("read");
+        let gesture = worker.working("computer");
+        assert_eq!(live.snapshot().summary, "Working in parallel");
+        drop(read);
+        assert_eq!(live.snapshot().summary, "Using desktop");
+        drop(gesture);
+        assert_eq!(live.snapshot().summary, "Thinking");
+    }
+
+    #[test]
+    fn idle_activity_is_public_coalesced_and_does_not_allocate_pointers() {
+        let live = Live::default();
+        let count = Arc::new(AtomicUsize::new(0));
+        let notified = count.clone();
+        live.listen(move || {
+            notified.fetch_add(1, Ordering::Relaxed);
+        });
+        live.tool("private-mcp-tool");
+        live.tool("another-private-tool");
+        assert_eq!(live.snapshot().summary, "Using tools");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(live.0.display.lock().unwrap().pointers.is_empty());
     }
 }
