@@ -616,25 +616,21 @@ impl App {
     // The timeline is a non-activating popup. Its keyboard owner is the
     // editor, including when an empty pin has no row to attach.
     pub(super) fn attach_focused_message(&mut self, events: &ActiveEventLoop) -> bool {
-        let target = if let Some(position) = self
-            .delivery
-            .as_ref()
-            .filter(|window| window.focused())
-            .and_then(Window::position)
-        {
-            position.attachment()
-        } else if let Some(view) = self
-            .preview
-            .as_ref()
-            .filter(|v| v.window.has_focus() && v.panel.is_timeline())
-        {
-            let Some(position) = view.panel.message() else {
-                return true;
+        let target =
+            if let Some(position) = self.delivery.as_ref().and_then(Window::focused_position) {
+                position.attachment()
+            } else if let Some(view) = self
+                .preview
+                .as_ref()
+                .filter(|v| v.panel.is_timeline() && crate::focus::owns_shortcut(&v.window))
+            {
+                let Some(position) = view.panel.message() else {
+                    return true;
+                };
+                position.attachment()
+            } else {
+                return false;
             };
-            position.attachment()
-        } else {
-            return false;
-        };
         self.browse(events, target, false, None);
         true
     }

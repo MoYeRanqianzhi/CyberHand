@@ -3794,7 +3794,7 @@ impl ApplicationHandler<Event> for App {
                 } else if let Some(kind) = self
                     .preview
                     .as_ref()
-                    .filter(|v| v.window.has_focus())
+                    .filter(|v| v.panel.capture.is_some() && focus::owns_shortcut(&v.window))
                     .and_then(|v| v.panel.capture)
                 {
                     Some(Command::Capture(kind, Some(key)))

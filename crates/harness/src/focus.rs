@@ -3,6 +3,40 @@
 //! a closed window or a stale handle always takes priority over restoration.
 use winit::window::Window;
 
+/// Resolve the owner of a global gesture when it matters which content
+/// gets attached. A newly mapped window can receive the shortcut before
+/// winit delivers FocusIn. X11 passive grabs can also report FocusOut
+/// while GetInputFocus still names the card. Never guess by visibility:
+/// a background card must not steal a file-manager selection.
+pub fn owns_shortcut(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    if !crate::wayland() {
+        use x11rb::protocol::xproto::ConnectionExt;
+        // Query only for a relevant gesture, never once per frame. A
+        // floating popup can own keyboard focus independently of the
+        // window manager's active top-level window.
+        if let Ok(id) = crate::placement::x11_id(window)
+            && let Ok((conn, _)) = x11rb::connect(None)
+            && let Ok(request) = conn.get_input_focus()
+            && let Ok(reply) = request.reply()
+        {
+            return reply.focus == id;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(h) = handle.as_raw()
+        {
+            // SAFETY: The borrowed window owns this HWND throughout the comparison.
+            return unsafe { GetForegroundWindow() == h.hwnd.get() as _ };
+        }
+    }
+    window.has_focus()
+}
+
 /// Ask Windows to activate the editor or a question without injecting
 /// a key into the previous application. Winit's Win32 focus helper can
 /// synthesize an Alt press and release, including while the user still

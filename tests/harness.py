@@ -1265,10 +1265,16 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
         gesture("press", "ctrl+z")
         until(lambda: control("status")["attachments"] == 0, "quote did not undo in one edit")
         control("shortcut", "attach", "alt+shift+k", "--temporary")
-        control("messages", message_id, "--open", "--all-sessions")
-        until(lambda: focused(card), "missing old question")
-        gesture("press", "alt+shift+k", card)
-        until(lambda: control("status")["attachments"] == 1 and focused(), "custom shortcut failed")
+        # Send immediately after the OS grants keyboard focus. The window
+        # event queue may still be delivering FocusOut from the last card.
+        for index in range(3):
+            if index:
+                gesture("press", "ctrl+z")
+                until(lambda: not control("status")["attachments"], "shortcut quote did not undo")
+            control("messages", message_id, "--open", "--all-sessions")
+            until(lambda: focused(card), "missing old question")
+            gesture("press", "alt+shift+k", card)
+            until(lambda: control("status")["attachments"] == 1 and focused(), "custom shortcut failed")
         assert not control("status")["show_visible"] and not control("status")["active"]
         gesture("press", "ctrl+a")
         gesture("press", "backspace")

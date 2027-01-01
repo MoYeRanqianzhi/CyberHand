@@ -1140,6 +1140,16 @@ impl Window {
         self.review.is_some()
     }
 
+    pub(super) fn focused_position(&self) -> Option<&Position> {
+        self.position().filter(|_| {
+            self.visible()
+                && self
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| crate::focus::owns_shortcut(&s.window))
+        })
+    }
+
     pub(super) fn position(&self) -> Option<&Position> {
         self.review.as_ref().map(|review| &review.at)
     }
