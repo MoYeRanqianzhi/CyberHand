@@ -47,6 +47,37 @@ pub const SERVICE: &str = "\0";
 
 type Fields = BTreeMap<&'static str, String>;
 
+/// Each row needs its own action target, even when the user is typing
+/// in the other row. The window has one text cursor, but clicking a check
+/// mark must always commit the draft beside that mark.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Tier {
+    Effort,
+    Speed,
+}
+
+impl Tier {
+    pub const ALL: [Self; 2] = [Self::Effort, Self::Speed];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Effort => "efforts",
+            Self::Speed => "speeds",
+        }
+    }
+
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Effort => "custom_effort",
+            Self::Speed => "custom_speed",
+        }
+    }
+
+    pub fn from_field(field: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.field() == field)
+    }
+}
+
 pub struct Form {
     pub model: bool,
     pub existing: Option<String>,
@@ -61,10 +92,10 @@ pub struct Form {
     initial_efforts: Vec<String>,
     pub speeds: Vec<String>,
     initial_speeds: Vec<String>,
-    // A single in-place editor can be open. The destination is fixed at
-    // creation so switching focus cannot turn a tier into an effort.
-    pub custom_tier: Option<String>,
-    pub editing_speed: bool,
+    // Keep unfinished text out of the serialized fields. Switching to a
+    // speech protocol hides the speed editor without discarding its text
+    // if the user changes back before saving.
+    pub drafts: BTreeMap<Tier, String>,
     data: Fields,
     initial: Fields,
 }
@@ -119,8 +150,7 @@ impl Form {
             initial_efforts: Vec::new(),
             speeds: Vec::new(),
             initial_speeds: Vec::new(),
-            custom_tier: None,
-            editing_speed: false,
+            drafts: BTreeMap::new(),
             data: Fields::new(),
             initial: Fields::new(),
         }
@@ -232,7 +262,7 @@ impl Form {
         self.data != self.initial
             || self.efforts != self.initial_efforts
             || self.speeds != self.initial_speeds
-            || self.custom_tier.as_ref().is_some_and(|s| !s.is_empty())
+            || self.drafts.values().any(|s| !s.is_empty())
             || self.clear_key
             || !self.secret.is_empty()
     }
@@ -328,11 +358,11 @@ impl Form {
     }
 
     pub fn toggle_effort(&mut self, level: &str) {
-        self.toggle_tier("efforts", level);
+        self.toggle_tier(Tier::Effort, level);
     }
 
-    pub fn toggle_tier(&mut self, key: &str, level: &str) {
-        let (levels, initial, default) = if key == "speeds" {
+    pub fn toggle_tier(&mut self, tier: Tier, level: &str) {
+        let (levels, initial, default) = if tier == Tier::Speed {
             (&mut self.speeds, &self.initial_speeds, "default_speed")
         } else {
             (&mut self.efforts, &self.initial_efforts, "default_effort")
@@ -362,39 +392,42 @@ impl Form {
 
     // Adding an existing label is idempotent. The same path handles
     // clicking Add, pressing Enter and saving while this field is open.
-    pub fn add_custom_tier(&mut self, lang: Language) -> Result<()> {
-        if let Some(draft) = &self.custom_tier {
-            let level = draft.trim().to_owned();
-            if self.editing_speed {
+    pub fn add_custom_tier(&mut self, tier: Tier, lang: Language) -> Result<()> {
+        let Some(draft) = self.drafts.get(&tier) else {
+            return Ok(());
+        };
+        let level = draft.trim().to_owned();
+        match tier {
+            Tier::Speed => {
                 ensure!(Model::valid_speed(&level), "{}", lang.tr(
                     "速度名用小写字母开头，可含数字、下划线和连字符。default 用于重置",
                     "Start with a lowercase letter. Use a-z, 0-9, _ or -. The name default is reserved."
                 ));
                 if !self.speeds.contains(&level) {
-                    self.toggle_tier("speeds", &level);
+                    self.toggle_tier(tier, &level);
                 }
-                self.custom_tier = None;
-                return Ok(());
             }
-            ensure!(
-                self.effective_api() != "openai-responses"
-                    || !level.eq_ignore_ascii_case("persistent"),
-                "{}",
-                lang.tr(
-                    "请在模型能力中开启持续模式",
-                    "Enable persistent reasoning in model capabilities."
-                )
-            );
-            ensure!(
-                !level.is_empty() && !level.chars().any(char::is_control),
-                "{}",
-                lang.tr("请输入一个有效的等级名称", "Enter a valid level name.")
-            );
-            if !self.has_effort(&level) {
-                self.toggle_effort(&level);
+            Tier::Effort => {
+                ensure!(
+                    self.effective_api() != "openai-responses"
+                        || !level.eq_ignore_ascii_case("persistent"),
+                    "{}",
+                    lang.tr(
+                        "请在模型能力中开启持续模式",
+                        "Enable persistent reasoning in model capabilities."
+                    )
+                );
+                ensure!(
+                    !level.is_empty() && !level.chars().any(char::is_control),
+                    "{}",
+                    lang.tr("请输入一个有效的等级名称", "Enter a valid level name.")
+                );
+                if !self.has_effort(&level) {
+                    self.toggle_effort(&level);
+                }
             }
-            self.custom_tier = None;
         }
+        self.drafts.remove(&tier);
         Ok(())
     }
 

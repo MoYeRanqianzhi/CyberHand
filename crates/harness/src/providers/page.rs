@@ -3,7 +3,7 @@
 use super::{
     Language,
     draw::Rect,
-    form::{APIS, EFFORTS, Form, KINDS, SERVICE},
+    form::{APIS, EFFORTS, Form, KINDS, SERVICE, Tier},
     store::Catalog,
 };
 use crate::input::Input;
@@ -22,8 +22,8 @@ pub enum Action {
     Field(&'static str),
     Select(&'static str),
     Pick(usize),
-    AddTier,
-    CancelTier,
+    AddTier(Tier),
+    CancelTier(Tier),
     Toggle(&'static str, &'static str),
     ClearKey,
     ClearSearch,
@@ -219,8 +219,8 @@ impl Page {
         if key == "secret" {
             return "•".repeat(f.secret.len());
         }
-        if key == "custom_tier" {
-            return f.custom_tier.clone().unwrap_or_default();
+        if let Some(tier) = Tier::from_field(key) {
+            return f.drafts.get(&tier).cloned().unwrap_or_default();
         }
         f.get(key).to_string()
     }
@@ -237,6 +237,25 @@ impl Page {
             if keyboard {
                 self.edit.place(0, true);
             }
+        }
+    }
+
+    // Tab navigation and validation must reveal the same row. A user
+    // saving from the end of a long form may have scrolled completely
+    // past the editor that needs correcting.
+    pub fn reveal_focus(&mut self, geo: &Geometry) {
+        let Some(hit) = geo
+            .hits
+            .iter()
+            .find(|h| Some(&h.action) == self.focus.as_ref())
+        else {
+            return;
+        };
+        if let Some(i) = hit.area {
+            let (r, b) = (hit.rect, geo.scroll[i].view);
+            let diff = (r.y - b.y - 6.).min(0.) + (r.y + r.h - b.y - b.h + 6.).max(0.);
+            self.scroll[i] = (self.scroll[i] + diff).clamp(0., geo.scroll[i].max);
+            self.target[i] = self.scroll[i];
         }
     }
 
@@ -257,8 +276,8 @@ impl Page {
         } else if field != "secret"
             && let Some(f) = &mut self.form
         {
-            if field == "custom_tier" {
-                f.custom_tier = Some(self.edit.value().to_owned());
+            if let Some(tier) = Tier::from_field(field) {
+                f.drafts.insert(tier, self.edit.value().to_owned());
             } else {
                 f.set(field, self.edit.value().to_owned());
             }
@@ -459,21 +478,31 @@ impl Page {
             self.focus(None, false);
             return Effect::None;
         }
-        // A partially typed level must not disappear on Ctrl+S. Resolve
-        // it before the normal validation and confirmation path.
-        if matches!(action, Save | AddTier | CancelTier)
-            && let Some(f) = self.form.as_mut()
-            && let Some(draft) = &f.custom_tier
-        {
-            if action == CancelTier || (action == Save && draft.is_empty()) {
-                f.custom_tier = None;
-            } else if let Err(error) = f.add_custom_tier(self.lang) {
+        // Ctrl+S resolves all visible drafts in form order. Enter, Esc
+        // and pointer actions belong to a single row. Never send someone
+        // to a hidden field to fix a value the protocol cannot store.
+        let targets = match &action {
+            Save => &Tier::ALL[..],
+            AddTier(tier) | CancelTier(tier) => std::slice::from_ref(tier),
+            _ => &[],
+        };
+        for &tier in targets {
+            let Some(f) = self.form.as_mut() else { break };
+            let Some(draft) = f.drafts.get(&tier) else {
+                continue;
+            };
+            if tier == Tier::Speed && !f.can_offer_speeds() {
+                continue;
+            }
+            if action == CancelTier(tier) || (action == Save && draft.is_empty()) {
+                f.drafts.remove(&tier);
+            } else if let Err(error) = f.add_custom_tier(tier, self.lang) {
                 self.notice = Some((error.to_string(), true));
-                self.focus(Some(Field("custom_tier")), true);
+                self.focus(Some(Field(tier.field())), true);
+                self.reveal_focus(geo);
                 return Effect::None;
             }
-            let key = if f.editing_speed { "speeds" } else { "efforts" };
-            self.focus(Some(Select(key)), self.keyboard);
+            self.focus(Some(Select(tier.key())), self.keyboard);
         }
         if !approved
             && (matches!(action, Remove | Details)
@@ -528,23 +557,19 @@ impl Page {
                     && let Some(f) = &mut self.form
                     && let Some((value, _)) = menu.items.get(i)
                 {
-                    if matches!(menu.key, "efforts" | "speeds") && value.is_empty() {
-                        // Preserve a half-entered custom ID when another
-                        // picker opens. Reopening Add returns to its field.
-                        if f.custom_tier.as_ref().is_none_or(String::is_empty) {
-                            f.editing_speed = menu.key == "speeds";
-                            f.custom_tier = Some(String::new());
-                        }
-                        self.focus(Some(Field("custom_tier")), true);
-                    } else {
-                        let key = menu.key;
-                        if matches!(key, "efforts" | "speeds") {
-                            f.toggle_tier(key, value);
+                    let key = menu.key;
+                    if let Some(tier) = Tier::ALL.into_iter().find(|t| t.key() == key) {
+                        if value.is_empty() {
+                            f.drafts.entry(tier).or_default();
+                            self.focus(Some(Field(tier.field())), true);
+                        } else {
+                            f.toggle_tier(tier, value);
                             menu.highlight(i);
                             self.menu = Some(menu);
-                        } else {
-                            f.set(key, value.clone());
+                            self.focus(Some(Select(key)), self.keyboard);
                         }
+                    } else {
+                        f.set(key, value.clone());
                         self.focus(Some(Select(key)), self.keyboard);
                     }
                 }

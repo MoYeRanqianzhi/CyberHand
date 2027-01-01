@@ -2,7 +2,7 @@
 //! order but their pointer targets are clipped to the visible viewport.
 use super::{
     draw::{Icon, Ink, Lens, Painter, Rect, r},
-    form::{Form, MODES, SERVICE, api_name},
+    form::{Form, MODES, SERVICE, Tier, api_name},
     page::{Action, Geometry, Hit, Menu, Page, Scroll},
 };
 use crate::controls::{Controls, clean};
@@ -290,14 +290,14 @@ impl Ui<'_, '_> {
     /// same bounds for every selection, including on a narrow window
     /// where only the first level and a count fit. The whole row opens
     /// the picker, never a series of tiny delete targets.
-    fn tiers(&mut self, b: Rect, f: &Form, key: &'static str) {
-        let speed = key == "speeds";
+    fn tiers(&mut self, b: Rect, f: &Form, tier: Tier) {
+        let speed = tier == Tier::Speed;
         let levels = if speed { &f.speeds } else { &f.efforts };
         let tr = |z, e| self.page.lang.tr(z, e);
-        if f.custom_tier.is_some() && f.editing_speed == speed {
+        if f.drafts.contains_key(&tier) {
             self.field(
                 r(b.x, b.y, b.w - 83., b.h),
-                "custom_tier",
+                tier.field(),
                 if speed {
                     tr("自定义速度", "Custom speed")
                 } else {
@@ -310,8 +310,8 @@ impl Ui<'_, '_> {
                 },
             );
             for (offset, icon, style, action) in [
-                (76., Icon::Check, Style::Primary, Action::AddTier),
-                (36., Icon::Close, Style::Plain, Action::CancelTier),
+                (76., Icon::Check, Style::Primary, Action::AddTier(tier)),
+                (36., Icon::Close, Style::Plain, Action::CancelTier(tier)),
             ] {
                 self.button(
                     r(b.x + b.w - offset, b.y + 1., 35., 35.),
@@ -325,7 +325,7 @@ impl Ui<'_, '_> {
         }
         self.select(
             b,
-            key,
+            tier.key(),
             if speed {
                 tr("推理速度（多选）", "Speed tiers (multi-select)")
             } else {
@@ -1141,7 +1141,7 @@ impl Ui<'_, '_> {
         }
         let y = y + if wrap { 42. } else { 0. };
         self.p.rule(r(x, y + 276., w, 1.));
-        self.tiers(r(x, y + 315., half, 37.), f, "efforts");
+        self.tiers(r(x, y + 315., half, 37.), f, Tier::Effort);
         self.select(
             r(second, y + 315., half, 37.),
             "default_effort",
@@ -1155,7 +1155,7 @@ impl Ui<'_, '_> {
         // HTTP-only tiers share the effort chips and keyboard gestures.
         // A voice or realtime deployment never reserves a blank row.
         let y = if f.can_offer_speeds() {
-            self.tiers(r(x, y + 389., half, 37.), f, "speeds");
+            self.tiers(r(x, y + 389., half, 37.), f, Tier::Speed);
             self.select(
                 r(second, y + 389., half, 37.),
                 "default_speed",

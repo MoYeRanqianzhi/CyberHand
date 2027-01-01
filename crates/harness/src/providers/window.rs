@@ -3,6 +3,7 @@
 use super::{
     Language,
     draw::{Fonts, Painter},
+    form::Tier,
     layout,
     page::{Action, Effect, Geometry, Page},
     store::Catalog,
@@ -399,12 +400,7 @@ impl Editor {
             });
         let hit = &hits[next];
         self.page.focus(Some(hit.action.clone()), true);
-        if let Some(i) = hit.area {
-            let (r, b) = (hit.rect, self.geo.scroll[i].view);
-            let diff = (r.y - b.y - 6.).min(0.) + (r.y + r.h - b.y - b.h + 6.).max(0.);
-            self.page.scroll[i] = (self.page.scroll[i] + diff).clamp(0., self.geo.scroll[i].max);
-            self.page.target[i] = self.page.scroll[i];
-        }
+        self.page.reveal_focus(&self.geo);
     }
 
     fn choose(&mut self, action: Action) -> Effect {
@@ -517,13 +513,14 @@ impl Editor {
             }
         }
         let field = self.page.field();
+        if let Some(tier) = field.and_then(Tier::from_field) {
+            match k {
+                Key::Named(NamedKey::Escape) => return self.choose(Action::CancelTier(tier)),
+                Key::Named(NamedKey::Enter) => return self.choose(Action::AddTier(tier)),
+                _ => {}
+            }
+        }
         match k {
-            Key::Named(NamedKey::Escape) if field == Some("custom_tier") => {
-                return self.choose(Action::CancelTier);
-            }
-            Key::Named(NamedKey::Enter) if field == Some("custom_tier") => {
-                return self.choose(Action::AddTier);
-            }
             Key::Named(NamedKey::Escape)
                 if field == Some("search") && !self.page.filter.is_empty() =>
             {

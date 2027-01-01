@@ -341,7 +341,7 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 
 ## 推理速度
 
-在 `models.json` 的单个模型里声明部署实际支持的档位。下面的示例让服务默认走标准档，只有用户选择时才使用其他档位。
+在 `models.json` 的单个模型里声明部署实际支持的档位。下例假设该部署支持四档速度，默认走标准档。请按模型和渠道的实际支持情况选填，尤其是 `ultrafast`。
 
 ```json
 {
@@ -356,6 +356,8 @@ Harness 专属的桌面选项，CLI 和内核不会读取。主模型目录和�
 | --- | --- |
 | `openai-completions`、`openai-responses` | `service_tier`。标准档 `standard` 发送 `default`，快速档 `fast` 发送 `priority`，`ultrafast` 和 `flex` 按原名发送 |
 | `anthropic-messages` | `speed`。按部署支持情况选择 `standard` 或 `fast`。使用 `fast` 时附加 `anthropic-beta: fast-mode-2026-02-01` |
+
+有些服务通过不同的模型 ID 区分速度。此时把它们分别定义为模型，省略 `speeds` 和 `default_speed`，用 `/model` 切换。部分服务为不同速度分别缓存输入，切换后首次请求可能无法命中原有缓存。
 
 兼容网关的其他档位原样发送。档位名以小写字母开头，可含小写字母、数字、下划线和连字符。`default` 保留给重置指令。不同服务和账户支持的档位、价格和限额可能不同，指定的档位只表示请求偏好。`agent` 和 `exec` 的运行结果中，`speed` 是请求值。服务回报了实际档位时，`reported_tier` 会保留最近一轮返回的原始标识。例如请求 `fast`，服务可能回报 `default`。没有回报时省略该字段。用量估算沿用模型的 `cost`，不另算加速溢价。WebSocket 实时语音、Skydive、实时 JPEG 和独立语音服务不使用这项设置。
 

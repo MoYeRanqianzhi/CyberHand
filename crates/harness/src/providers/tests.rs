@@ -1,4 +1,8 @@
-use super::{Language, form::Form, store::Catalog};
+use super::{
+    Language,
+    form::{Form, Tier},
+    store::Catalog,
+};
 use crate::controls::Controls;
 use anyhow::Result;
 use cyberhand_config::{Config, LanguageApi, Modality};
@@ -31,12 +35,11 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     m.toggle_effort("low");
     m.toggle_effort("high");
     m.set("default_effort", "high".into());
-    m.toggle_tier("speeds", "standard");
-    m.toggle_tier("speeds", "fast");
+    m.toggle_tier(Tier::Speed, "standard");
+    m.toggle_tier(Tier::Speed, "fast");
     m.set("default_speed", "fast".into());
-    m.editing_speed = true;
-    m.custom_tier = Some("on_demand".into());
-    m.add_custom_tier(EN)?;
+    m.drafts.insert(Tier::Speed, "on_demand".into());
+    m.add_custom_tier(Tier::Speed, EN)?;
     m.set("cost_input", "0.5".into());
     m.set("context_window", "40000".into());
     let (_, next) = c.save("lab", &m, false, &live, EN)?;
@@ -52,10 +55,10 @@ fn custom_channel_and_deployment_round_trip_through_real_configuration() -> Resu
     assert_eq!(model.default_speed.as_deref(), Some("fast"));
     let mut changed = Form::model(&Catalog::open(home)?, "lab", Some(model));
     assert!(changed.enabled("supports_persistent"));
-    changed.toggle_tier("speeds", "fast");
+    changed.toggle_tier(Tier::Speed, "fast");
     assert_eq!(changed.get("default_speed"), "");
     assert_eq!(changed.get("default_effort"), "high");
-    changed.toggle_tier("speeds", "fast");
+    changed.toggle_tier(Tier::Speed, "fast");
     assert_eq!(changed.speeds, model.speeds);
     changed.toggle("tools", "");
     assert!(!changed.can_offer_persistent());
@@ -116,13 +119,13 @@ fn levels_keep_custom_ids_order_and_explicit_defaults_on_edit_and_copy() -> Resu
     f.toggle_effort("max");
     assert_eq!(f.get("default_effort"), AUTO);
     for draft in ["  ", "invalid\nlevel"] {
-        f.custom_tier = Some(draft.into());
-        assert!(f.add_custom_tier(EN).is_err());
+        f.drafts.insert(Tier::Effort, draft.into());
+        assert!(f.add_custom_tier(Tier::Effort, EN).is_err());
     }
     for draft in ["  X,1 ", "X，2", "X，2"] {
-        f.custom_tier = Some(draft.into());
-        f.add_custom_tier(EN)?;
-        assert!(f.custom_tier.is_none());
+        f.drafts.insert(Tier::Effort, draft.into());
+        f.add_custom_tier(Tier::Effort, EN)?;
+        assert!(f.drafts.is_empty());
     }
     assert_eq!(f.efforts, ["X,1", "low", "X，2"]);
     live.adopt_profiles(c.save("lab", &f, false, &live, EN)?.1.unwrap());
@@ -140,6 +143,57 @@ fn levels_keep_custom_ids_order_and_explicit_defaults_on_edit_and_copy() -> Resu
     let mut g = Form::model(&c, "lab", Some(&c.config.models["lab/two"]));
     g.toggle_effort("high");
     assert_eq!(g.get("default_effort"), SERVICE);
+    Ok(())
+}
+
+#[test]
+fn saving_commits_visible_tiers_and_never_requires_a_hidden_speed() -> Result<()> {
+    use super::page::{Action, Effect, Geometry, Page};
+
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("models.json"),
+        r#"{"providers":{"lab":{"api":"openai-responses","models":[{"id":"one","speeds":["fast"],"default_speed":"fast"}]}}}"#,
+    )?;
+    let mut page = Page::new(Catalog::open(home.path())?, EN, "lab/one");
+    let geo = Geometry::default();
+    page.choose(Action::Edit("lab/one".into()), &geo);
+    let f = page.form.as_mut().unwrap();
+    f.drafts.insert(Tier::Effort, "Vendor,1".into());
+    f.drafts.insert(Tier::Speed, "NOT VALID".into());
+    assert!(matches!(page.choose(Action::Save, &geo), Effect::None));
+    assert_eq!(page.field(), Some("custom_speed"));
+    assert_eq!(page.edit.value(), "NOT VALID");
+    assert!(page.form.as_ref().unwrap().has_effort("Vendor,1"));
+    page.form.as_mut().unwrap().set("api", "openai-asr".into());
+    assert!(matches!(
+        page.choose(Action::Save, &geo),
+        Effect::Save(false)
+    ));
+    let raw = page.catalog.definition("lab", "one").clone();
+    let f = page.form.as_mut().unwrap();
+    let saved = f.fields(raw.clone(), EN)?;
+    assert!(saved.get("speeds").is_none());
+    assert!(saved.get("default_speed").is_none());
+    assert!(saved.get("custom_speed").is_none());
+
+    // A cancelled confirmation or an unrelated validation error can keep
+    // the editor open. Switching back must recover the unfinished value.
+    f.set("api", "openai-responses".into());
+    assert_eq!(page.text("custom_speed"), "NOT VALID");
+    let f = page.form.as_mut().unwrap();
+    f.drafts.insert(Tier::Speed, "turbo-1".into());
+    f.drafts.insert(Tier::Effort, "custom".into());
+    assert!(matches!(
+        page.choose(Action::Save, &geo),
+        Effect::Save(false)
+    ));
+    let f = page.form.as_ref().unwrap();
+    assert!(f.drafts.is_empty());
+    let saved = f.fields(raw, EN)?;
+    assert_eq!(saved["efforts"], serde_json::json!(["Vendor,1", "custom"]));
+    assert_eq!(saved["speeds"], serde_json::json!(["fast", "turbo-1"]));
+    assert_eq!(saved["default_speed"], "fast");
     Ok(())
 }
 
@@ -558,13 +612,47 @@ fn layout_keeps_fields_and_actions_reachable_in_both_languages() -> Result<()> {
         let custom = page.menu.as_ref().unwrap().items.len() - 1;
         reachable(&pick, Action::Pick(custom));
         page.choose(Action::Pick(custom), &pick);
-        assert_eq!(page.field(), Some("custom_tier"));
+        assert_eq!(page.field(), Some("custom_effort"));
         page.edit.fill_text("Other");
         page.typed();
+
+        // A user can leave an effort unfinished, open Custom speed,
+        // and then click the checkmark in the *first* row. Both editors
+        // must remain reachable and commit only their own draft.
         let edit = paint(&page);
-        reachable(&edit, Action::AddTier);
-        reachable(&edit, Action::CancelTier);
-        page.choose(Action::AddTier, &edit);
+        page.choose(Action::Select("speeds"), &edit);
+        let last = page.menu.as_ref().unwrap().items.len() - 1;
+        let speed_menu = paint(&page);
+        reachable(&speed_menu, Action::Pick(last));
+        page.choose(Action::Pick(last), &speed_menu);
+        assert_eq!(page.field(), Some("custom_speed"));
+        page.edit.fill_text("boost");
+        page.typed();
+        let edit = paint(&page);
+        for tier in Tier::ALL {
+            reachable(&edit, Action::Field(tier.field()));
+            reachable(&edit, Action::AddTier(tier));
+            reachable(&edit, Action::CancelTier(tier));
+        }
+        page.choose(Action::AddTier(Tier::Effort), &edit);
+        assert!(page.form.as_ref().unwrap().has_effort("Other"));
+        assert_eq!(page.text("custom_speed"), "boost");
+        page.choose(Action::CancelTier(Tier::Speed), &edit);
+        assert!(page.form.as_ref().unwrap().speeds.is_empty());
+        assert_eq!(page.focus, Some(Action::Select("speeds")));
+        // Save from the top of a short viewport. The error must bring
+        // the invalid custom speed back on screen, ready to correct.
+        page.choose(Action::Select("speeds"), &geo);
+        page.choose(Action::Pick(last), &speed_menu);
+        page.edit.fill_text("invalid tier");
+        page.typed();
+        page.scroll[1] = 0.;
+        page.choose(Action::Save, &paint(&page));
+        assert_eq!(page.field(), Some("custom_speed"));
+        assert_eq!(page.edit.value(), "invalid tier");
+        reachable(&paint(&page), Action::Field("custom_speed"));
+        page.choose(Action::CancelTier(Tier::Speed), &edit);
+        page.scroll[1] = geo.scroll[1].max;
         page.choose(Action::Select("default_effort"), &geo);
         let menu = page.menu.as_ref().unwrap();
         assert_eq!(menu.items[2].0, "low");
