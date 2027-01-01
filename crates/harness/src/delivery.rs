@@ -2351,6 +2351,12 @@ mod tests {
             let question = app.delivery.as_mut().unwrap();
             question.voice = Voice::Native;
             question.recording = State::Paused;
+            app.check_recovery_during_question();
+            assert_eq!(app.delivery.as_ref().unwrap().recording(), State::Paused);
+            assert!(matches!(
+                rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
             app.input_mut().set_voice(Voice::Native);
             assert!(app.input_mut().begin_speech());
             app.input_mut().set_voice_seconds(7);

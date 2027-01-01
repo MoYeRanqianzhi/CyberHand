@@ -61,7 +61,7 @@ In text mode, type `/` in the editor. Suggestions appear above it, even with a r
 
 | Command | Action |
 | --- | --- |
-| `/unsent` | Restore a correction that could not load or was interrupted during loading. If this chat has no unsent input, select a chat with unsent input and run `/unsent` there. Return to the recording model for a voice take. Recovery copies exist in memory only until exit |
+| `/unsent` | Restore a correction that could not load or was interrupted during loading. If this chat has no unsent input, select a chat with unsent input and run `/unsent` there. While a question is open, recover text and files independently. Answer before recovering a voice take on the recording model. Recovery copies exist in memory only until exit |
 | `/help`, `/status` | List commands or inspect live activity, queued changes and the pinned chat. Press Enter on the first status row to restore a pending question, including a hidden one |
 | `/speed` | List supported tiers on this model. Use `/speed fast` to select a declared tier or `/speed default` to restore its default. Enter saves and S applies temporarily |
 | `/model`, `/effort` | Choose with Enter to save or S for this process. The same keys work in the tray menu drawn by Harness. Also accepts `/model provider/id`, `/effort high`, `/effort none` or `/effort default` |

@@ -327,6 +327,7 @@ impl App {
             // lose focus or be replaced by this older submission's error.
             let remote = reply.is_some();
             if self.preview.is_some()
+                && !self.pending_question()
                 && self.outbox.failed[&key]
                     .editor
                     .can_auto_restore(self.input())
@@ -381,7 +382,10 @@ impl App {
         let backup = &self.outbox.failed[&key];
         if self.engine.preparing
             || self.engine.dictation.is_some()
-            || self.pending_question()
+            // The answer has its own editor and reply channel. A deliberate
+            // text recovery can be used for steering while it is open, but
+            // must never replace or compete for the question's microphone.
+            || (backup.voice.is_some() && self.pending_question())
             || self.snip.is_some()
             || self.pasting.is_some()
             || self.insertion_pending()
@@ -434,12 +438,17 @@ impl App {
         if matching.peek().is_none() {
             return Err("no_unsent_draft");
         }
+        let waiting = self.pending_question();
         let Some((&key, _)) = matching.find(|(_, b)| {
             b.voice
                 .as_ref()
-                .is_none_or(|(_, p)| self.controls.same_recording_destination(p))
+                .is_none_or(|(_, p)| !waiting && self.controls.same_recording_destination(p))
         }) else {
-            return Err("recording_model_changed");
+            return Err(if waiting {
+                "answer_before_voice_recovery"
+            } else {
+                "recording_model_changed"
+            });
         };
         if !self.try_restore(key) {
             return Err("draft_in_use");
@@ -460,7 +469,13 @@ impl App {
         let item = self.outbox.failed.iter().find(|(_, b)| &b.pin == pin);
         let c = &self.controls;
         let hint = if let Some((_, backup)) = item {
-            if issue == "recording_model_changed"
+            if issue == "answer_before_voice_recovery" {
+                c.tr(
+                    "请先回答问题，再用 /unsent 取回录音",
+                    "Answer the question before recovering voice with /unsent",
+                )
+                .into()
+            } else if issue == "recording_model_changed"
                 && let Some((_, profile)) = &backup.voice
             {
                 format!(
@@ -494,6 +509,50 @@ mod tests {
     use super::*;
     use crate::input::{Input, Task, Voice};
     use crate::runtime::Fragment;
+
+    // The native question fixture owns the real answer field and recorder.
+    // Keep construction of failed submissions inside the outbox boundary.
+    #[cfg(windows)]
+    impl App {
+        pub(crate) fn check_recovery_during_question(&mut self) {
+            assert!(self.pending_question());
+            let previous = std::mem::take(self.input_mut());
+            let mut input = Input::default();
+            input.set_voice(Voice::Native);
+            assert!(input.voice_once());
+            input.pause_recording();
+            self.outbox.failed.insert(
+                1,
+                Backup {
+                    pin: self.controls.app.pinned_session.clone(),
+                    editor: input.unsent(),
+                    bytes: 0,
+                    voice: Some((Box::default(), self.controls.chosen_input())),
+                },
+            );
+            let mut input = Input::default();
+            assert!(input.insert_plain("separate draft"));
+            assert!(input.attach_files(vec!["local.txt".into()]));
+            self.outbox.failed.insert(
+                2,
+                Backup {
+                    pin: self.controls.app.pinned_session.clone(),
+                    editor: input.unsent(),
+                    bytes: 0,
+                    voice: None,
+                },
+            );
+            self.restore_unsent().unwrap();
+            assert!(matches!(self.input().fragments().as_slice(),
+                [Fragment::Text(text), Fragment::File(_)] if text == "separate draft"
+            ));
+            *self.input_mut() = previous;
+            assert_eq!(self.restore_unsent(), Err("answer_before_voice_recovery"));
+            assert!(self.pending_question());
+            assert_eq!(self.outbox.unsent(), 1);
+            self.outbox.failed.remove(&1);
+        }
+    }
 
     #[test]
     fn a_failed_file_restores_its_original_position_without_overwriting_newer_work() {
