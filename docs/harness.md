@@ -63,7 +63,7 @@ Wayland 下窗口的位置和焦点由合成器决定，半透明底色不采样
 
 手动修改配置文件后，请执行 `chh reload` 或 `/reload`。即使模型 ID 相同，已改动的地址、协议、密钥来源或能力也需要重新加载。重载前，新请求可能返回 `reload_required`，压缩不会把历史发往新地址。若配置页提示模型设置已变更，请先核对文件，按 F5 刷新后再编辑。打开窗口或保存其他渠道不会自动接受外部修改。
 
-**刷新与修复**　配置页保存和 F5 刷新会保留各模型仍可用的临时强度和速度，`/reload` 则从文件恢复。已保存的主模型失效时，用 `/model` 选择新目录中的模型。如果 `chh status` 报告 `selection_error` 为 `unsupported_effort`，请用 `/effort` 另选强度或用 `chh effort default` 重置。若为 `unsupported_speed`，用 `chh speed default` 重置。修复前不会发起任务或压缩。若文件本身无法解析，请修好后再次重载。
+**刷新与修复**　配置页保存和 F5 刷新会保留各模型仍可用的临时强度和速度，`/reload` 则从文件恢复。已保存的主模型失效时，用 `/model` 选择新目录中的模型。如果 `chh status` 报告 `selection_error` 为 `unsupported_effort`，请用 `/effort` 另选强度或用 `chh effort default` 重置。若为 `unsupported_speed`，用 `chh speed default` 重置。也可在 `/status` 中选中失效项，按 Enter 打开相应设置。强度和速度可按任意顺序修复，仍有效的选项保持显示。修复前不会发起任务或压缩。若文件本身无法解析，请修好后再次重载。
 
 ## 第一个任务
 

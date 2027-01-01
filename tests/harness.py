@@ -1869,13 +1869,26 @@ def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, 
             assert reply["queued_messages"] == index and not reply["preparing"]
         control("send", "invalid", "--attach", str(invalid),
                 "--steer", receipt["request_id"], error="input_rejected")
-        # A current inference owns its original profile. The last three
-        # picker edits should reach the very next request along with the
+        # A current inference owns its original profile. Only the last
+        # choice on each axis should reach the next request alongside
         # queued corrections, without rewriting the saved preference.
         saved_settings = settings.read_bytes()
         assert control("model", "local/other", "--temporary")["profile_pending"]
         control("effort", "low", "--temporary")
         assert control("speed")["speeds"] == ["standard", "fast", "ultrafast"]
+        # From a parked draft, S in the speed picker must update only
+        # the queued profile. A later IPC choice may supersede it.
+        control("focus")
+        until(focused, "could not focus the editor with queued corrections")
+        gesture("press", "ctrl+/")
+        enter("speed")
+        gesture("press", "down")
+        gesture("press", "down")
+        gesture("press", "s")
+        until(lambda: control("status")["speed"] == "fast", "temporary speed not applied")
+        assert control("status")["attachments"] == 1 and settings.read_bytes() == saved_settings
+        control("hide")
+        until(restored, "speed picker retained focus")
         chosen = control("speed", "ultrafast", "--temporary")
         assert chosen["active_speed"] is None and chosen["speed"] == "ultrafast"
         assert (chosen["active_model"], chosen["active_effort"]) == ("local/test", "high")

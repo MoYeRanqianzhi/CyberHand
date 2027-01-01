@@ -133,7 +133,8 @@ impl Summary {
     fn window(&self, c: &Controls, now: u64) -> Option<(u64, u64, u64)> {
         let (id, last, destination) = self.eligible.as_ref()?;
         let metrics = self.latest.as_ref()?;
-        if metrics.model != c.selected
+        if !c.valid()
+            || metrics.model != c.selected
             || metrics.effort.as_deref() != c.effective_effort()
             || metrics.speed.as_deref() != c.effective_speed()
             || destination != c.destination_id()?
@@ -482,7 +483,9 @@ impl App {
         if c.app.pinned_session.is_none() || c.selected.is_empty() || !c.valid() {
             return self.panel(
                 events,
-                Panel::notice(c.tr("请先选择模型和会话", "Select a model and a conversation")),
+                Panel::notice(c.selection_notice().unwrap_or_else(|| {
+                    c.tr("请先选择模型和会话", "Select a model and a conversation")
+                })),
             );
         }
         if self
@@ -509,7 +512,10 @@ impl App {
         expires: Option<u64>,
         notify: bool,
     ) -> Result<()> {
-        ensure!(self.controls.valid(), "check /model and /effort first");
+        ensure!(
+            self.controls.valid(),
+            "check /model, /effort and /speed first"
+        );
         self.start_compaction_for(request, expires, notify, self.controls.chosen_input())
     }
 

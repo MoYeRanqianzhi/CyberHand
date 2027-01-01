@@ -1,7 +1,11 @@
 //! Long-running operations can change while the input stays open. Keep
 //! readouts tied to the visible panel, not to the task that opened it.
 //! A late event may update a report, never unhide it or focus an editor.
-use crate::{App, Command, Item, Panel, controls::clean, wake};
+use crate::{
+    App, Command, Item, Panel,
+    controls::{SelectionIssue, clean},
+    wake,
+};
 use anyhow::Result;
 use std::time::{Duration, Instant};
 use winit::event_loop::ActiveEventLoop;
@@ -161,34 +165,53 @@ impl App {
                 ));
             }
         }
-        rows.push(line(
-            clean(c.current()),
-            if switching {
-                c.tr("待切换模型", "Queued model")
-            } else {
-                c.tr("模型", "Model")
-            },
-        ));
-        rows.push(line(
-            clean(
-                c.selection_notice()
-                    .unwrap_or_else(|| c.describe_effort(c.effective_effort())),
-            ),
-            if switching {
-                c.tr("待切换强度", "Queued effort")
-            } else {
-                c.tr("思考强度", "Effort")
-            },
-        ));
-        if c.has_speeds() {
+        // A removed tier has a direct repair action on its own row.
+        // Don't label it as a reasoning failure, or make a valid selection
+        // appear to have silently fallen back to the provider default.
+        if c.issue == Some(SelectionIssue::Missing) {
+            rows.push(repair(
+                c.tr("重新选择主模型", "Choose an available model"),
+                Command::Models,
+            ));
+        } else {
             rows.push(line(
-                c.describe_speed(c.effective_speed()),
+                clean(c.current()),
                 if switching {
-                    c.tr("待切换速度", "Queued speed")
+                    c.tr("待切换模型", "Queued model")
                 } else {
-                    c.tr("推理速度", "Inference speed")
+                    c.tr("模型", "Model")
                 },
             ));
+            if c.issue == Some(SelectionIssue::Effort) {
+                rows.push(repair(
+                    c.tr("思考强度已失效，重新选择", "Choose a supported effort"),
+                    Command::Efforts,
+                ));
+            } else {
+                rows.push(line(
+                    clean(c.describe_effort(c.effective_effort())),
+                    if switching {
+                        c.tr("待切换强度", "Queued effort")
+                    } else {
+                        c.tr("思考强度", "Effort")
+                    },
+                ));
+            }
+            if c.speed_needs_reset() {
+                rows.push(repair(
+                    c.tr("速度已失效，重新选择", "Choose a supported speed"),
+                    Command::Speeds,
+                ));
+            } else if c.has_speeds() {
+                rows.push(line(
+                    c.describe_speed(c.effective_speed()),
+                    if switching {
+                        c.tr("待切换速度", "Queued speed")
+                    } else {
+                        c.tr("推理速度", "Inference speed")
+                    },
+                ));
+            }
         }
         for (name, enabled, running) in [
             ("Ultrahand", c.ultrahand(), run.map(|r| r.ultrahand)),
@@ -263,10 +286,87 @@ impl App {
     }
 }
 
+fn repair(label: &str, command: Command) -> Item {
+    Item {
+        hint: "Enter".into(),
+        ..Item::new(label, command)
+    }
+}
+
 pub(super) fn line(label: impl Into<String>, hint: impl Into<String>) -> Item {
     Item {
         label: label.into(),
         hint: hint.into(),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{controls::TrayGroup, input::Task, settings::Setting};
+    use std::fs;
+
+    #[test]
+    fn retired_tiers_offer_their_own_repair_and_keep_the_other_choice_visible() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::write(
+            home.path().join("models.json"),
+            r#"{"providers":{"p":{
+            "base_url":"http://127.0.0.1:9/v1","models":[{
+                "id":"m","efforts":["high"],"speeds":["fast"]
+            }]
+        }}}"#,
+        )?;
+        fs::write(
+            home.path().join("config.json"),
+            r#"{"agent":{"model":"p/m","effort":"old","speed":"removed"}}"#,
+        )?;
+        let mut app = App::default();
+        for fix_speed_first in [false, true] {
+            app.controls.load(home.path())?;
+            let mut panel = app.status_panel();
+            panel.step(true);
+            assert_eq!(panel.accept(), Some(Command::Efforts));
+            panel.step(true);
+            assert_eq!(panel.accept(), Some(Command::Speeds));
+
+            let speed = Setting::Speed("p/m".into(), Some("fast".into()));
+            let effort = Setting::Effort("p/m".into(), Some("high".into()));
+            let (first, second) = if fix_speed_first {
+                (&speed, &effort)
+            } else {
+                (&effort, &speed)
+            };
+            app.controls.select(first, None)?;
+            assert!(!app.controls.valid());
+            let mut panel = app.status_panel();
+            panel.step(true);
+            let menu = app.controls.menu(Task::Idle, true);
+            let heading = |group| {
+                &menu
+                    .items
+                    .iter()
+                    .find(|i| i.group == Some(group))
+                    .unwrap()
+                    .label
+            };
+            if fix_speed_first {
+                assert_eq!(panel.accept(), Some(Command::Efforts));
+                assert_eq!(app.controls.effective_speed(), Some("fast"));
+                assert!(
+                    heading(TrayGroup::Speeds).contains(app.controls.describe_speed(Some("fast")))
+                );
+            } else {
+                assert_eq!(panel.selected_item().unwrap().label, "high");
+                assert_eq!(app.controls.effective_effort(), Some("high"));
+                assert!(heading(TrayGroup::Efforts).contains("high"));
+                panel.step(true);
+                assert_eq!(panel.accept(), Some(Command::Speeds));
+            }
+            app.controls.select(second, None)?;
+            assert!(app.controls.valid());
+        }
+        Ok(())
     }
 }

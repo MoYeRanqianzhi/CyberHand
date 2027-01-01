@@ -1158,8 +1158,14 @@ impl Controls {
         self.supports_persistent() && self.app.persistent.unwrap_or(self.loaded.persistent)
     }
 
+    // Report each setting independently. A retired speed must not make
+    // a valid effort look like a switch back to the provider default.
+    // Admission still requires valid() for the complete selection.
     pub fn effective_effort(&self) -> Option<&str> {
-        if self.issue.is_some() {
+        if matches!(
+            self.issue,
+            Some(SelectionIssue::Missing | SelectionIssue::Effort)
+        ) {
             return None;
         }
         self.level.as_deref().or_else(|| self.default_effort())
@@ -1180,8 +1186,19 @@ impl Controls {
             .as_deref()
     }
 
+    pub(super) fn speed_needs_reset(&self) -> bool {
+        // The first error shown by IPC may be the effort. Both overrides
+        // can disappear in one catalog edit, so allow either repair first.
+        self.issue.is_some()
+            && self
+                .profiles
+                .get(&self.selected)
+                .and_then(|p| p.speed.as_ref())
+                .is_some_and(|speed| !self.speed_levels().contains(speed))
+    }
+
     pub fn effective_speed(&self) -> Option<&str> {
-        if self.issue.is_some() {
+        if self.speed_needs_reset() {
             return None;
         }
         self.profiles
@@ -1235,8 +1252,8 @@ impl Controls {
     }
 
     fn level(&self) -> &str {
-        if let Some(notice) = self.selection_notice() {
-            return notice;
+        if self.issue == Some(SelectionIssue::Effort) {
+            return self.tr("已失效", "Unavailable");
         }
         if self.persistent() {
             return self.tr("持续模式", "Persistent");
@@ -1266,7 +1283,7 @@ impl Controls {
             "{}    {}    {}{}",
             self.task(task),
             self.current(),
-            self.level(),
+            self.selection_notice().unwrap_or_else(|| self.level()),
             self.app
                 .pinned_session
                 .as_deref()
@@ -1734,7 +1751,11 @@ impl Controls {
                 label: format!(
                     "{}    {}",
                     self.tr("速度", "Speed"),
-                    self.describe_speed(self.effective_speed())
+                    if self.speed_needs_reset() {
+                        self.tr("已失效", "Unavailable")
+                    } else {
+                        self.describe_speed(self.effective_speed())
+                    }
                 ),
                 children: self.speeds(),
                 ..Item::default()
