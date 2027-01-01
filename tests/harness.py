@@ -857,6 +857,76 @@ def cancel_slow_input(path, desk, send, control, gesture, settled):
         signal.signal(signal.SIGIO, previous)
 
 
+def exercise_provider_tiers(app, desk, send):
+    """Drive the real settings page on the isolated X11 display."""
+    assert isinstance(desk, Xvfb)
+    with tempfile.TemporaryDirectory(prefix="cyberhand-tiers-") as home:
+        # Keep both the model catalog and the click geometry independent
+        # of the user's locale, selected deployment and window scaling.
+        env = dict(environment(home), HOME=home, USERPROFILE=home,
+                   WINIT_X11_SCALE_FACTOR="1", LC_ALL="C.UTF-8")
+        path = Path(home) / "models.json"
+        original = {"id": "original"}
+        path.write_text(json.dumps({"providers": {"lab": {
+            "base_url": "http://127.0.0.1:9/v1", "api": "openai-responses",
+            "models": [original]}}}))
+        proc = subprocess.Popen([app, "providers"], env=env)
+
+        def focused():
+            return any(desk.focused(proc.pid, "CyberHand   " + title)
+                       for title in ("Model settings", "模型配置"))
+
+        def action(*args):
+            assert proc.poll() is None and focused(), "settings lost focus"
+            receipt = send("--no-cursor", *args)
+            if args == ("press", "ctrl+w") and receipt.get("error_code") == "focus_changed":
+                return
+            assert receipt["status"] == "ok", receipt
+
+        try:
+            until(focused, "standalone provider window did not open", 30)
+            left, top, width, scale = desk.editor()
+            assert (width, round(scale * 128)) == (1040, 718), "use a 1600x900 Xvfb display"
+
+            def last_item(x, y):
+                action("click", str(left + x), str(top + y))
+                action("press", "up")
+                action("press", "enter")
+
+            # Deliberately avoid any wait for an intermediate paint. Ctrl+N
+            # changes the form, each custom editor replaces its own selector,
+            # and the first menu can cover the following click until redraw.
+            action("press", "ctrl+n")
+            action("text", "second")
+            last_item(410, 463)
+            action("text", "deep-custom")
+            last_item(410, 538)
+            action("text", "turbo-9")
+            action("click", str(left + 580), str(top + 463))
+            action("click", str(left + 580), str(top + 538))
+            last_item(815, 538)
+            last_item(815, 463)
+            action("press", "ctrl+s")
+
+            def saved_models():
+                rows = json.loads(path.read_text())["providers"]["lab"]["models"]
+                return rows if len(rows) == 2 else None
+
+            models = until(saved_models, "rapid tier edits did not save", interval=.02)
+            assert models[0] == original
+            saved = models[1]
+            assert saved["id"] == "second"
+            assert saved["efforts"] == [saved["default_effort"]] == ["deep-custom"]
+            assert saved["speeds"] == [saved["default_speed"]] == ["turbo-9"]
+            action("press", "ctrl+w")
+            assert proc.wait(timeout=10) == 0
+            log(providers="independent drafts and rapid speed to effort menu changes")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+
+
 def exercise(app, env, server, desk, send, samples, idle, cleanup, virtual_mic, expect_reuse,
              cold_commands, navigation):
     root = Path(env["CYBERHAND_HOME"])
@@ -2780,6 +2850,8 @@ def main():
                 exercise(args.app.resolve(strict=True), env, server, desk, send,
                          args.samples, args.idle, cleanup, args.virtual_mic, args.expect_reuse,
                          args.cold_commands, args.navigation)
+                if args.expect_reuse:
+                    exercise_provider_tiers(args.app.resolve(strict=True), desk, send)
         finally:
             server.shutdown()
             worker.join()

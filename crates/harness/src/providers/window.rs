@@ -34,6 +34,10 @@ pub(crate) struct Editor {
     pixels: tiny_skia::Pixmap,
     fonts: Fonts,
     geo: Geometry,
+    // Winit can deliver another click or Tab before the redraw for a
+    // just-closed picker. Keep the last painted map for hover, but never
+    // route a new gesture through a previous menu or confirmation.
+    layout_pending: bool,
     pub(super) page: Page,
     pub changed: Instant,
     cursor: CursorIcon,
@@ -175,6 +179,7 @@ impl Editor {
             fonts: Fonts::new(line),
             pixels: tiny_skia::Pixmap::new(1, 1).unwrap(),
             geo: Geometry::default(),
+            layout_pending: true,
             page: Page::new(catalog, lang, current),
             changed: Instant::now(),
             cursor: CursorIcon::Default,
@@ -221,6 +226,7 @@ impl Editor {
             self.last_click = None;
             self.page.hover = None;
             self.geo = Geometry::default();
+            self.layout_pending = true;
             self.cursor = CursorIcon::Default;
             self.window.set_cursor(self.cursor);
         }
@@ -261,6 +267,11 @@ impl Editor {
 
     pub(super) fn update(&mut self) {
         self.changed = Instant::now();
+        // Search changes the visible model cards as the user types.
+        // Esc, an outside click and focus loss can dismiss a picker
+        // without going through choose().
+        self.layout_pending |= self.page.field() == Some("search")
+            || self.page.menu.is_some() != self.geo.menu_start.is_some();
         self.window
             .set_ime_allowed(self.page.field().is_some_and(|k| k != "secret"));
         self.window.request_redraw();
@@ -343,6 +354,7 @@ impl Editor {
                 break;
             }
         }
+        self.layout_pending = false;
         if recheck_hover {
             self.pointer(self.mouse);
         }
@@ -400,7 +412,9 @@ impl Editor {
             });
         let hit = &hits[next];
         self.page.focus(Some(hit.action.clone()), true);
+        let scroll = self.page.scroll;
         self.page.reveal_focus(&self.geo);
+        self.layout_pending |= self.page.scroll != scroll;
     }
 
     fn choose(&mut self, action: Action) -> Effect {
@@ -418,7 +432,11 @@ impl Editor {
             }
             _ => {}
         }
+        // A keyboard action can also change the page during a mouse
+        // press. A release on the replacement control must not fire it.
+        self.pressed = None;
         let effect = self.page.choose(action, &self.geo);
+        self.layout_pending = true;
         self.update();
         effect
     }
@@ -426,7 +444,9 @@ impl Editor {
     fn navigate_menu(&mut self, forward: bool) {
         if let Some(menu) = &mut self.page.menu {
             let n = menu.items.len();
+            let first = menu.first;
             menu.highlight((menu.index + if forward { 1 } else { n - 1 }) % n);
+            self.layout_pending |= first != menu.first;
             self.page.keyboard = true;
             self.page.hover = None;
         }
@@ -716,6 +736,41 @@ impl Editor {
     }
 
     pub(super) fn event(&mut self, event: WindowEvent, clipboard: &Clipboard) -> Result<Effect> {
+        // Rebuild lazily only for a gesture that needs current rectangles.
+        // Most events arrive after the scheduled paint. Text, hover and
+        // arrowing within a menu need no synchronous frame. In particular
+        // a rapid click on the next default must not hit the old menu, lose
+        // focus and make the following Up/Enter activate the close button.
+        if self.visible && self.layout_pending {
+            let needs_map = match &event {
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    state: ElementState::Pressed,
+                    ..
+                }
+                | WindowEvent::MouseWheel { .. } => true,
+                WindowEvent::KeyboardInput {
+                    event: key,
+                    is_synthetic: false,
+                    ..
+                } if key.state.is_pressed() => match key.logical_key.as_ref() {
+                    Key::Named(NamedKey::Tab) => true,
+                    Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => self.page.menu.is_none(),
+                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                        self.page.confirm.is_some()
+                    }
+                    Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                        self.page.menu.is_none()
+                            && matches!(self.page.focus, Some(Action::Select(_)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if needs_map {
+                self.redraw()?;
+            }
+        }
         match event {
             // A late focus or resize notification must not render the
             // parked form. show() paints the new backdrop before mapping.
@@ -730,6 +785,7 @@ impl Editor {
             }
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.layout_pending = true;
                 self.window.request_redraw()
             }
             WindowEvent::Moved(_) => self.sheet.moved(&self.window),
@@ -786,6 +842,7 @@ impl Editor {
                 if let Some(menu) = &mut self.page.menu {
                     if d != 0. {
                         menu.scroll(d > 0.);
+                        self.layout_pending = true;
                         self.page.hover = None;
                         self.page.keyboard = false;
                         self.window.request_redraw();

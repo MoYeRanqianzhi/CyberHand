@@ -556,7 +556,7 @@ X11 使用常驻 CLI 输入。`--cold-commands` 单独测试新进程，每次�
 
 X11 还会交替输入 `/model l` 和 `/model lo`，两种前缀给出相同的候选列表。脚本核对高亮在筛选后回到首行，并确认把 `/new` 改成 `/NEW` 后按一次 Enter 只会补全。各平台的测量结果见 [Harness 指令响应](#harness-指令响应)。
 
-X11 加上 `--navigation` 后还会单独测量候选文字可见的时间。在 `/ne` 和 `/new` 间连续切换，直到 CLI 截取的末行与对应状态的参考图一致。`pixel_p50_ms` 和 `pixel_p95_ms` 包括按键、等待、截图和 JPEG 编码。脚本随后连续输入 `/new` 并立即按 Enter，不等中间画面，逐次检查配置写入了不同的会话 ID。`confirm_p50_ms` 和 `confirm_p95_ms` 计时到读回新 ID 为止。开启 `--expect-reuse` 后还检查同一窗口内的忙碌提示与错拼提示确实不同。
+X11 加上 `--navigation` 后还会单独测量候选文字可见的时间。在 `/ne` 和 `/new` 间连续切换，直到 CLI 截取的末行与对应状态的参考图一致。`pixel_p50_ms` 和 `pixel_p95_ms` 包括按键、等待、截图和 JPEG 编码。脚本随后连续输入 `/new` 并立即按 Enter，不等中间画面，逐次检查配置写入了不同的会话 ID。`confirm_p50_ms` 和 `confirm_p95_ms` 计时到读回新 ID 为止。开启 `--expect-reuse` 后还检查同一窗口内的忙碌提示与错拼提示确实不同。测试结束前会打开独立模型配置页，连续添加自定义思考强度与速度，快速切换两个默认值菜单，再读回临时模型目录核对结果。
 
 ```sh
 xvfb-run -a -s "-noreset -screen 0 1600x900x24" python3 -B tests/harness.py target/release/cyberhand target/release/cyberhand-harness --xvfb --cold-commands --samples 20 --idle 5
